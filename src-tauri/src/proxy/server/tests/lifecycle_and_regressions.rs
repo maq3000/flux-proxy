@@ -2319,3 +2319,153 @@ async fn start_after_stop_rebinds_same_port_during_graceful_drain() {
     let _ = up_srv_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn bug03_set_bind_configuration_rollback_uses_drain_fallback_and_recovers_proxy() {
+    // Part A: bind_listeners_with_drain_fallback catches AddrInUse, aborts draining lifecycles, and succeeds
+    {
+        let (controller, _rules, _filters, _store, tmp_dir) =
+            make_stage44_controller("bug03_drain_fallback");
+        let blocker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_port = blocker.local_addr().unwrap().port();
+
+        let lc_handle = ConnectionLifecycleHandle::new();
+        let mut lc_watch = lc_handle.lifecycle();
+        {
+            let mut guard = controller.lock_runtime();
+            guard.draining_lifecycles.push(lc_handle);
+        }
+
+        // Simulate macOS/BSD socket release once the draining lifecycle receives Hard Abort
+        let releaser = tokio::spawn(async move {
+            lc_watch.wait_abort().await;
+            drop(blocker);
+        });
+
+        let (bound_listeners, actual_port) = controller
+            .bind_listeners_with_drain_fallback(&["127.0.0.1".to_string()], occupied_port, 2)
+            .await
+            .expect("bind_listeners_with_drain_fallback must abort draining lifecycles and rebind");
+        assert_eq!(actual_port, occupied_port);
+        assert_eq!(bound_listeners.len(), 1);
+        drop(bound_listeners);
+        releaser.await.unwrap();
+
+        controller.shutdown_sync();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    // Part B: Full set_bind_configuration non-narrowing rollback during active draining WebSocket
+    let up_http_ws = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_http_ws.local_addr().unwrap();
+    let up_srv_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = up_http_ws.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let is_ws = req
+                        .headers()
+                        .get(http::header::UPGRADE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+                    if is_ws {
+                        let key = req
+                            .headers()
+                            .get("sec-websocket-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let accept =
+                            tokio_tungstenite::tungstenite::handshake::derive_accept_key(
+                                key.as_bytes(),
+                            );
+                        tokio::spawn(async move {
+                            if let Ok(up) = hyper::upgrade::on(req).await {
+                                let mut ws = WebSocketStream::from_raw_socket(
+                                    TokioIo::new(up),
+                                    Role::Server,
+                                    None,
+                                )
+                                .await;
+                                while let Some(Ok(msg)) = ws.next().await {
+                                    if msg.is_close() || ws.send(msg).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header(http::header::CONNECTION, "Upgrade")
+                                .header(http::header::UPGRADE, "websocket")
+                                .header("Sec-WebSocket-Accept", accept)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        );
+                    }
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"rolled-back"))))
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, _store, tmp_dir) =
+        make_stage44_controller("bug03_bind_rollback");
+    controller.set_drain_deadline_for_test(Duration::from_secs(5));
+
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let orig_port = status.port;
+
+    let mut ws = open_proxied_ws(orig_port, &format!("ws://{up_addr}/ws-rollback")).await;
+    ws.send(tokio_tungstenite::tungstenite::Message::Text("alive".into()))
+        .await
+        .unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert_eq!(reply.to_text().unwrap(), "alive");
+    let ws_task = tokio::spawn(async move {
+        while let Some(Ok(_)) = ws.next().await {}
+    });
+
+    // Non-narrowing rebind (`Specific` with `also_bind_loopback = true` keeps 127.0.0.1 in target_ips),
+    // which puts the old lifecycle into `draining_lifecycles`, fails to bind unassignable TEST-NET-3 IP
+    // `203.0.113.1`, and must roll back cleanly onto `Loopback` via `bind_listeners_with_drain_fallback`.
+    let err_res = controller
+        .set_bind_configuration(
+            BindHostMode::Specific,
+            Some("203.0.113.1".to_string()),
+            true,
+        )
+        .await;
+    assert!(err_res.is_err(), "binding unowned TEST-NET-3 IP must fail");
+
+    let rolled_back = controller.build_status();
+    assert!(
+        rolled_back.running,
+        "proxy must remain running after bind rollback"
+    );
+    assert_eq!(rolled_back.port, orig_port);
+    assert_eq!(rolled_back.bind_mode, BindHostMode::Loopback);
+
+    let mut client = TcpStream::connect(("127.0.0.1", orig_port)).await.unwrap();
+    client
+        .write_all(
+            format!(
+                "GET http://{up_addr}/after-rollback HTTP/1.1\r\nHost: {up_addr}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let (_head, body) = read_raw_http_head_and_body(&mut client).await;
+    assert_eq!(body, b"rolled-back");
+
+    controller.shutdown_sync();
+    ws_task.abort();
+    let _ = ws_task.await;
+    up_srv_task.abort();
+    let _ = up_srv_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

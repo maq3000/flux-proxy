@@ -57,7 +57,8 @@ pub(super) const FLUXPROXY_ERR_CLIENT_CLOSED_REQUEST: &str = "client-closed-requ
 pub(super) const FLUXPROXY_ERR_COMPOSER_CANCELLED: &str = "composer-cancelled";
 pub(super) const FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET: &str = "forbidden-remote-target";
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
-type ProxyBoxBody = BoxBody<Bytes, Infallible>;
+pub(crate) type ProxyBodyError = std::io::Error;
+pub(crate) type ProxyBoxBody = BoxBody<Bytes, ProxyBodyError>;
 
 static NEXT_CLIENT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -1740,7 +1741,8 @@ impl ProxyEngineController {
                     prev_also_loopback,
                 );
                 if let Ok((fallback_listeners, actual_port)) =
-                    bind_listeners_with_cleanup(&prev_bound_ips, port, 3).await
+                    self.bind_listeners_with_drain_fallback(&prev_bound_ips, port, 3)
+                        .await
                 {
                     let (tx, handles, lifecycle_handle) =
                         self.spawn_listeners_for_bind(fallback_listeners, actual_port);

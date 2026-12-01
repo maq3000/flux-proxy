@@ -1090,3 +1090,400 @@ async fn collect_response_body_limited_and_http_handler_enforce_64mib_cap() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[tokio::test]
+async fn bug02_mid_stream_upstream_error_aborts_http1_and_resets_http2_stream() {
+    let raw_upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = raw_upstream.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = raw_upstream.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let ct = if req_text.contains("/sse-abort") {
+                    "text/event-stream"
+                } else {
+                    "video/mp4"
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                // Truncate chunked response mid-stream (no terminating `0\r\n\r\n`)
+                drop(sock);
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, store, tmp_dir) = make_stage44_controller("bug02_abort");
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let proxy_addr: std::net::SocketAddr = format!("127.0.0.1:{}", status.port).parse().unwrap();
+
+    // 1. HTTP/1.1 raw-stream (`video/mp4`) and SSE (`text/event-stream`) must fail on client read instead of returning clean EOF
+    let h1_client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).unwrap())
+        .build()
+        .unwrap();
+
+    for path in ["/video-abort", "/sse-abort"] {
+        let resp = h1_client
+            .get(format!("http://{upstream_addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_err = resp.bytes().await;
+        assert!(
+            body_err.is_err(),
+            "HTTP/1.1 client reading truncated upstream on {path} must observe stream error, got {body_err:?}"
+        );
+    }
+
+    // 2. HTTP/2 client (`h2c` prior knowledge) must observe an RST_STREAM / body error instead of clean END_STREAM
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let h2_req = Request::builder()
+        .method(hyper::Method::GET)
+        .uri(format!("http://{upstream_addr}/video-abort-h2"))
+        .header("host", upstream_addr.to_string())
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let h2_resp = sender.send_request(h2_req).await.unwrap();
+    assert_eq!(h2_resp.status(), StatusCode::OK);
+    let h2_collect = h2_resp.into_body().collect().await;
+    assert!(
+        h2_collect.is_err(),
+        "HTTP/2 client reading truncated upstream must observe RST_STREAM error, got {h2_collect:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let summaries = store.list_summaries();
+    assert_eq!(summaries.len(), 3);
+    assert!(
+        summaries.iter().all(|s| s.error.is_some()),
+        "all truncated sessions must record summary.error, got: {summaries:?}"
+    );
+
+    controller.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn bug02_forwards_http2_and_grpc_trailers_across_buffered_and_streaming_paths() {
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|req: Request<Incoming>| async move {
+                    let path = req.uri().path().to_string();
+                    let (content_type, payload, trailer_msg) = match path.as_str() {
+                        "/grpc-unary" => (
+                            "application/grpc",
+                            Bytes::from_static(b"\x00\x00\x00\x00\x05hello"),
+                            "unary-ok",
+                        ),
+                        "/grpc-stream" => (
+                            "video/mp4",
+                            Bytes::from_static(b"stream-frame-1|stream-frame-2"),
+                            "stream-ok",
+                        ),
+                        _ => (
+                            "text/event-stream",
+                            Bytes::from_static(b"data: hello\n\n"),
+                            "sse-ok",
+                        ),
+                    };
+
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                    trailers.insert(
+                        "grpc-message",
+                        http::HeaderValue::from_str(trailer_msg).unwrap(),
+                    );
+
+                    let frames = vec![
+                        Ok::<_, std::convert::Infallible>(Frame::data(payload)),
+                        Ok(Frame::trailers(trailers)),
+                    ];
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, content_type)
+                            .header("trailer", "grpc-status, grpc-message")
+                            .body(StreamBody::new(futures_util::stream::iter(frames)))
+                            .unwrap(),
+                    )
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, _store, tmp_dir) = make_stage44_controller("bug02_trailers");
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let proxy_addr: std::net::SocketAddr = format!("127.0.0.1:{}", status.port).parse().unwrap();
+
+    // 1. HTTP/2 client verifies trailers across buffered (`application/grpc`), raw-stream (`video/mp4`), and SSE paths
+    let tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(tcp))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    for (path, expected_body, expected_msg) in [
+        (
+            "/grpc-unary",
+            b"\x00\x00\x00\x00\x05hello".as_slice(),
+            "unary-ok",
+        ),
+        (
+            "/grpc-stream",
+            b"stream-frame-1|stream-frame-2".as_slice(),
+            "stream-ok",
+        ),
+        ("/sse-trailers", b"data: hello\n\n".as_slice(), "sse-ok"),
+    ] {
+        let req = Request::builder()
+            .method(hyper::Method::POST)
+            .uri(format!("http://{upstream_addr}{path}"))
+            .header("host", upstream_addr.to_string())
+            .header("te", "trailers")
+            .body(http_body_util::Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.version(), http::Version::HTTP_2);
+        assert_eq!(resp.status(), StatusCode::OK);
+        let collected = resp.into_body().collect().await.unwrap();
+        let trailers = collected
+            .trailers()
+            .unwrap_or_else(|| panic!("expected trailers on HTTP/2 path {path}"));
+        assert_eq!(
+            trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+            Some("0"),
+            "missing grpc-status trailer on {path}"
+        );
+        assert_eq!(
+            trailers.get("grpc-message").and_then(|v| v.to_str().ok()),
+            Some(expected_msg),
+            "missing grpc-message trailer on {path}"
+        );
+        assert_eq!(collected.to_bytes().as_ref(), expected_body);
+    }
+
+    // 2. HTTP/1.1 client also receives chunked trailers on streaming responses
+    let h1_tcp = TcpStream::connect(proxy_addr).await.unwrap();
+    let (mut h1_sender, h1_conn) = hyper::client::conn::http1::Builder::new()
+        .handshake::<_, http_body_util::Empty<Bytes>>(TokioIo::new(h1_tcp))
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = h1_conn.await;
+    });
+    let h1_req = Request::builder()
+        .method(hyper::Method::GET)
+        .uri(format!("http://{upstream_addr}/grpc-stream"))
+        .header("host", upstream_addr.to_string())
+        .header("te", "trailers")
+        .body(http_body_util::Empty::<Bytes>::new())
+        .unwrap();
+    let h1_resp = h1_sender.send_request(h1_req).await.unwrap();
+    assert_eq!(h1_resp.status(), StatusCode::OK);
+    let h1_collected = h1_resp.into_body().collect().await.unwrap();
+    let h1_trailers = h1_collected
+        .trailers()
+        .expect("expected chunked trailers on HTTP/1.1 stream");
+    assert_eq!(
+        h1_trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        h1_trailers.get("grpc-message").and_then(|v| v.to_str().ok()),
+        Some("stream-ok")
+    );
+    assert_eq!(
+        h1_collected.to_bytes().as_ref(),
+        b"stream-frame-1|stream-frame-2"
+    );
+
+    controller.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn bug01_clear_during_streaming_response_does_not_resurrect_session_with_missing_offloaded_request() {
+    use tokio::sync::oneshot;
+
+    let (chunk1_sent_tx, chunk1_sent_rx) = oneshot::channel::<()>();
+    let (release_chunk2_tx, release_chunk2_rx) = oneshot::channel::<()>();
+    let chunk1_tx_cell = Arc::new(std::sync::Mutex::new(Some(chunk1_sent_tx)));
+    let chunk2_rx_cell = Arc::new(std::sync::Mutex::new(Some(release_chunk2_rx)));
+
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = upstream_listener.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let c1_tx = Arc::clone(&chunk1_tx_cell);
+                let c2_rx = Arc::clone(&chunk2_rx_cell);
+                async move {
+                    let _ = req.into_body().collect().await;
+                    let tx = c1_tx.lock().unwrap().take();
+                    let rx = c2_rx.lock().unwrap().take();
+                    let body_stream = async_stream_chunks(tx, rx);
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(CONTENT_TYPE, "video/mp4")
+                            .body(StreamBody::new(body_stream))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = AutoConnBuilder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    fn async_stream_chunks(
+        chunk1_tx: Option<oneshot::Sender<()>>,
+        release_rx: Option<oneshot::Receiver<()>>,
+    ) -> futures_util::stream::BoxStream<
+        'static,
+        Result<Frame<Bytes>, std::convert::Infallible>,
+    > {
+        Box::pin(futures_util::stream::unfold(
+            (0u8, chunk1_tx, release_rx),
+            |(step, mut c1_tx, mut r_rx)| async move {
+                match step {
+                    0 => {
+                        if let Some(tx) = c1_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        Some((
+                            Ok(Frame::data(Bytes::from_static(b"video-chunk-1-"))),
+                            (1, c1_tx, r_rx),
+                        ))
+                    }
+                    1 => {
+                        if let Some(rx) = r_rx.take() {
+                            let _ = rx.await;
+                        }
+                        Some((
+                            Ok(Frame::data(Bytes::from_static(b"video-chunk-2"))),
+                            (2, c1_tx, r_rx),
+                        ))
+                    }
+                    _ => None,
+                }
+            },
+        ))
+    }
+
+    let (controller, _rules, _filters, store, tmp_dir) = make_stage44_controller("bug01_clear");
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let proxy_addr = format!("127.0.0.1:{}", status.port);
+
+    let heavy_req_body = vec![b'R'; BODY_OFFLOAD_THRESHOLD_BYTES + 16 * 1024];
+    let heavy_req_len = heavy_req_body.len();
+
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{proxy_addr}")).unwrap())
+        .build()
+        .unwrap();
+
+    let req_task = tokio::spawn(async move {
+        client
+            .post(format!("http://{upstream_addr}/stream.mp4"))
+            .body(heavy_req_body)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap()
+    });
+
+    // Wait until Phase 1 of `build_and_spawn_raw_stream_response` has recorded status=200 (after
+    // `record_in_flight_session_with_remap` status=0) and chunk 1 is dispatched
+    chunk1_sent_rx.await.unwrap();
+    let session_id = {
+        let mut found = None;
+        for _ in 0..80 {
+            let summaries = store.list_summaries();
+            if let Some(s) = summaries.iter().find(|s| s.status == 200) {
+                found = Some(s.id);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        found.expect("Phase 1 streaming session (status=200) must be visible in store")
+    };
+
+    let phase1_detail = store.get(session_id).expect("Phase 1 detail");
+    assert!(phase1_detail.request_body_offloaded);
+    let loaded_req = store
+        .load_session_body(session_id, false)
+        .expect("offloaded request body readable before Clear");
+    assert_eq!(loaded_req.body_size, heavy_req_len);
+
+    // Trigger Clear mid-stream (deletes RAM entry and offloaded (id, 0) blob, bumps clear_epoch)
+    let epoch_before = store.clear_epoch();
+    store.clear();
+    assert_eq!(store.len(), 0);
+    assert_eq!(store.clear_epoch(), epoch_before + 1);
+
+    // Let upstream finish streaming chunk 2 and close response
+    let _ = release_chunk2_tx.send(());
+    let resp_bytes = req_task.await.unwrap();
+    assert_eq!(resp_bytes.as_ref(), b"video-chunk-1-video-chunk-2");
+
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        store.len(),
+        0,
+        "Phase 2 stream finalization must NOT resurrect a session cleared mid-stream"
+    );
+    assert!(store.get(session_id).is_none());
+
+    // Defense-in-depth check on TrafficStore directly: missing (id, 0) blob clears `request_body_offloaded`
+    let orphan_id = store.allocate_id();
+    let mut orphan_detail = phase1_detail.clone();
+    orphan_detail.summary.id = orphan_id;
+    orphan_detail.request_body_offloaded = true;
+    orphan_detail.request_body_base64.clear();
+    orphan_detail.request_body_text = None;
+    store.insert_with_bodies(orphan_detail, None, None);
+    let checked = store.get(orphan_id).expect("orphan detail inserted");
+    assert!(
+        !checked.request_body_offloaded,
+        "request_body_offloaded must be cleared when offloaded blob (id, 0) does not exist"
+    );
+
+    controller.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

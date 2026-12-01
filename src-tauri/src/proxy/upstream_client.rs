@@ -990,14 +990,14 @@ type ResponseDoneCallback = Box<dyn FnOnce(usize, Instant) + Send + Sync>;
 /// Wraps an outgoing `BoxBody` sent back to the local client and fires an optional completion
 /// callback once the last frame finishes streaming (or when the response body is dropped).
 pub struct TrackedResponseBody {
-    inner: BoxBody<Bytes, Infallible>,
+    inner: BoxBody<Bytes, std::io::Error>,
     bytes_sent: usize,
     on_complete: Option<ResponseDoneCallback>,
 }
 
 impl TrackedResponseBody {
     pub fn new(
-        inner: BoxBody<Bytes, Infallible>,
+        inner: BoxBody<Bytes, std::io::Error>,
         on_complete: impl FnOnce(usize, Instant) + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -1016,7 +1016,7 @@ impl TrackedResponseBody {
 
 impl HttpBody for TrackedResponseBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -1029,7 +1029,10 @@ impl HttpBody for TrackedResponseBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(err))) => match err {},
+            Poll::Ready(Some(Err(err))) => {
+                self.finish();
+                Poll::Ready(Some(Err(err)))
+            }
             Poll::Ready(None) => {
                 self.finish();
                 Poll::Ready(None)

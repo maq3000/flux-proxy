@@ -30,8 +30,8 @@ use crate::scripting::{
 use crate::storage::BODY_OFFLOAD_THRESHOLD_BYTES;
 
 use super::{
-    parse_sse_events_from_bytes, ClientConnContext, ProxyBoxBody, SharedProxyContext,
-    FLUXPROXY_ERROR_HEADER, MAX_CAPTURED_BODY_BYTES,
+    parse_sse_events_from_bytes, ClientConnContext, ProxyBodyError, ProxyBoxBody,
+    SharedProxyContext, FLUXPROXY_ERROR_HEADER, MAX_CAPTURED_BODY_BYTES,
 };
 
 #[inline]
@@ -83,6 +83,83 @@ pub(super) fn record_completed_session(
     let summary = detail.summary.clone();
     ctx.store
         .insert_with_bodies(detail, raw_req_body, raw_resp_body);
+    let _ = ctx.event_tx.send(summary);
+    true
+}
+
+pub(super) fn record_completed_session_with_epoch(
+    ctx: &SharedProxyContext,
+    mut detail: SessionDetail,
+    raw_req_body: Option<&[u8]>,
+    raw_resp_body: Option<&[u8]>,
+) -> (bool, u64) {
+    let existing = ctx.store.get_in_ram(detail.summary.id);
+    if let Some(ref existing_detail) = existing {
+        if detail.summary.comment.is_none() {
+            detail.summary.comment = existing_detail.summary.comment.clone();
+        }
+        if detail.summary.marked_color.is_none() {
+            detail.summary.marked_color = existing_detail.summary.marked_color.clone();
+        }
+    }
+
+    if !evaluate_should_store_session(ctx, &detail.summary) {
+        if existing.is_some() {
+            ctx.store.remove_many(&[detail.summary.id]);
+            let _ = ctx.removed_tx.send(vec![detail.summary.id]);
+        }
+        ctx.store.increment_dropped_sessions();
+        ctx.stats_dirty.store(true, Ordering::Relaxed);
+        return (false, ctx.store.clear_epoch());
+    }
+
+    let summary = detail.summary.clone();
+    let (recorded, epoch) =
+        ctx.store
+            .insert_with_bodies_and_epoch(detail, raw_req_body, raw_resp_body);
+    if recorded {
+        let _ = ctx.event_tx.send(summary);
+    }
+    (recorded, epoch)
+}
+
+pub(super) fn record_completed_streaming_session(
+    ctx: &SharedProxyContext,
+    mut detail: SessionDetail,
+    raw_req_body: Option<&[u8]>,
+    expected_clear_epoch: u64,
+    require_existing: bool,
+) -> bool {
+    let existing = ctx.store.get_in_ram(detail.summary.id);
+    if let Some(ref existing_detail) = existing {
+        if detail.summary.comment.is_none() {
+            detail.summary.comment = existing_detail.summary.comment.clone();
+        }
+        if detail.summary.marked_color.is_none() {
+            detail.summary.marked_color = existing_detail.summary.marked_color.clone();
+        }
+    }
+
+    if !evaluate_should_store_session(ctx, &detail.summary) {
+        if existing.is_some() {
+            ctx.store.remove_many(&[detail.summary.id]);
+            let _ = ctx.removed_tx.send(vec![detail.summary.id]);
+        }
+        ctx.store.increment_dropped_sessions();
+        ctx.stats_dirty.store(true, Ordering::Relaxed);
+        return false;
+    }
+
+    let summary = detail.summary.clone();
+    if !ctx.store.insert_with_bodies_if_epoch(
+        detail,
+        raw_req_body,
+        None,
+        expected_clear_epoch,
+        require_existing,
+    ) {
+        return false;
+    }
     let _ = ctx.event_tx.send(summary);
     true
 }
@@ -508,8 +585,66 @@ pub(super) fn record_and_return_error_with_opts_and_code(
     plain_response_with_proxy_error(status_code, &err_msg, proxy_error_code)
 }
 
+struct FullWithTrailers {
+    data: Option<Bytes>,
+    trailers: Option<http::HeaderMap>,
+}
+
+impl hyper::body::Body for FullWithTrailers {
+    type Data = Bytes;
+    type Error = ProxyBodyError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(data) = self.data.take() {
+            if !data.is_empty() {
+                return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(data))));
+            }
+        }
+        if let Some(trailers) = self.trailers.take() {
+            if !trailers.is_empty() {
+                return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::trailers(trailers))));
+            }
+        }
+        std::task::Poll::Ready(None)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.data.as_ref().is_none_or(Bytes::is_empty)
+            && self
+                .trailers
+                .as_ref()
+                .is_none_or(http::HeaderMap::is_empty)
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        if self.trailers.as_ref().is_some_and(|t| !t.is_empty()) {
+            hyper::body::SizeHint::default()
+        } else {
+            let len = self.data.as_ref().map_or(0, Bytes::len) as u64;
+            hyper::body::SizeHint::with_exact(len)
+        }
+    }
+}
+
 pub(super) fn boxed_full(bytes: Bytes) -> ProxyBoxBody {
-    Full::new(bytes).boxed()
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+pub(super) fn boxed_body_with_trailers(
+    bytes: Bytes,
+    trailers: Option<http::HeaderMap>,
+) -> ProxyBoxBody {
+    match trailers {
+        Some(map) if !map.is_empty() => FullWithTrailers {
+            data: (!bytes.is_empty()).then_some(bytes),
+            trailers: Some(map),
+        }
+        .boxed(),
+        _ => boxed_full(bytes),
+    }
 }
 
 pub(super) fn plain_response(status: StatusCode, msg: &str) -> Response<ProxyBoxBody> {
@@ -943,8 +1078,10 @@ pub(super) fn filter_outbound_request_headers(
         .iter()
         .filter(|h| {
             let trimmed = h.name.trim();
+            let allow_te_trailers = trimmed.eq_ignore_ascii_case("te")
+                && h.value.trim().eq_ignore_ascii_case("trailers");
             !trimmed.is_empty()
-                && !is_hop_by_hop_header(trimmed)
+                && (!is_hop_by_hop_header(trimmed) || allow_te_trailers)
                 && !trimmed.eq_ignore_ascii_case("content-length")
                 && !(strip_host && trimmed.eq_ignore_ascii_case("host"))
         })
@@ -960,7 +1097,7 @@ pub(super) fn should_forward_response_header(
     strip_content_length: bool,
 ) -> bool {
     !trimmed_name.is_empty()
-        && !is_hop_by_hop_header(trimmed_name)
+        && (!is_hop_by_hop_header(trimmed_name) || trimmed_name.eq_ignore_ascii_case("trailer"))
         && !(strip_content_encoding && trimmed_name.eq_ignore_ascii_case("content-encoding"))
         && !(strip_content_length && trimmed_name.eq_ignore_ascii_case("content-length"))
         && !(strip_alt_svc && is_alt_svc_header(trimmed_name))

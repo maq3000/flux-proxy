@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -37,8 +36,8 @@ use super::{
     is_loopback_or_unspecified_host, parse_host_and_optional_port, plain_response,
     record_completed_session, record_in_flight_session_with_remap,
     request_targets_loopback_or_unspecified, resolve_protocol_label,
-    should_use_host_mtls_for_peer, ClientConnContext, ProxyBoxBody, SharedProxyContext,
-    MAX_BUFFERED_RESPONSE_BODY_BYTES, MAX_CAPTURED_BODY_BYTES,
+    should_use_host_mtls_for_peer, ClientConnContext, ProxyBodyError, ProxyBoxBody,
+    SharedProxyContext, MAX_BUFFERED_RESPONSE_BODY_BYTES, MAX_CAPTURED_BODY_BYTES,
     MAX_CAPTURED_REQUEST_BODY_BYTES, MAX_CONTENT_ENCODING_LAYERS, STREAM_TEXT_PREVIEW_MAX_BYTES,
     ZSTD_SPAWN_BLOCKING_THRESHOLD_BYTES,
 };
@@ -77,11 +76,30 @@ pub(super) enum ResponseBodyReadError {
 }
 
 pub(super) enum ResponseBodyCollectOutcome<B> {
-    Complete(Bytes),
+    Complete {
+        bytes: Bytes,
+        trailers: Option<http::HeaderMap>,
+    },
     Spilled {
         prefix: Vec<Bytes>,
         remaining: B,
     },
+}
+
+fn merge_trailers(dest: &mut Option<http::HeaderMap>, incoming: http::HeaderMap) {
+    if incoming.is_empty() {
+        return;
+    }
+    let map = dest.get_or_insert_with(http::HeaderMap::new);
+    let mut current_name: Option<http::HeaderName> = None;
+    for (name_opt, val) in incoming {
+        if let Some(name) = name_opt {
+            current_name = Some(name);
+        }
+        if let Some(ref name) = current_name {
+            map.append(name.clone(), val);
+        }
+    }
 }
 
 pub(super) async fn collect_response_body_or_spill<B>(
@@ -98,7 +116,13 @@ where
         || throttle.is_offline();
     if spill_threshold.is_none() && !use_throttle {
         return match Limited::new(body, max_bytes).collect().await {
-            Ok(collected) => Ok(ResponseBodyCollectOutcome::Complete(collected.to_bytes())),
+            Ok(collected) => {
+                let trailers = collected.trailers().cloned().filter(|t| !t.is_empty());
+                Ok(ResponseBodyCollectOutcome::Complete {
+                    bytes: collected.to_bytes(),
+                    trailers,
+                })
+            }
             Err(err) => {
                 if err.is::<LengthLimitError>() {
                     Err(ResponseBodyReadError::PayloadTooLarge {
@@ -117,56 +141,72 @@ where
 
     let mut collected: Vec<u8> = Vec::new();
     let mut prefix_chunks: Vec<Bytes> = Vec::new();
+    let mut trailers: Option<http::HeaderMap> = None;
     let mut bytes_read: usize = 0;
     let mut pacer = BandwidthPacer::new();
 
     loop {
         match body.frame().await {
-            Some(Ok(frame)) => {
-                let Some(chunk) = frame.into_data().ok().filter(|c| !c.is_empty()) else {
-                    continue;
-                };
-                if spill_threshold.is_none() && bytes_read.saturating_add(chunk.len()) > max_bytes {
-                    return Err(ResponseBodyReadError::PayloadTooLarge {
-                        limit: max_bytes,
-                        bytes_read,
-                    });
-                }
-                if use_throttle {
-                    if let Err(err) = pacer.pace(throttle, chunk.len(), true).await {
-                        return Err(ResponseBodyReadError::Throttle {
-                            message: err.to_string(),
+            Some(Ok(frame)) => match frame.into_data() {
+                Ok(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if spill_threshold.is_none() && bytes_read.saturating_add(chunk.len()) > max_bytes
+                    {
+                        return Err(ResponseBodyReadError::PayloadTooLarge {
+                            limit: max_bytes,
                             bytes_read,
                         });
                     }
-                }
-                bytes_read = bytes_read.saturating_add(chunk.len());
-                if let Some(threshold) = spill_threshold {
-                    prefix_chunks.push(chunk);
-                    if bytes_read > threshold {
-                        return Ok(ResponseBodyCollectOutcome::Spilled {
-                            prefix: prefix_chunks,
-                            remaining: body,
-                        });
+                    if use_throttle {
+                        if let Err(err) = pacer.pace(throttle, chunk.len(), true).await {
+                            return Err(ResponseBodyReadError::Throttle {
+                                message: err.to_string(),
+                                bytes_read,
+                            });
+                        }
                     }
-                } else {
-                    collected.extend_from_slice(&chunk);
+                    bytes_read = bytes_read.saturating_add(chunk.len());
+                    if let Some(threshold) = spill_threshold {
+                        prefix_chunks.push(chunk);
+                        if bytes_read > threshold {
+                            return Ok(ResponseBodyCollectOutcome::Spilled {
+                                prefix: prefix_chunks,
+                                remaining: body,
+                            });
+                        }
+                    } else {
+                        collected.extend_from_slice(&chunk);
+                    }
                 }
-            }
+                Err(frame) => {
+                    if let Ok(incoming_trailers) = frame.into_trailers() {
+                        merge_trailers(&mut trailers, incoming_trailers);
+                    }
+                }
+            },
             None => {
                 if spill_threshold.is_some() {
                     if prefix_chunks.len() == 1 {
-                        return Ok(ResponseBodyCollectOutcome::Complete(
-                            prefix_chunks.into_iter().next().unwrap_or_default(),
-                        ));
+                        return Ok(ResponseBodyCollectOutcome::Complete {
+                            bytes: prefix_chunks.into_iter().next().unwrap_or_default(),
+                            trailers,
+                        });
                     }
                     let mut flat = Vec::with_capacity(bytes_read);
                     for c in prefix_chunks {
                         flat.extend_from_slice(&c);
                     }
-                    return Ok(ResponseBodyCollectOutcome::Complete(Bytes::from(flat)));
+                    return Ok(ResponseBodyCollectOutcome::Complete {
+                        bytes: Bytes::from(flat),
+                        trailers,
+                    });
                 }
-                return Ok(ResponseBodyCollectOutcome::Complete(Bytes::from(collected)));
+                return Ok(ResponseBodyCollectOutcome::Complete {
+                    bytes: Bytes::from(collected),
+                    trailers,
+                });
             }
             Some(Err(err)) => {
                 return Err(ResponseBodyReadError::Transport {
@@ -188,7 +228,7 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     match collect_response_body_or_spill(body, throttle, max_bytes, None).await? {
-        ResponseBodyCollectOutcome::Complete(bytes) => Ok(bytes),
+        ResponseBodyCollectOutcome::Complete { bytes, .. } => Ok(bytes),
         ResponseBodyCollectOutcome::Spilled { .. } => unreachable!(),
     }
 }
@@ -1755,7 +1795,7 @@ pub(super) async fn handle_intercepted_request(
             record_completed_session(&ctx, initial_detail, Some(capped_req), None);
         }
 
-        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Frame<Bytes>, ProxyBodyError>>(64);
         let sse_ctx = ctx.clone();
         let sse_lifecycle = client_conn.lifecycle.clone();
         let (sse_host, sse_opt_port) = parse_host_and_optional_port(&host_header);
@@ -1854,6 +1894,7 @@ pub(super) async fn handle_intercepted_request(
             let mut total_bytes = 0usize;
             let mut total_wire_bytes = 0usize;
             let mut last_sse_emit: Option<Instant> = None;
+            let mut sse_stream_error: Option<String> = None;
             let mut download_pacer = BandwidthPacer::new();
             let mut abort_sig = sse_lifecycle.clone();
             let mut drain_expire_sig = sse_lifecycle.clone();
@@ -1863,8 +1904,20 @@ pub(super) async fn handle_intercepted_request(
             loop {
                 let maybe_frame = tokio::select! {
                     biased;
-                    _ = abort_sig.wait_abort() => break,
-                    _ = drain_expire_sig.wait_drain_expired() => break,
+                    _ = abort_sig.wait_abort() => {
+                        let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "Proxy aborted SSE stream",
+                        )));
+                        break;
+                    }
+                    _ = drain_expire_sig.wait_drain_expired() => {
+                        let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "Proxy drain deadline expired for SSE stream",
+                        )));
+                        break;
+                    }
                     changed = config_rx.changed(), if !config_closed => {
                         if changed.is_err() {
                             config_closed = true;
@@ -1877,77 +1930,176 @@ pub(super) async fn handle_intercepted_request(
                                     ConnectTunnelDecision::Passthrough(_)
                                 ))
                         {
+                            let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionAborted,
+                                "Proxy terminated SSE stream after filter policy change",
+                            )));
                             break;
                         }
                         continue;
                     }
                     res = upstream_resp_body.frame() => res,
                 };
-                let Some(Ok(frame)) = maybe_frame else {
-                    break;
-                };
-                let Some(chunk) = frame.into_data().ok().filter(|c| !c.is_empty()) else {
-                    continue;
-                };
-                total_wire_bytes = total_wire_bytes.saturating_add(chunk.len());
-                if download_pacer.pace(&sse_ctx.throttle, chunk.len(), true).await.is_err() {
-                    break;
-                }
-                let effective_chunk = if let Some(dec) = decoder.as_mut() {
-                    match dec.write_and_take(&chunk) {
-                        Ok(decoded) if decoded.is_empty() => continue,
-                        Ok(decoded) => Bytes::from(decoded),
-                        Err(err) => {
-                            tracing::warn!("SSE stream decode error: {err}");
-                            break;
+                match maybe_frame {
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(chunk) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            total_wire_bytes = total_wire_bytes.saturating_add(chunk.len());
+                            if let Err(err) =
+                                download_pacer.pace(&sse_ctx.throttle, chunk.len(), true).await
+                            {
+                                let msg = err.to_string();
+                                sse_stream_error = Some(msg.clone());
+                                let send_err = std::io::Error::other(msg);
+                                tokio::select! {
+                                    biased;
+                                    _ = abort_sig.wait_abort() => {}
+                                    _ = drain_expire_sig.wait_drain_expired() => {}
+                                    _ = chunk_tx.send(Err(send_err)) => {}
+                                }
+                                break;
+                            }
+                            let effective_chunk = if let Some(dec) = decoder.as_mut() {
+                                match dec.write_and_take(&chunk) {
+                                    Ok(decoded) if decoded.is_empty() => continue,
+                                    Ok(decoded) => Bytes::from(decoded),
+                                    Err(err) => {
+                                        tracing::warn!("SSE stream decode error: {err}");
+                                        let msg = format!("SSE stream decode error: {err}");
+                                        sse_stream_error = Some(msg.clone());
+                                        let send_err =
+                                            std::io::Error::new(std::io::ErrorKind::InvalidData, msg);
+                                        tokio::select! {
+                                            biased;
+                                            _ = abort_sig.wait_abort() => {}
+                                            _ = drain_expire_sig.wait_drain_expired() => {}
+                                            _ = chunk_tx.send(Err(send_err)) => {}
+                                        }
+                                        break;
+                                    }
+                                }
+                            } else {
+                                chunk
+                            };
+
+                            let chunk_offset_ms = start.elapsed().as_millis() as u64;
+                            total_bytes = total_bytes.saturating_add(effective_chunk.len());
+                            if !sse_lifecycle.is_capture_suppressed() {
+                                record_sse_chunk(
+                                    &sse_ctx,
+                                    session_id,
+                                    &effective_chunk,
+                                    &mut pending_parse_buf,
+                                    &mut total_parsed_events,
+                                    total_bytes,
+                                    chunk_offset_ms,
+                                    MAX_SSE_EVENTS,
+                                    &mut last_sse_emit,
+                                );
+                            }
+
+                            let send_ok = tokio::select! {
+                                biased;
+                                _ = abort_sig.wait_abort() => false,
+                                _ = drain_expire_sig.wait_drain_expired() => false,
+                                res = chunk_tx.send(Ok(Frame::data(effective_chunk))) => res.is_ok(),
+                            };
+                            if !send_ok {
+                                break;
+                            }
                         }
-                    }
-                } else {
-                    chunk
-                };
-
-                let chunk_offset_ms = start.elapsed().as_millis() as u64;
-                total_bytes = total_bytes.saturating_add(effective_chunk.len());
-                if !sse_lifecycle.is_capture_suppressed() {
-                    record_sse_chunk(
-                        &sse_ctx,
-                        session_id,
-                        &effective_chunk,
-                        &mut pending_parse_buf,
-                        &mut total_parsed_events,
-                        total_bytes,
-                        chunk_offset_ms,
-                        MAX_SSE_EVENTS,
-                        &mut last_sse_emit,
-                    );
-                }
-
-                if chunk_tx.send(Ok(Frame::data(effective_chunk))).await.is_err() {
-                    break;
-                }
-            }
-
-            if let Some(dec) = decoder {
-                let tail_decoded = dec.flush_tail();
-                if !tail_decoded.is_empty() {
-                    let chunk_offset_ms = start.elapsed().as_millis() as u64;
-                    total_bytes = total_bytes.saturating_add(tail_decoded.len());
-                    if !sse_lifecycle.is_capture_suppressed() {
-                        record_sse_chunk(
-                            &sse_ctx,
-                            session_id,
-                            &tail_decoded,
-                            &mut pending_parse_buf,
-                            &mut total_parsed_events,
-                            total_bytes,
-                            chunk_offset_ms,
-                            MAX_SSE_EVENTS,
-                            &mut last_sse_emit,
+                        Err(frame) => {
+                            if let Ok(trailers) = frame.into_trailers() {
+                                if let Some(dec) = decoder.take() {
+                                    let tail_decoded = dec.flush_tail();
+                                    if !tail_decoded.is_empty() {
+                                        let chunk_offset_ms = start.elapsed().as_millis() as u64;
+                                        total_bytes =
+                                            total_bytes.saturating_add(tail_decoded.len());
+                                        if !sse_lifecycle.is_capture_suppressed() {
+                                            record_sse_chunk(
+                                                &sse_ctx,
+                                                session_id,
+                                                &tail_decoded,
+                                                &mut pending_parse_buf,
+                                                &mut total_parsed_events,
+                                                total_bytes,
+                                                chunk_offset_ms,
+                                                MAX_SSE_EVENTS,
+                                                &mut last_sse_emit,
+                                            );
+                                        }
+                                        let send_ok = tokio::select! {
+                                            biased;
+                                            _ = abort_sig.wait_abort() => false,
+                                            _ = drain_expire_sig.wait_drain_expired() => false,
+                                            res = chunk_tx.send(Ok(Frame::data(Bytes::from(tail_decoded)))) => res.is_ok(),
+                                        };
+                                        if !send_ok {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !trailers.is_empty() {
+                                    let send_ok = tokio::select! {
+                                        biased;
+                                        _ = abort_sig.wait_abort() => false,
+                                        _ = drain_expire_sig.wait_drain_expired() => false,
+                                        res = chunk_tx.send(Ok(Frame::trailers(trailers))) => res.is_ok(),
+                                    };
+                                    if !send_ok {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    None => break,
+                    Some(Err(err)) => {
+                        let chain = format_error_chain(&err);
+                        tracing::warn!(
+                            "Upstream SSE stream error for session #{session_id} after {total_bytes} bytes: {chain}"
                         );
+                        let err_msg = format!("Upstream SSE stream error: {chain}");
+                        sse_stream_error = Some(err_msg.clone());
+                        let send_err = std::io::Error::other(err_msg);
+                        tokio::select! {
+                            biased;
+                            _ = abort_sig.wait_abort() => {}
+                            _ = drain_expire_sig.wait_drain_expired() => {}
+                            _ = chunk_tx.send(Err(send_err)) => {}
+                        }
+                        break;
                     }
-                    let _ = chunk_tx.send(Ok(Frame::data(Bytes::from(tail_decoded)))).await;
                 }
             }
+
+            if sse_stream_error.is_none() {
+                if let Some(dec) = decoder.take() {
+                    let tail_decoded = dec.flush_tail();
+                    if !tail_decoded.is_empty() {
+                        let chunk_offset_ms = start.elapsed().as_millis() as u64;
+                        total_bytes = total_bytes.saturating_add(tail_decoded.len());
+                        if !sse_lifecycle.is_capture_suppressed() {
+                            record_sse_chunk(
+                                &sse_ctx,
+                                session_id,
+                                &tail_decoded,
+                                &mut pending_parse_buf,
+                                &mut total_parsed_events,
+                                total_bytes,
+                                chunk_offset_ms,
+                                MAX_SSE_EVENTS,
+                                &mut last_sse_emit,
+                            );
+                        }
+                        let _ = chunk_tx.send(Ok(Frame::data(Bytes::from(tail_decoded)))).await;
+                    }
+                }
+            }
+            drop(chunk_tx);
 
             if !sse_lifecycle.is_capture_suppressed() {
                 // Flush any trailing partial SSE block and finalize Base64/text/SQLite offload once
@@ -1972,6 +2124,9 @@ pub(super) async fn handle_intercepted_request(
                 let overall_ms = duration_ms_f64(done_instant.saturating_duration_since(start));
                 if let Some(updated_summary) =
                     sse_ctx.store.update_session_telemetry(session_id, |detail| {
+                        if let Some(ref err_msg) = sse_stream_error {
+                            detail.summary.error = Some(err_msg.clone());
+                        }
                         let timings = detail.timings.get_or_insert_with(Default::default);
                         timings.server_done_response = Some(done_at.clone());
                         timings.client_done_response = Some(done_at);
@@ -2091,7 +2246,7 @@ pub(super) async fn handle_intercepted_request(
         && resp_content_length.is_none();
     let spill_threshold = can_spill_to_stream.then_some(BODY_OFFLOAD_THRESHOLD_BYTES);
 
-    let raw_resp_bytes = match collect_response_body_or_spill(
+    let (raw_resp_bytes, resp_trailers) = match collect_response_body_or_spill(
         upstream_resp_body,
         &ctx.throttle,
         MAX_BUFFERED_RESPONSE_BODY_BYTES,
@@ -2099,7 +2254,7 @@ pub(super) async fn handle_intercepted_request(
     )
     .await
     {
-        Ok(ResponseBodyCollectOutcome::Complete(bytes)) => bytes,
+        Ok(ResponseBodyCollectOutcome::Complete { bytes, trailers }) => (bytes, trailers),
         Ok(ResponseBodyCollectOutcome::Spilled {
             prefix, remaining, ..
         }) => {
@@ -2469,14 +2624,16 @@ pub(super) async fn handle_intercepted_request(
         record_completed_session(&ctx, detail, Some(capped_req), Some(capped_resp));
     }
 
+    let has_trailers = resp_trailers.as_ref().is_some_and(|t| !t.is_empty());
     let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
     let preserve_head_content_length =
-        is_head_request && resp_bytes.is_empty() && !resp_body_modified;
-    let preserve_original_content_length = preserve_head_content_length
-        || (!decoded_any_encoding
-            && !remaining_content_encodings.is_empty()
-            && !resp_body_modified
-            && !resp_headers_replaced_by_bp);
+        is_head_request && resp_bytes.is_empty() && !resp_body_modified && !has_trailers;
+    let preserve_original_content_length = !has_trailers
+        && (preserve_head_content_length
+            || (!decoded_any_encoding
+                && !remaining_content_encodings.is_empty()
+                && !resp_body_modified
+                && !resp_headers_replaced_by_bp));
     let mut builder =
         Response::builder().status(StatusCode::from_u16(final_status).unwrap_or(StatusCode::OK));
     for h in &resp_headers {
@@ -2485,7 +2642,8 @@ pub(super) async fn handle_intercepted_request(
         // Re-emit only encodings that were not decoded, and preserve upstream `Content-Length` for
         // empty `HEAD` responses (and unmodified undecoded responses).
         // Also strip HTTP/3 QUIC discovery headers (`alt-svc`, `alternate-protocol`) when enabled.
-        let keep_cl = trimmed.eq_ignore_ascii_case("content-length")
+        let keep_cl = !has_trailers
+            && trimmed.eq_ignore_ascii_case("content-length")
             && (preserve_head_content_length
                 || (preserve_original_content_length
                     && h.value.trim().parse::<usize>().ok() == Some(resp_bytes.len())));
@@ -2498,13 +2656,34 @@ pub(super) async fn handle_intercepted_request(
             }
         }
     }
+    if has_trailers
+        && req_version != http::Version::HTTP_2
+        && !resp_headers
+            .iter()
+            .any(|h| h.name.trim().eq_ignore_ascii_case("trailer"))
+    {
+        if let Some(ref trailer_map) = resp_trailers {
+            let mut trailer_names: Vec<String> = Vec::new();
+            for name in trailer_map.keys() {
+                let s = name.as_str();
+                if !trailer_names.iter().any(|existing| existing.eq_ignore_ascii_case(s)) {
+                    trailer_names.push(s.to_string());
+                }
+            }
+            if !trailer_names.is_empty() {
+                builder = builder.header("Trailer", trailer_names.join(", "));
+            }
+        }
+    }
     if !remaining_content_encodings.is_empty() {
         builder = builder.header("Content-Encoding", remaining_content_encodings.join(", "));
     }
 
     let ctx_for_send = Arc::clone(&ctx);
     let send_lifecycle = client_conn.lifecycle.clone();
-    let tracked_body = TrackedResponseBody::new(boxed_full(resp_bytes), move |_bytes_sent, done_instant| {
+    let tracked_body = TrackedResponseBody::new(
+        boxed_body_with_trailers(resp_bytes, resp_trailers),
+        move |_bytes_sent, done_instant| {
         if send_lifecycle.is_capture_suppressed() {
             return;
         }
@@ -2675,10 +2854,10 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
         transfer_stats: Some(base_stats),
     };
 
-    let initial_recorded = if !client_conn.is_capture_suppressed() {
-        record_completed_session(&ctx, initial_detail.clone(), Some(capped_req), None)
+    let (initial_recorded, initial_clear_epoch) = if !client_conn.is_capture_suppressed() {
+        record_completed_session_with_epoch(&ctx, initial_detail.clone(), Some(capped_req), None)
     } else {
-        false
+        (false, ctx.store.clear_epoch())
     };
     let req_body_for_deferred_end = if initial_recorded {
         None
@@ -2691,7 +2870,7 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
     let (stream_host, stream_opt_port) = parse_host_and_optional_port(&host_header);
     let stream_port = stream_opt_port.unwrap_or_else(|| default_port_for_scheme(&scheme_str));
     let stream_is_https = scheme_str.eq_ignore_ascii_case("https");
-    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
+    let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Frame<Bytes>, ProxyBodyError>>(32);
     let stream_ctx = ctx.clone();
 
     tokio::spawn(async move {
@@ -2708,6 +2887,10 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
 
         for chunk in prefix_chunks {
             if abort_sig.is_aborted() {
+                let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    "Proxy aborted response stream",
+                )));
                 aborted_early = true;
                 break;
             }
@@ -2719,10 +2902,18 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
             tokio::select! {
                 biased;
                 _ = abort_sig.wait_abort() => {
+                    let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "Proxy aborted response stream",
+                    )));
                     aborted_early = true;
                     break;
                 }
                 _ = drain_expire_sig.wait_drain_expired() => {
+                    let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "Proxy drain deadline expired for response stream",
+                    )));
                     aborted_early = true;
                     break;
                 }
@@ -2739,8 +2930,20 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
             loop {
                 let next_frame = tokio::select! {
                     biased;
-                    _ = abort_sig.wait_abort() => break,
-                    _ = drain_expire_sig.wait_drain_expired() => break,
+                    _ = abort_sig.wait_abort() => {
+                        let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "Proxy aborted response stream",
+                        )));
+                        break;
+                    }
+                    _ = drain_expire_sig.wait_drain_expired() => {
+                        let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "Proxy drain deadline expired for response stream",
+                        )));
+                        break;
+                    }
                     changed = config_rx.changed(), if !config_closed => {
                         if changed.is_err() {
                             config_closed = true;
@@ -2753,6 +2956,10 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
                                     ConnectTunnelDecision::Passthrough(_)
                                 ))
                         {
+                            let _ = chunk_tx.try_send(Err(std::io::Error::new(
+                                std::io::ErrorKind::ConnectionAborted,
+                                "Proxy terminated response stream after filter policy change",
+                            )));
                             break;
                         }
                         continue;
@@ -2760,50 +2967,91 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
                     res = upstream_resp_body.frame() => res,
                 };
                 match next_frame {
-                    Some(Ok(frame)) => {
-                        let Some(chunk) = frame.into_data().ok().filter(|c| !c.is_empty()) else {
-                            continue;
-                        };
-                        if let Err(err) = download_pacer.pace(&stream_ctx.throttle, chunk.len(), true).await {
-                            stream_error = Some(err.to_string());
-                            break;
-                        }
-                        total_bytes = total_bytes.saturating_add(chunk.len());
-
-                        if capture_text_preview
-                            && preview_accum.len() < STREAM_TEXT_PREVIEW_MAX_BYTES
-                        {
-                            let room = STREAM_TEXT_PREVIEW_MAX_BYTES - preview_accum.len();
-                            preview_accum.extend_from_slice(&chunk[..chunk.len().min(room)]);
-                        }
-
-                        if chunk_tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                            break;
-                        }
-
-                        if !stream_lifecycle.is_capture_suppressed()
-                            && last_emit.elapsed() >= Duration::from_millis(150)
-                        {
-                            last_emit = Instant::now();
-                            let cur_elapsed = start.elapsed().as_millis() as u64;
-                            if let Some(updated_summary) =
-                                stream_ctx.store.update_streaming_progress(
-                                    session_id,
-                                    total_bytes,
-                                    cur_elapsed,
-                                )
+                    Some(Ok(frame)) => match frame.into_data() {
+                        Ok(chunk) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            if let Err(err) =
+                                download_pacer.pace(&stream_ctx.throttle, chunk.len(), true).await
                             {
-                                let _ = stream_ctx.event_tx.send(updated_summary);
+                                let msg = err.to_string();
+                                stream_error = Some(msg.clone());
+                                let send_err = std::io::Error::other(msg);
+                                tokio::select! {
+                                    biased;
+                                    _ = abort_sig.wait_abort() => {}
+                                    _ = drain_expire_sig.wait_drain_expired() => {}
+                                    _ = chunk_tx.send(Err(send_err)) => {}
+                                }
+                                break;
+                            }
+                            total_bytes = total_bytes.saturating_add(chunk.len());
+
+                            if capture_text_preview
+                                && preview_accum.len() < STREAM_TEXT_PREVIEW_MAX_BYTES
+                            {
+                                let room = STREAM_TEXT_PREVIEW_MAX_BYTES - preview_accum.len();
+                                preview_accum.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                            }
+
+                            let send_ok = tokio::select! {
+                                biased;
+                                _ = abort_sig.wait_abort() => false,
+                                _ = drain_expire_sig.wait_drain_expired() => false,
+                                res = chunk_tx.send(Ok(Frame::data(chunk))) => res.is_ok(),
+                            };
+                            if !send_ok {
+                                break;
+                            }
+
+                            if !stream_lifecycle.is_capture_suppressed()
+                                && last_emit.elapsed() >= Duration::from_millis(150)
+                            {
+                                last_emit = Instant::now();
+                                let cur_elapsed = start.elapsed().as_millis() as u64;
+                                if let Some(updated_summary) =
+                                    stream_ctx.store.update_streaming_progress(
+                                        session_id,
+                                        total_bytes,
+                                        cur_elapsed,
+                                    )
+                                {
+                                    let _ = stream_ctx.event_tx.send(updated_summary);
+                                }
                             }
                         }
-                    }
+                        Err(frame) => {
+                            if let Ok(trailers) = frame.into_trailers() {
+                                if !trailers.is_empty() {
+                                    let send_ok = tokio::select! {
+                                        biased;
+                                        _ = abort_sig.wait_abort() => false,
+                                        _ = drain_expire_sig.wait_drain_expired() => false,
+                                        res = chunk_tx.send(Ok(Frame::trailers(trailers))) => res.is_ok(),
+                                    };
+                                    if !send_ok {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
                     None => break,
                     Some(Err(err)) => {
                         let chain = format_error_chain(&err);
                         tracing::warn!(
                             "Upstream stream chunk error for session #{session_id} after {total_bytes} bytes: {chain}"
                         );
-                        stream_error = Some(format!("Upstream response stream error: {chain}"));
+                        let err_msg = format!("Upstream response stream error: {chain}");
+                        stream_error = Some(err_msg.clone());
+                        let send_err = std::io::Error::other(err_msg);
+                        tokio::select! {
+                            biased;
+                            _ = abort_sig.wait_abort() => {}
+                            _ = drain_expire_sig.wait_drain_expired() => {}
+                            _ = chunk_tx.send(Err(send_err)) => {}
+                        }
                         break;
                     }
                 }
@@ -2815,6 +3063,13 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
         if stream_lifecycle.is_capture_suppressed() {
             return;
         }
+        if stream_ctx.store.clear_epoch() != initial_clear_epoch {
+            return;
+        }
+        let existing_detail = stream_ctx.store.get(session_id);
+        if initial_recorded && existing_detail.is_none() {
+            return;
+        }
 
         let done_instant = Instant::now();
         let done_at = timestamp_at_instant(start, start_utc, done_instant);
@@ -2824,7 +3079,7 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
         );
         let overall_ms = duration_ms_f64(done_instant.saturating_duration_since(start));
 
-        let mut final_detail = stream_ctx.store.get(session_id).unwrap_or(initial_detail);
+        let mut final_detail = existing_detail.unwrap_or(initial_detail);
         final_detail.summary.body_size = total_bytes;
         final_detail.summary.duration_ms = final_duration_ms;
         if let Some(ref err_msg) = stream_error {
@@ -2864,11 +3119,12 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
         }
 
         if initial_recorded || stream_error.is_some() || total_bytes > 0 {
-            let _ = record_completed_session(
+            let _ = record_completed_streaming_session(
                 &stream_ctx,
                 final_detail,
                 req_body_for_deferred_end.as_deref(),
-                None,
+                initial_clear_epoch,
+                initial_recorded,
             );
         }
     });

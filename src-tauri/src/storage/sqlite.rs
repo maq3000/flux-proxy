@@ -89,6 +89,11 @@ enum SqliteCommand {
         kind: i64,
         reply: mpsc::SyncSender<Result<Option<Vec<u8>>, ProxyError>>,
     },
+    HasOffloadedBody {
+        session_id: u64,
+        kind: i64,
+        reply: mpsc::SyncSender<Result<bool, ProxyError>>,
+    },
     DeleteUnarchivedOffloadedBodies {
         reply: mpsc::SyncSender<Result<usize, ProxyError>>,
     },
@@ -422,6 +427,13 @@ impl SqliteArchive {
                 reply,
             } => {
                 let _ = reply.send(Self::load_offloaded_body_conn(conn, session_id, kind));
+            }
+            SqliteCommand::HasOffloadedBody {
+                session_id,
+                kind,
+                reply,
+            } => {
+                let _ = reply.send(Self::has_offloaded_body_conn(conn, session_id, kind));
             }
             SqliteCommand::DeleteUnarchivedOffloadedBodies { reply } => {
                 let res = Self::delete_unarchived_offloaded_bodies_conn(conn);
@@ -909,6 +921,34 @@ impl SqliteArchive {
             OFFLOAD_KIND_REQUEST
         };
         self.load_offloaded_body_by_kind(session_id, kind)
+    }
+
+    fn has_offloaded_body_conn(
+        conn: &Connection,
+        session_id: u64,
+        kind: i64,
+    ) -> Result<bool, ProxyError> {
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM offloaded_bodies
+                WHERE session_id = ?1 AND is_response = ?2
+            )",
+        )?;
+        let exists: i64 = stmt.query_row(params![session_id as i64, kind], |row| row.get(0))?;
+        Ok(exists != 0)
+    }
+
+    pub fn has_offloaded_body(&self, session_id: u64, is_response: bool) -> Result<bool, ProxyError> {
+        let kind = if is_response {
+            OFFLOAD_KIND_RESPONSE
+        } else {
+            OFFLOAD_KIND_REQUEST
+        };
+        self.call_sync(|reply| SqliteCommand::HasOffloadedBody {
+            session_id,
+            kind,
+            reply,
+        })?
     }
 
     fn delete_offloaded_body_conn(

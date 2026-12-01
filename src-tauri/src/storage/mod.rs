@@ -74,6 +74,7 @@ pub struct TrafficStore {
     session_retention_limit: RwLock<Option<usize>>,
     dropped_sessions_count: AtomicU64,
     has_archived_sessions: AtomicBool,
+    clear_epoch: AtomicU64,
     eviction_lock: Mutex<()>,
 }
 
@@ -99,6 +100,7 @@ impl TrafficStore {
             session_retention_limit: RwLock::new(Some(DEFAULT_SESSION_RETENTION_LIMIT)),
             dropped_sessions_count: AtomicU64::new(0),
             has_archived_sessions: AtomicBool::new(initial_archived),
+            clear_epoch: AtomicU64::new(0),
             eviction_lock: Mutex::new(()),
         })
     }
@@ -129,6 +131,10 @@ impl TrafficStore {
 
     pub fn allocate_id(&self) -> u64 {
         self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn clear_epoch(&self) -> u64 {
+        self.clear_epoch.load(Ordering::Acquire)
     }
 
     pub fn retention_limit(&self) -> Option<usize> {
@@ -246,10 +252,54 @@ impl TrafficStore {
     /// if `session_retention_limit` is exceeded.
     pub fn insert_with_bodies(
         &self,
-        mut detail: SessionDetail,
+        detail: SessionDetail,
         raw_req_body: Option<&[u8]>,
         raw_resp_body: Option<&[u8]>,
     ) {
+        let _ =
+            self.insert_with_bodies_inner(detail, raw_req_body, raw_resp_body, None, false, false);
+    }
+
+    /// Inserts a session and returns `(recorded, clear_epoch)` captured atomically with the insert.
+    pub fn insert_with_bodies_and_epoch(
+        &self,
+        detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+    ) -> (bool, u64) {
+        self.insert_with_bodies_inner(detail, raw_req_body, raw_resp_body, None, false, true)
+    }
+
+    /// Inserts or updates a session only if `clear_epoch` still equals `expected_clear_epoch`
+    /// (and, when `require_existing` is true, the session was not individually deleted).
+    pub fn insert_with_bodies_if_epoch(
+        &self,
+        detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+        expected_clear_epoch: u64,
+        require_existing: bool,
+    ) -> bool {
+        self.insert_with_bodies_inner(
+            detail,
+            raw_req_body,
+            raw_resp_body,
+            Some(expected_clear_epoch),
+            require_existing,
+            true,
+        )
+        .0
+    }
+
+    fn insert_with_bodies_inner(
+        &self,
+        mut detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+        expected_clear_epoch: Option<u64>,
+        require_existing: bool,
+        force_lock: bool,
+    ) -> (bool, u64) {
         let id = detail.summary.id;
 
         let resp_offload_bytes: Option<Cow<'_, [u8]>> = if let Some(resp_bytes) = raw_resp_body {
@@ -280,19 +330,15 @@ impl TrafficStore {
             .map(Cow::Owned)
         };
 
-        let already_offloaded_req_in_phase1 = self
-            .sessions
-            .get(&id)
-            .map(|existing| {
-                existing.request_body_offloaded
-                    && existing.summary.breakpoint_paused.as_deref() != Some("request")
-            })
-            .unwrap_or(false);
+        let needs_lock = force_lock
+            || resp_offload_bytes.is_some()
+            || req_offload_bytes.is_some()
+            || detail.request_body_offloaded
+            || expected_clear_epoch.is_some()
+            || require_existing;
 
-        let needs_req_sqlite_write = req_offload_bytes.is_some() && !already_offloaded_req_in_phase1;
-
-        {
-            let _offload_guard = if resp_offload_bytes.is_some() || needs_req_sqlite_write {
+        let recorded_epoch = {
+            let _offload_guard = if needs_lock {
                 Some(match self.eviction_lock.lock() {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
@@ -300,6 +346,29 @@ impl TrafficStore {
             } else {
                 None
             };
+
+            let current_epoch = self.clear_epoch.load(Ordering::Acquire);
+            if expected_clear_epoch.is_some_and(|exp| exp != current_epoch) {
+                return (false, current_epoch);
+            }
+
+            if require_existing {
+                let still_present = self.sessions.contains_key(&id)
+                    || (self.has_archived_sessions.load(Ordering::Acquire)
+                        && self.sqlite.load_session_by_id(id).ok().flatten().is_some());
+                if !still_present {
+                    return (false, current_epoch);
+                }
+            }
+
+            let already_offloaded_req_in_phase1 = self
+                .sessions
+                .get(&id)
+                .map(|existing| {
+                    existing.request_body_offloaded
+                        && existing.summary.breakpoint_paused.as_deref() != Some("request")
+                })
+                .unwrap_or(false);
 
             // Offload heavy response body (> 2 MiB) asynchronously to the SQLite writer thread.
             // Note: re-offload even when `detail.body_offloaded` is already true (e.g. growing SSE streams).
@@ -317,6 +386,7 @@ impl TrafficStore {
                         detail.response_body_text = None;
                     }
                     Err(err) => {
+                        detail.body_offloaded = false;
                         tracing::error!(
                             "Failed to enqueue response body offload for session #{id}: {err}"
                         );
@@ -346,6 +416,7 @@ impl TrafficStore {
                         detail.request_body_text = None;
                     }
                     Err(err) => {
+                        detail.request_body_offloaded = false;
                         tracing::error!(
                             "Failed to enqueue request body offload for session #{id}: {err}"
                         );
@@ -353,6 +424,13 @@ impl TrafficStore {
                             "Failed to enqueue request body offload for session #{id}: {err}"
                         );
                     }
+                }
+            } else if detail.request_body_offloaded {
+                if !self.sqlite.has_offloaded_body(id, false).unwrap_or(false) {
+                    detail.request_body_offloaded = false;
+                } else {
+                    detail.request_body_base64 = String::new();
+                    detail.request_body_text = None;
                 }
             }
 
@@ -374,13 +452,17 @@ impl TrafficStore {
                     vacant.insert(Arc::new(detail));
                 }
             }
-        }
+
+            current_epoch
+        };
 
         if let Some(limit) = self.retention_limit() {
             if self.sessions.len() > limit {
                 self.enforce_retention_limit();
             }
         }
+
+        (true, recorded_epoch)
     }
 
     fn enforce_retention_limit(&self) {
@@ -1024,6 +1106,7 @@ impl TrafficStore {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
         self.sessions.clear();
         self.sse_streams.clear();
         self.ws_streams.clear();

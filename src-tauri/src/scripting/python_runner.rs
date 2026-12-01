@@ -496,7 +496,6 @@ struct RpcResponsePayload<'a> {
 
 #[derive(Debug, Deserialize)]
 struct RpcLoadReply {
-    #[allow(dead_code)]
     id: u64,
     ok: bool,
     #[serde(default)]
@@ -519,7 +518,6 @@ struct RpcMockResponse {
 
 #[derive(Debug, Deserialize)]
 struct RpcRequestReply {
-    #[allow(dead_code)]
     id: u64,
     ok: bool,
     #[serde(default)]
@@ -543,7 +541,6 @@ struct RpcRequestReply {
 
 #[derive(Debug, Deserialize)]
 struct RpcResponseReply {
-    #[allow(dead_code)]
     id: u64,
     ok: bool,
     #[serde(default)]
@@ -561,6 +558,107 @@ struct RpcResponseReply {
     #[serde(default)]
     logs: Vec<String>,
     error: Option<String>,
+}
+
+trait HasRpcId {
+    fn rpc_id(&self) -> u64;
+}
+
+impl HasRpcId for RpcLoadReply {
+    fn rpc_id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl HasRpcId for RpcRequestReply {
+    fn rpc_id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl HasRpcId for RpcResponseReply {
+    fn rpc_id(&self) -> u64 {
+        self.id
+    }
+}
+
+struct InFlightRpcGuard<'a> {
+    runner: &'a PythonScriptRunner,
+    slot: &'a mut Option<PythonWorkerProcess>,
+    worker: Option<PythonWorkerProcess>,
+    completed: bool,
+}
+
+impl<'a> InFlightRpcGuard<'a> {
+    fn new(
+        runner: &'a PythonScriptRunner,
+        slot: &'a mut Option<PythonWorkerProcess>,
+        worker: PythonWorkerProcess,
+    ) -> Self {
+        Self {
+            runner,
+            slot,
+            worker: Some(worker),
+            completed: false,
+        }
+    }
+
+    fn worker_mut(&mut self) -> &mut PythonWorkerProcess {
+        self.worker
+            .as_mut()
+            .expect("in-flight Python worker present while guard is armed")
+    }
+
+    fn disarm(&mut self) {
+        self.completed = true;
+        *self.slot = self.worker.take();
+    }
+
+    async fn kill_and_clear_async(&mut self) {
+        self.completed = true;
+        *self.slot = None;
+        {
+            let mut cfg = self.runner.lock_config();
+            cfg.worker_running = false;
+            cfg.worker_pid = None;
+        }
+        if let Some(mut worker) = self.worker.take() {
+            worker.stderr_task.abort();
+            let _ = worker.child.kill().await;
+            let _ = worker.child.wait().await;
+        }
+    }
+}
+
+impl Drop for InFlightRpcGuard<'_> {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        *self.slot = None;
+        {
+            let mut cfg = self.runner.lock_config();
+            cfg.worker_running = false;
+            cfg.worker_pid = None;
+            cfg.restart_count += 1;
+        }
+        if let Some(mut worker) = self.worker.take() {
+            worker.stderr_task.abort();
+            let _ = worker.child.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = worker.child.wait().await;
+                });
+            }
+        }
+        self.runner.emit_log(
+            "warn",
+            Some("worker"),
+            None,
+            "Python worker killed after in-flight RPC future was cancelled; will respawn on next invocation."
+                .to_string(),
+        );
+    }
 }
 
 struct PythonWorkerProcess {
@@ -995,18 +1093,23 @@ impl PythonScriptRunner {
     }
 
     async fn kill_and_clear_worker_locked(&self, guard: &mut Option<PythonWorkerProcess>) {
-        if let Some(mut worker) = guard.take() {
+        let taken = guard.take();
+        {
+            let mut cfg = self.lock_config();
+            cfg.worker_running = false;
+            cfg.worker_pid = None;
+        }
+        if let Some(mut worker) = taken {
             worker.stderr_task.abort();
             let _ = worker.child.kill().await;
             let _ = worker.child.wait().await;
         }
-        let mut cfg = self.lock_config();
-        cfg.worker_running = false;
-        cfg.worker_pid = None;
     }
 
-    async fn send_rpc_line<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
-        worker: &mut PythonWorkerProcess,
+    async fn send_rpc_line<Req: Serialize, Resp: for<'de> Deserialize<'de> + HasRpcId>(
+        &self,
+        guard: &mut Option<PythonWorkerProcess>,
+        expected_rpc_id: u64,
         payload: &Req,
         timeout: Duration,
     ) -> Result<Resp, RpcFailure> {
@@ -1014,26 +1117,54 @@ impl PythonScriptRunner {
             serde_json::to_vec(payload).map_err(|e| RpcFailure::Protocol(e.to_string()))?;
         serialized.push(b'\n');
 
-        let io_future = async {
-            worker
-                .stdin
-                .write_all(&serialized)
-                .await
-                .map_err(|e| RpcFailure::Io(e.to_string()))?;
-            worker
-                .stdin
-                .flush()
-                .await
-                .map_err(|e| RpcFailure::Io(e.to_string()))?;
+        let Some(worker) = guard.take() else {
+            return Err(RpcFailure::Closed);
+        };
+        let mut rpc_guard = InFlightRpcGuard::new(self, guard, worker);
 
-            let line = read_bounded_ipc_line(&mut worker.stdout, MAX_IPC_RESPONSE_BYTES).await?;
-            serde_json::from_str::<Resp>(line.trim())
-                .map_err(|e| RpcFailure::Protocol(format!("Invalid worker JSON response: {e}")))
+        let res = {
+            let worker_ref = rpc_guard.worker_mut();
+            let io_future = async {
+                worker_ref
+                    .stdin
+                    .write_all(&serialized)
+                    .await
+                    .map_err(|e| RpcFailure::Io(e.to_string()))?;
+                worker_ref
+                    .stdin
+                    .flush()
+                    .await
+                    .map_err(|e| RpcFailure::Io(e.to_string()))?;
+
+                let line =
+                    read_bounded_ipc_line(&mut worker_ref.stdout, MAX_IPC_RESPONSE_BYTES).await?;
+                let reply = serde_json::from_str::<Resp>(line.trim()).map_err(|e| {
+                    RpcFailure::Protocol(format!("Invalid worker JSON response: {e}"))
+                })?;
+                if reply.rpc_id() != expected_rpc_id {
+                    return Err(RpcFailure::Protocol(format!(
+                        "Python worker RPC id mismatch: expected {expected_rpc_id}, got {}",
+                        reply.rpc_id()
+                    )));
+                }
+                Ok(reply)
+            };
+
+            match tokio::time::timeout(timeout, io_future).await {
+                Ok(res) => res,
+                Err(_) => Err(RpcFailure::Timeout),
+            }
         };
 
-        match tokio::time::timeout(timeout, io_future).await {
-            Ok(res) => res,
-            Err(_) => Err(RpcFailure::Timeout),
+        match res {
+            Ok(reply) => {
+                rpc_guard.disarm();
+                Ok(reply)
+            }
+            Err(err) => {
+                rpc_guard.kill_and_clear_async().await;
+                Err(err)
+            }
         }
     }
 
@@ -1066,10 +1197,13 @@ impl PythonScriptRunner {
             code,
         };
 
-        let worker_ref = guard
-            .as_mut()
-            .ok_or_else(|| "Python worker missing after spawn".to_string())?;
-        match Self::send_rpc_line::<_, RpcLoadReply>(worker_ref, &payload, load_timeout).await {
+        if guard.is_none() {
+            return Err("Python worker missing after spawn".to_string());
+        }
+        match self
+            .send_rpc_line::<_, RpcLoadReply>(guard, rpc_id, &payload, load_timeout)
+            .await
+        {
             Ok(reply) => Ok(reply),
             Err(err) => {
                 self.kill_and_clear_worker_locked(guard).await;
@@ -1360,10 +1494,16 @@ impl PythonScriptRunner {
         };
 
         let reply_res = {
-            let Some(worker) = worker_guard.as_mut() else {
+            if worker_guard.is_none() {
                 return ScriptRequestOutcome::Unchanged;
-            };
-            Self::send_rpc_line::<_, RpcRequestReply>(worker, &payload, self.timeout).await
+            }
+            self.send_rpc_line::<_, RpcRequestReply>(
+                &mut worker_guard,
+                rpc_id,
+                &payload,
+                self.timeout,
+            )
+            .await
         };
 
         match reply_res {
@@ -1535,10 +1675,16 @@ impl PythonScriptRunner {
         };
 
         let reply_res = {
-            let Some(worker) = worker_guard.as_mut() else {
+            if worker_guard.is_none() {
                 return ScriptResponseOutcome::Unchanged;
-            };
-            Self::send_rpc_line::<_, RpcResponseReply>(worker, &payload, self.timeout).await
+            }
+            self.send_rpc_line::<_, RpcResponseReply>(
+                &mut worker_guard,
+                rpc_id,
+                &payload,
+                self.timeout,
+            )
+            .await
         };
 
         match reply_res {
@@ -2201,5 +2347,190 @@ def on_request(request):
         }
 
         runner.shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn conc01_cancelled_on_request_and_on_response_kills_worker_and_prevents_reply_desync() {
+        let runner = Arc::new(PythonScriptRunner::new_with_timeouts(
+            Duration::from_millis(2500),
+            Duration::from_millis(2500),
+            None,
+        ));
+        if !runner.get_status().await.available {
+            return;
+        }
+
+        let script = r#"
+import time
+
+def on_request(request):
+    if "/slow-a" in request["url"]:
+        time.sleep(0.45)
+        request["headers"]["X-Tag"] = "FROM-A"
+    elif "/fast-b" in request["url"]:
+        request["headers"]["X-Tag"] = "FROM-B"
+
+def on_response(response, request):
+    if "/slow-a" in request["url"]:
+        time.sleep(0.45)
+        response["status"] = 291
+        response["headers"]["X-Resp-Tag"] = "FROM-A"
+    elif "/fast-b" in request["url"]:
+        response["status"] = 292
+        response["headers"]["X-Resp-Tag"] = "FROM-B"
+"#;
+        let initial = runner.set_script(script.to_string(), true).await.unwrap();
+        let pid_before = initial.worker_pid;
+        assert!(pid_before.is_some());
+
+        // 1. Cancel an in-flight on_request future midway through send_rpc_line's .await
+        let cancelled_req = tokio::time::timeout(
+            Duration::from_millis(80),
+            runner.run_on_request(1001, "GET", "https://test/slow-a", &[], b""),
+        )
+        .await;
+        assert!(
+            cancelled_req.is_err(),
+            "expected slow on_request future to be externally cancelled"
+        );
+
+        let mid_after_req = runner.get_status().await;
+        assert_eq!(mid_after_req.restart_count, 1);
+        assert!(!mid_after_req.running);
+        assert!(mid_after_req.worker_pid.is_none());
+
+        // 2. Follow-up request must respawn cleanly and receive FROM-B (never delayed FROM-A)
+        let fast_req = runner
+            .run_on_request(1002, "GET", "https://test/fast-b", &[], b"")
+            .await;
+        match fast_req {
+            ScriptRequestOutcome::Modified(edits) => {
+                assert!(
+                    edits
+                        .headers_set
+                        .iter()
+                        .any(|(k, v)| k == "X-Tag" && v == "FROM-B"),
+                    "expected X-Tag=FROM-B after cancellation, got {:?}",
+                    edits.headers_set
+                );
+            }
+            other => panic!("expected Modified request outcome for /fast-b, got {other:?}"),
+        }
+
+        let after_req = runner.get_status().await;
+        assert!(after_req.running);
+        assert_ne!(after_req.worker_pid, pid_before);
+        let pid_mid = after_req.worker_pid;
+
+        // 3. Cancel an in-flight on_response future midway through send_rpc_line's .await
+        let cancelled_resp = tokio::time::timeout(
+            Duration::from_millis(80),
+            runner.run_on_response(1003, "GET", "https://test/slow-a", 200, &[], b"ok"),
+        )
+        .await;
+        assert!(
+            cancelled_resp.is_err(),
+            "expected slow on_response future to be externally cancelled"
+        );
+
+        let mid_after_resp = runner.get_status().await;
+        assert_eq!(mid_after_resp.restart_count, 2);
+        assert!(!mid_after_resp.running);
+        assert!(mid_after_resp.worker_pid.is_none());
+
+        // 4. Follow-up on_response must respawn cleanly and receive status 292 / FROM-B
+        let fast_resp = runner
+            .run_on_response(1004, "GET", "https://test/fast-b", 200, &[], b"ok")
+            .await;
+        match fast_resp {
+            ScriptResponseOutcome::Modified(edits) => {
+                assert_eq!(edits.status, Some(292));
+                assert!(
+                    edits
+                        .headers_set
+                        .iter()
+                        .any(|(k, v)| k == "X-Resp-Tag" && v == "FROM-B"),
+                    "expected X-Resp-Tag=FROM-B after cancellation, got {:?}",
+                    edits.headers_set
+                );
+            }
+            other => panic!("expected Modified response outcome for /fast-b, got {other:?}"),
+        }
+
+        let after_resp = runner.get_status().await;
+        assert!(after_resp.running);
+        assert_ne!(after_resp.worker_pid, pid_mid);
+
+        runner.shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn conc01_rpc_id_mismatch_kills_worker_and_returns_protocol_error() {
+        let runner = PythonScriptRunner::new(None);
+        let Some(spec) = runner.ensure_python_binary().await else {
+            return;
+        };
+
+        let mut cmd = Command::new(&spec.program);
+        for arg in &spec.pre_args {
+            cmd.arg(arg);
+        }
+        cmd.arg("-u").arg("-c").arg(
+            "import sys, json; sys.stdin.readline(); print(json.dumps({'id': 999999, 'ok': True, 'modified': False, 'logs': [], 'error': None}), flush=True)",
+        );
+        configure_command(&mut cmd);
+
+        let mut child = cmd.spawn().expect("spawn mock mismatch worker");
+        let pid = child.id();
+        let stdin = BufWriter::new(child.stdin.take().unwrap());
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stderr = child.stderr.take().unwrap();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+
+        {
+            let mut cfg = runner.lock_config();
+            cfg.worker_running = true;
+            cfg.worker_pid = pid;
+        }
+        let mut guard = Some(PythonWorkerProcess {
+            child,
+            pid,
+            stdin,
+            stdout,
+            stderr_task,
+        });
+
+        let payload = RpcRequestPayload {
+            id: 42,
+            op: "on_request",
+            session_id: 1,
+            method: "GET",
+            url: "https://example.test/",
+            headers: Vec::new(),
+            body_is_utf8: true,
+            body: Some(""),
+            body_base64: None,
+        };
+
+        let res = runner
+            .send_rpc_line::<_, RpcRequestReply>(&mut guard, 42, &payload, Duration::from_secs(2))
+            .await;
+
+        match res {
+            Err(RpcFailure::Protocol(msg)) => {
+                assert!(
+                    msg.contains("mismatch"),
+                    "expected RPC id mismatch message, got: {msg}"
+                );
+            }
+            other => panic!("expected RpcFailure::Protocol mismatch error, got {other:?}"),
+        }
+        assert!(guard.is_none(), "worker guard must be cleared on mismatch");
+        let cfg = runner.lock_config();
+        assert!(!cfg.worker_running);
+        assert!(cfg.worker_pid.is_none());
     }
 }
