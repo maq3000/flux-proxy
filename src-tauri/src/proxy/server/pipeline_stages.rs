@@ -1371,15 +1371,58 @@ pub(super) struct PythonMockSessionInput<'a> {
     pub tls_version: Option<String>,
 }
 
+pub(super) fn is_bodyless_http_status(status: u16) -> bool {
+    status == 204 || status == 304 || (100..200).contains(&status)
+}
+
+/// Normalizes mock response body & `Content-Length` according to RFC 9110:
+/// - `204`, `304`, `1xx`: forcibly clears body and removes `Content-Length`.
+/// - `HEAD` (non-bodyless status): forcibly clears body; preserves explicit valid `Content-Length` or sets logical `orig_len`.
+/// - Normal responses: replaces any duplicate/stale `Content-Length` with `body.len()`.
+pub(super) fn normalize_mock_response_body_and_headers(
+    method: &str,
+    status: u16,
+    headers: &mut Vec<HeaderPair>,
+    body: &mut Vec<u8>,
+) {
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let is_bodyless = is_bodyless_http_status(status);
+    let orig_len = body.len();
+    let explicit_cl = headers
+        .iter()
+        .rev()
+        .find(|h| h.name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|h| h.value.trim().parse::<usize>().ok());
+
+    headers.retain(|h| !h.name.trim().eq_ignore_ascii_case("content-length"));
+
+    if is_bodyless {
+        body.clear();
+    } else if is_head {
+        body.clear();
+        let cl_val = explicit_cl.unwrap_or(orig_len);
+        headers.push(HeaderPair::new("Content-Length", cl_val.to_string()));
+    } else {
+        headers.push(HeaderPair::new("Content-Length", orig_len.to_string()));
+    }
+}
+
 pub(super) fn build_python_mock_detail(
     ctx: &SharedProxyContext,
     input: PythonMockSessionInput<'_>,
 ) -> (SessionDetail, Vec<HeaderPair>, Bytes) {
     let mock_status = input.mock.status;
-    let mock_bytes = Bytes::from(input.mock.body);
+    let mut mock_body_vec = input.mock.body;
     let mut mock_resp_headers = input.mock.headers;
     let resp_mutated =
         apply_response_header_mutations(ctx, &input.full_url, &mut mock_resp_headers);
+    normalize_mock_response_body_and_headers(
+        &input.method,
+        mock_status,
+        &mut mock_resp_headers,
+        &mut mock_body_vec,
+    );
+    let mock_bytes = Bytes::from(mock_body_vec);
     let content_type = mock_resp_headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("content-type"))
@@ -1991,10 +2034,10 @@ pub(super) fn build_autoresponder_mock_detail(
     ctx: &SharedProxyContext,
     input: AutoResponderMockInput<'_>,
 ) -> (SessionDetail, Vec<HeaderPair>, Vec<u8>) {
-    let mock_bytes = input.rule.response_body.clone().into_bytes();
+    let mut mock_bytes = input.rule.response_body.clone().into_bytes();
     let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
     let is_allowed_mock_header = |name: &str| {
-        should_forward_response_header(name.trim(), strip_alt_svc, true, true)
+        should_forward_response_header(name.trim(), strip_alt_svc, true, false)
     };
     let mut mock_resp_headers: Vec<HeaderPair> = input
         .rule
@@ -2005,10 +2048,12 @@ pub(super) fn build_autoresponder_mock_detail(
         .collect();
     let resp_mutated = apply_response_header_mutations(ctx, &input.full_url, &mut mock_resp_headers);
     mock_resp_headers.retain(|h| is_allowed_mock_header(&h.name));
-    mock_resp_headers.push(HeaderPair::new(
-        "Content-Length",
-        mock_bytes.len().to_string(),
-    ));
+    normalize_mock_response_body_and_headers(
+        &input.method,
+        input.rule.status_code,
+        &mut mock_resp_headers,
+        &mut mock_bytes,
+    );
     let content_type = mock_resp_headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("content-type"))

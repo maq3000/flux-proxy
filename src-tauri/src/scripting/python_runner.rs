@@ -1,7 +1,7 @@
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::Utc;
@@ -18,6 +18,9 @@ pub const DEFAULT_SCRIPT_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const DEFAULT_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(5000);
 pub const MAX_SCRIPT_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB safety cap per hook payload
 pub const MAX_IPC_RESPONSE_BYTES: usize = 16 * 1024 * 1024; // 16 MiB safety cap per stdout JSONL line
+pub const MAX_STDERR_LINE_BYTES: usize = 8 * 1024;
+pub const STDERR_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(1);
+pub const STDERR_RATE_LIMIT_MAX_LINES: usize = 50;
 const SCRIPT_CONSOLE_LOG_EVENT: &str = "proxy://script-console-log";
 
 const PYTHON_BOOTSTRAP_SCRIPT: &str = r#"
@@ -617,6 +620,7 @@ impl<'a> InFlightRpcGuard<'a> {
     async fn kill_and_clear_async(&mut self) {
         self.completed = true;
         *self.slot = None;
+        self.runner.clear_active_worker();
         {
             let mut cfg = self.runner.lock_config();
             cfg.worker_running = false;
@@ -624,6 +628,10 @@ impl<'a> InFlightRpcGuard<'a> {
         }
         if let Some(mut worker) = self.worker.take() {
             worker.stderr_task.abort();
+            #[cfg(target_os = "windows")]
+            if let Some(ref job) = worker.job {
+                job.terminate();
+            }
             let _ = worker.child.kill().await;
             let _ = worker.child.wait().await;
         }
@@ -636,6 +644,7 @@ impl Drop for InFlightRpcGuard<'_> {
             return;
         }
         *self.slot = None;
+        self.runner.clear_active_worker();
         {
             let mut cfg = self.runner.lock_config();
             cfg.worker_running = false;
@@ -644,6 +653,10 @@ impl Drop for InFlightRpcGuard<'_> {
         }
         if let Some(mut worker) = self.worker.take() {
             worker.stderr_task.abort();
+            #[cfg(target_os = "windows")]
+            if let Some(ref job) = worker.job {
+                job.terminate();
+            }
             let _ = worker.child.start_kill();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
@@ -661,9 +674,217 @@ impl Drop for InFlightRpcGuard<'_> {
     }
 }
 
+#[cfg(target_os = "windows")]
+struct Win32JobObject(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for Win32JobObject {}
+
+#[cfg(target_os = "windows")]
+unsafe impl Sync for Win32JobObject {}
+
+#[cfg(target_os = "windows")]
+impl Win32JobObject {
+    fn terminate(&self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for Win32JobObject {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn attach_child_to_kill_on_close_job(child: &Child) -> Option<Arc<Win32JobObject>> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+
+    let raw_proc = child.raw_handle()?;
+    let job_handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job_handle.is_null() {
+        tracing::warn!(
+            "Failed to create Win32 Job Object for Python worker: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    let job = Arc::new(Win32JobObject(job_handle));
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let set_ok = unsafe {
+        SetInformationJobObject(
+            job.0,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast::<c_void>(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if set_ok == 0 {
+        tracing::warn!(
+            "SetInformationJobObject(KILL_ON_JOB_CLOSE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    let assign_ok = unsafe { AssignProcessToJobObject(job.0, raw_proc as HANDLE) };
+    if assign_ok == 0 {
+        tracing::warn!(
+            "AssignProcessToJobObject failed for Python worker: {}",
+            std::io::Error::last_os_error()
+        );
+        return None;
+    }
+    Some(job)
+}
+
+fn force_kill_pid(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        if let Ok(p) = i32::try_from(pid) {
+            if p > 0 {
+                unsafe {
+                    let _ = kill(p, SIGKILL);
+                }
+            }
+        }
+    }
+}
+
+async fn read_bounded_stderr_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<(String, bool)>> {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut saw_any = false;
+
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            break;
+        }
+        saw_any = true;
+        if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                let take = nl_pos.min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if nl_pos > remaining {
+                    truncated = true;
+                }
+            }
+            reader.consume(nl_pos + 1);
+            break;
+        } else {
+            if !truncated {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                let take = chunk.len().min(remaining);
+                buf.extend_from_slice(&chunk[..take]);
+                if chunk.len() > remaining {
+                    truncated = true;
+                }
+            }
+            let len = chunk.len();
+            reader.consume(len);
+        }
+    }
+
+    if !saw_any {
+        return Ok(None);
+    }
+    while buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str("... [truncated]");
+    }
+    Ok(Some((text, truncated)))
+}
+
+struct StderrRateLimiter {
+    window: Duration,
+    max_lines: usize,
+    window_start: Instant,
+    emitted_in_window: usize,
+    suppressed_in_window: usize,
+}
+
+impl StderrRateLimiter {
+    fn new(window: Duration, max_lines: usize, now: Instant) -> Self {
+        Self {
+            window,
+            max_lines,
+            window_start: now,
+            emitted_in_window: 0,
+            suppressed_in_window: 0,
+        }
+    }
+
+    fn check(&mut self, now: Instant) -> (bool, usize) {
+        let mut suppressed_flushed = 0;
+        if now.saturating_duration_since(self.window_start) >= self.window {
+            suppressed_flushed = self.suppressed_in_window;
+            self.window_start = now;
+            self.emitted_in_window = 0;
+            self.suppressed_in_window = 0;
+        }
+        if self.emitted_in_window < self.max_lines {
+            self.emitted_in_window += 1;
+            (true, suppressed_flushed)
+        } else {
+            self.suppressed_in_window += 1;
+            (false, suppressed_flushed)
+        }
+    }
+
+    fn flush_suppressed(&mut self) -> usize {
+        std::mem::take(&mut self.suppressed_in_window)
+    }
+}
+
 struct PythonWorkerProcess {
     child: Child,
     pid: Option<u32>,
+    #[cfg(target_os = "windows")]
+    job: Option<Arc<Win32JobObject>>,
     stdin: BufWriter<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_task: JoinHandle<()>,
@@ -671,6 +892,10 @@ struct PythonWorkerProcess {
 
 impl Drop for PythonWorkerProcess {
     fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(ref job) = self.job {
+            job.terminate();
+        }
         let _ = self.child.start_kill();
         self.stderr_task.abort();
     }
@@ -695,6 +920,9 @@ pub struct PythonScriptRunner {
     has_on_response: AtomicBool,
     rpc_seq: AtomicU64,
     log_seq: Arc<AtomicU64>,
+    active_worker_pid: AtomicU32,
+    #[cfg(target_os = "windows")]
+    active_worker_job: StdMutex<Option<Arc<Win32JobObject>>>,
     timeout: Duration,
     lock_acquire_timeout: Duration,
     app_handle: Option<AppHandle>,
@@ -909,6 +1137,9 @@ impl PythonScriptRunner {
             has_on_response: AtomicBool::new(false),
             rpc_seq: AtomicU64::new(0),
             log_seq: Arc::new(AtomicU64::new(0)),
+            active_worker_pid: AtomicU32::new(0),
+            #[cfg(target_os = "windows")]
+            active_worker_job: StdMutex::new(None),
             timeout,
             lock_acquire_timeout,
             app_handle,
@@ -934,6 +1165,12 @@ impl PythonScriptRunner {
     pub(crate) fn take_test_logs(&self) -> Vec<ScriptConsoleLogEvent> {
         let mut guard = self.captured_logs.lock().unwrap();
         std::mem::take(&mut *guard)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_enable_response_hook_for_test(&self) {
+        self.enabled.store(true, Ordering::Release);
+        self.has_on_response.store(true, Ordering::Release);
     }
 
     #[inline]
@@ -975,6 +1212,16 @@ impl PythonScriptRunner {
             session_id,
             message,
         );
+    }
+
+    pub fn emit_console_log(
+        &self,
+        level: &str,
+        hook: Option<&str>,
+        session_id: Option<u64>,
+        message: impl Into<String>,
+    ) {
+        self.emit_log(level, hook, session_id, message);
     }
 
     fn emit_stdout_lines(&self, hook: &str, session_id: Option<u64>, lines: &[String]) {
@@ -1035,6 +1282,31 @@ impl PythonScriptRunner {
         self.build_status_from_cfg(&cfg)
     }
 
+    fn record_active_worker(&self, worker: &PythonWorkerProcess) {
+        self.active_worker_pid
+            .store(worker.pid.unwrap_or(0), Ordering::Release);
+        #[cfg(target_os = "windows")]
+        {
+            let mut job_guard = match self.active_worker_job.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *job_guard = worker.job.clone();
+        }
+    }
+
+    fn clear_active_worker(&self) {
+        self.active_worker_pid.store(0, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        {
+            let mut job_guard = match self.active_worker_job.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            *job_guard = None;
+        }
+    }
+
     fn spawn_worker_process(&self, spec: &PythonBinarySpec) -> Result<PythonWorkerProcess, String> {
         let mut cmd = Command::new(&spec.program);
         for arg in &spec.pre_args {
@@ -1047,6 +1319,8 @@ impl PythonScriptRunner {
             .spawn()
             .map_err(|e| format!("Failed to spawn Python worker '{}': {e}", spec.program))?;
         let pid = child.id();
+        #[cfg(target_os = "windows")]
+        let job = attach_child_to_kill_on_close_job(&child);
         let stdin = child
             .stdin
             .take()
@@ -1066,9 +1340,34 @@ impl PythonScriptRunner {
         let captured_logs = self.captured_logs.clone();
 
         let stderr_task = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
-                if !line.trim().is_empty() {
+            let mut reader = BufReader::new(stderr);
+            let mut limiter = StderrRateLimiter::new(
+                STDERR_RATE_LIMIT_WINDOW,
+                STDERR_RATE_LIMIT_MAX_LINES,
+                Instant::now(),
+            );
+            while let Ok(Some((line, _truncated))) =
+                read_bounded_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES).await
+            {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let (allow, suppressed_flushed) = limiter.check(Instant::now());
+                if suppressed_flushed > 0 {
+                    emit_log_with_sink(
+                        &app_handle,
+                        &log_seq_val,
+                        #[cfg(test)]
+                        &captured_logs,
+                        "warn",
+                        Some("worker"),
+                        None,
+                        format!(
+                            "Python worker stderr rate-limited: suppressed {suppressed_flushed} log line(s)."
+                        ),
+                    );
+                }
+                if allow {
                     emit_log_with_sink(
                         &app_handle,
                         &log_seq_val,
@@ -1081,11 +1380,28 @@ impl PythonScriptRunner {
                     );
                 }
             }
+            let remaining_suppressed = limiter.flush_suppressed();
+            if remaining_suppressed > 0 {
+                emit_log_with_sink(
+                    &app_handle,
+                    &log_seq_val,
+                    #[cfg(test)]
+                    &captured_logs,
+                    "warn",
+                    Some("worker"),
+                    None,
+                    format!(
+                        "Python worker stderr rate-limited: suppressed {remaining_suppressed} log line(s)."
+                    ),
+                );
+            }
         });
 
         Ok(PythonWorkerProcess {
             child,
             pid,
+            #[cfg(target_os = "windows")]
+            job,
             stdin: BufWriter::new(stdin),
             stdout: BufReader::new(stdout),
             stderr_task,
@@ -1094,6 +1410,7 @@ impl PythonScriptRunner {
 
     async fn kill_and_clear_worker_locked(&self, guard: &mut Option<PythonWorkerProcess>) {
         let taken = guard.take();
+        self.clear_active_worker();
         {
             let mut cfg = self.lock_config();
             cfg.worker_running = false;
@@ -1101,6 +1418,10 @@ impl PythonScriptRunner {
         }
         if let Some(mut worker) = taken {
             worker.stderr_task.abort();
+            #[cfg(target_os = "windows")]
+            if let Some(ref job) = worker.job {
+                job.terminate();
+            }
             let _ = worker.child.kill().await;
             let _ = worker.child.wait().await;
         }
@@ -1178,6 +1499,7 @@ impl PythonScriptRunner {
         if freshly_spawned {
             let spawned = self.spawn_worker_process(spec)?;
             let pid = spawned.pid;
+            self.record_active_worker(&spawned);
             *guard = Some(spawned);
             let mut cfg = self.lock_config();
             cfg.worker_running = true;
@@ -1754,12 +2076,34 @@ impl PythonScriptRunner {
         self.enabled.store(false, Ordering::Release);
         self.has_on_request.store(false, Ordering::Release);
         self.has_on_response.store(false, Ordering::Release);
+
+        let pid = self.active_worker_pid.swap(0, Ordering::AcqRel);
+        #[cfg(target_os = "windows")]
+        let active_job = match self.active_worker_job.lock() {
+            Ok(mut g) => g.take(),
+            Err(p) => p.into_inner().take(),
+        };
+
+        let mut killed_via_guard = false;
         if let Ok(mut guard) = self.worker.try_lock() {
             if let Some(mut worker) = guard.take() {
+                #[cfg(target_os = "windows")]
+                if let Some(ref job) = worker.job {
+                    job.terminate();
+                }
                 let _ = worker.child.start_kill();
                 worker.stderr_task.abort();
+                killed_via_guard = true;
             }
         }
+        if !killed_via_guard {
+            #[cfg(target_os = "windows")]
+            if let Some(ref job) = active_job {
+                job.terminate();
+            }
+            force_kill_pid(pid);
+        }
+
         let mut cfg = self.lock_config();
         cfg.enabled = false;
         cfg.worker_running = false;
@@ -2498,6 +2842,8 @@ def on_response(response, request):
         let mut guard = Some(PythonWorkerProcess {
             child,
             pid,
+            #[cfg(target_os = "windows")]
+            job: None,
             stdin,
             stdout,
             stderr_task,
@@ -2532,5 +2878,107 @@ def on_response(response, request):
         let cfg = runner.lock_config();
         assert!(!cfg.worker_running);
         assert!(cfg.worker_pid.is_none());
+    }
+
+    #[tokio::test]
+    async fn conc06_bounded_stderr_line_truncates_and_rate_limiter_suppresses_flood() {
+        let oversized = format!("{}END_MARKER\nnext-short-line\n", "X".repeat(MAX_STDERR_LINE_BYTES + 2048));
+        let mut reader = BufReader::new(std::io::Cursor::new(oversized.into_bytes()));
+
+        let first = read_bounded_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .expect("first line present");
+        assert!(first.1, "oversized stderr line must be flagged as truncated");
+        assert!(first.0.ends_with("... [truncated]"));
+        assert!(!first.0.contains("END_MARKER"));
+        assert!(first.0.len() <= MAX_STDERR_LINE_BYTES + 32);
+
+        let second = read_bounded_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .expect("subsequent short line must still be read cleanly");
+        assert!(!second.1);
+        assert_eq!(second.0, "next-short-line");
+
+        assert!(read_bounded_stderr_line(&mut reader, MAX_STDERR_LINE_BYTES)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Rate limiter check
+        let t0 = Instant::now();
+        let mut limiter = StderrRateLimiter::new(Duration::from_secs(1), 50, t0);
+        for _ in 0..50 {
+            let (allow, flushed) = limiter.check(t0 + Duration::from_millis(10));
+            assert!(allow);
+            assert_eq!(flushed, 0);
+        }
+        for _ in 0..17 {
+            let (allow, flushed) = limiter.check(t0 + Duration::from_millis(20));
+            assert!(!allow);
+            assert_eq!(flushed, 0);
+        }
+        let (allow_next, flushed_next) =
+            limiter.check(t0 + Duration::from_secs(1) + Duration::from_millis(1));
+        assert!(allow_next);
+        assert_eq!(flushed_next, 17);
+    }
+
+    #[tokio::test]
+    async fn conc06_shutdown_sync_force_kills_worker_even_while_mutex_is_held() {
+        let runner = Arc::new(PythonScriptRunner::new(None));
+
+        #[cfg(target_os = "windows")]
+        let mut cmd = {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(target_os = "windows"))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        configure_command(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn dummy long-lived worker process");
+        let pid = child.id().expect("child pid must be available");
+        runner.active_worker_pid.store(pid, Ordering::Release);
+        #[cfg(target_os = "windows")]
+        {
+            let job = attach_child_to_kill_on_close_job(&child);
+            assert!(job.is_some(), "child must attach to Win32 Job Object");
+            if let Ok(mut jg) = runner.active_worker_job.lock() {
+                *jg = job;
+            }
+        }
+
+        // Hold `worker` AsyncMutex so `shutdown_sync` takes the lock-free `try_lock` Err path
+        let _held = runner.worker.lock().await;
+        runner.shutdown_sync();
+        assert_eq!(runner.active_worker_pid.load(Ordering::Acquire), 0);
+
+        let waited = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("shutdown_sync must terminate process within 3s even with mutex held")
+            .expect("wait on killed child");
+        assert!(!waited.success() || cfg!(target_os = "windows"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn conc06_win32_job_object_kills_child_on_drop() {
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        configure_command(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn child");
+        let job = attach_child_to_kill_on_close_job(&child).expect("Win32JobObject");
+        drop(job);
+
+        let waited = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("dropping Win32JobObject must terminate child promptly");
+        assert!(waited.is_ok());
     }
 }

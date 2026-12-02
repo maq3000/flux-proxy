@@ -18,8 +18,8 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 use crate::models::{
-    BindHostMode, BreakpointAction, ProxyError, ProxyStatus, SessionSummary, StorageStats,
-    UpstreamProxyConfig, WebSocketFrameRecord, WsInjectDirection, WsInjectOpcode,
+    BindHostMode, BreakpointAction, HeaderPair, ProxyError, ProxyStatus, SessionSummary,
+    StorageStats, UpstreamProxyConfig, WebSocketFrameRecord, WsInjectDirection, WsInjectOpcode,
 };
 use crate::proxy::breakpoints::BreakpointEngine;
 use crate::proxy::ca::CertificateAuthority;
@@ -56,6 +56,10 @@ pub(super) const FLUXPROXY_ERR_UPSTREAM_CONNECT_ERROR: &str = "upstream-connect-
 pub(super) const FLUXPROXY_ERR_CLIENT_CLOSED_REQUEST: &str = "client-closed-request";
 pub(super) const FLUXPROXY_ERR_COMPOSER_CANCELLED: &str = "composer-cancelled";
 pub(super) const FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET: &str = "forbidden-remote-target";
+pub(super) const FLUXPROXY_ERR_PROXY_LOOP_DETECTED: &str = "proxy-loop-detected";
+pub(crate) const MAX_VIA_PROXY_HOPS: usize = 16;
+pub(crate) const MAX_FLUXPROXY_VIA_HOPS: usize = 4;
+const UPSTREAM_SELF_LOOP_DNS_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 pub(crate) type ProxyBodyError = std::io::Error;
 pub(crate) type ProxyBoxBody = BoxBody<Bytes, ProxyBodyError>;
@@ -380,6 +384,10 @@ impl Drop for InFlightSessionGuard {
 }
 
 impl SharedProxyContext {
+    pub(super) fn via_pseudonym(&self) -> String {
+        self.upstream_proxy.via_pseudonym()
+    }
+
     pub fn connect_timeout(&self) -> Duration {
         let secs = self
             .connect_timeout_sec
@@ -769,6 +777,43 @@ fn collect_local_host_ips() -> Vec<IpAddr> {
     ips
 }
 
+fn canonicalize_ip_for_loop_check(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6
+                .to_ipv4_mapped()
+                .or_else(|| extract_mapped_ipv4(v6))
+                .or_else(|| extract_siit_ipv4(v6))
+            {
+                IpAddr::V4(v4)
+            } else {
+                IpAddr::V6(v6)
+            }
+        }
+    }
+}
+
+fn ip_matches_local_self_loop(ip: IpAddr, bound_ips: &[String], local_host_ips: &[IpAddr]) -> bool {
+    let canonical = canonicalize_ip_for_loop_check(ip);
+    if canonical.is_loopback() || canonical.is_unspecified() {
+        return true;
+    }
+    if bound_ips.iter().any(|b| {
+        crate::proxy::upstream_proxy::parse_ip_lenient(b)
+            .is_some_and(|bp| canonicalize_ip_for_loop_check(bp) == canonical)
+    }) {
+        return true;
+    }
+    if local_host_ips
+        .iter()
+        .any(|local| canonicalize_ip_for_loop_check(*local) == canonical)
+    {
+        return true;
+    }
+    false
+}
+
 fn host_matches_local_self_loop(host: &str, bound_ips: &[String], local_host_ips: &[IpAddr]) -> bool {
     let clean = host
         .trim()
@@ -778,43 +823,73 @@ fn host_matches_local_self_loop(host: &str, bound_ips: &[String], local_host_ips
     if clean_no_zone.is_empty() {
         return false;
     }
-    if clean_no_zone == "localhost" {
+    if crate::proxy::upstream_proxy::is_localhost_hostname(&clean_no_zone)
+        || crate::proxy::upstream_proxy::matches_local_machine_hostname(&clean_no_zone)
+    {
         return true;
     }
     if bound_ips.iter().any(|ip| ip.eq_ignore_ascii_case(&clean_no_zone)) {
         return true;
     }
-    if let Ok(parsed) = clean_no_zone.parse::<IpAddr>() {
-        let canonical = match parsed {
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => IpAddr::V4(v4),
-                None => IpAddr::V6(v6),
-            },
-            other => other,
-        };
-        if canonical.is_loopback() || canonical.is_unspecified() {
-            return true;
-        }
-        if bound_ips.iter().any(|b| {
-            b.parse::<IpAddr>().is_ok_and(|bp| match bp {
-                IpAddr::V6(v6) => v6
-                    .to_ipv4_mapped()
-                    .map_or(IpAddr::V6(v6) == canonical, |v4| IpAddr::V4(v4) == canonical),
-                other => other == canonical,
-            })
-        }) {
-            return true;
-        }
-        if local_host_ips.iter().any(|local| match local {
-            IpAddr::V6(v6) => v6
-                .to_ipv4_mapped()
-                .map_or(IpAddr::V6(*v6) == canonical, |v4| IpAddr::V4(v4) == canonical),
-            other => *other == canonical,
-        }) {
-            return true;
-        }
+    if let Some(parsed) = crate::proxy::upstream_proxy::parse_ip_lenient(&clean_no_zone) {
+        return ip_matches_local_self_loop(parsed, bound_ips, local_host_ips);
     }
     false
+}
+
+fn resolve_host_ips_bounded(host: &str, port: u16, timeout: Duration) -> Vec<IpAddr> {
+    let host_owned = host.to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::net::ToSocketAddrs;
+        let ips = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(|iter| iter.map(|addr| addr.ip()).collect())
+            .unwrap_or_default();
+        let _ = tx.send(ips);
+    });
+    rx.recv_timeout(timeout).unwrap_or_default()
+}
+
+pub(super) fn validate_no_upstream_proxy_self_loop_with_resolver<F>(
+    config: &UpstreamProxyConfig,
+    proxy_port: u16,
+    bound_ips: &[String],
+    local_host_ips: &[IpAddr],
+    resolver: F,
+) -> Result<(), ProxyError>
+where
+    F: FnOnce(&str, u16) -> Vec<IpAddr>,
+{
+    if !config.enabled || proxy_port == 0 || config.port != proxy_port {
+        return Ok(());
+    }
+    let clean = config
+        .host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.');
+    let clean_no_zone = clean.split('%').next().unwrap_or(clean).to_ascii_lowercase();
+
+    if host_matches_local_self_loop(&config.host, bound_ips, local_host_ips) {
+        return Err(ProxyError::Custom(format!(
+            "Защита от петли трафика: вышестоящий прокси не может указывать на собственный порт FluxProxy ({clean_no_zone}:{proxy_port})."
+        )));
+    }
+
+    if !clean_no_zone.is_empty()
+        && crate::proxy::upstream_proxy::parse_ip_lenient(&clean_no_zone).is_none()
+    {
+        for resolved_ip in resolver(&clean_no_zone, config.port) {
+            if ip_matches_local_self_loop(resolved_ip, bound_ips, local_host_ips) {
+                return Err(ProxyError::Custom(format!(
+                    "Защита от петли трафика: вышестоящий прокси не может указывать на собственный порт FluxProxy ({clean_no_zone}:{proxy_port}, разрешается в локальный IP {resolved_ip})."
+                )));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_no_upstream_proxy_self_loop(
@@ -822,24 +897,180 @@ fn validate_no_upstream_proxy_self_loop(
     proxy_port: u16,
     bound_ips: &[String],
 ) -> Result<(), ProxyError> {
-    if !config.enabled || proxy_port == 0 {
+    if !config.enabled || proxy_port == 0 || config.port != proxy_port {
         return Ok(());
     }
     let local_host_ips = collect_local_host_ips();
-    if config.port == proxy_port
-        && host_matches_local_self_loop(&config.host, bound_ips, &local_host_ips)
-    {
-        let clean_host = config
-            .host
-            .trim()
-            .trim_matches(['[', ']'])
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        return Err(ProxyError::Custom(format!(
-            "Защита от петли трафика: вышестоящий прокси не может указывать на собственный порт FluxProxy ({clean_host}:{proxy_port})."
-        )));
+    validate_no_upstream_proxy_self_loop_with_resolver(
+        config,
+        proxy_port,
+        bound_ips,
+        &local_host_ips,
+        |host, port| resolve_host_ips_bounded(host, port, UPSTREAM_SELF_LOOP_DNS_TIMEOUT),
+    )
+}
+
+fn split_via_entries(raw: &str) -> Vec<&str> {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if paren_depth > 0 {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if paren_depth == 0 => {
+                entries.push(&raw[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    entries.push(&raw[start..]);
+    entries
+}
+
+fn strip_via_comments(entry: &str) -> String {
+    let mut out = String::with_capacity(entry.len());
+    let mut paren_depth = 0usize;
+    let mut escaped = false;
+    for ch in entry.chars() {
+        if paren_depth > 0 {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == ')' {
+                paren_depth = paren_depth.saturating_sub(1);
+                if paren_depth == 0 {
+                    out.push(' ');
+                }
+            }
+            continue;
+        }
+        if ch == '(' {
+            paren_depth += 1;
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn strip_via_port_and_brackets(token: &str) -> &str {
+    let trimmed = token.trim();
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        if let Some((host, _)) = after_open.split_once(']') {
+            return host;
+        }
+    }
+    if trimmed.matches(':').count() == 1 {
+        if let Some((host, port)) = trimmed.split_once(':') {
+            if !host.is_empty() && !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+                return host;
+            }
+        }
+    }
+    trimmed
+}
+
+pub(super) fn detect_via_loop(headers: &http::HeaderMap, own_pseudonym: &str) -> Option<String> {
+    let mut total_hops: usize = 0;
+    let mut fluxproxy_hops: usize = 0;
+
+    for hv in headers.get_all(http::header::VIA) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for raw_entry in split_via_entries(raw) {
+            let trimmed_entry = raw_entry.trim();
+            if trimmed_entry.is_empty() {
+                continue;
+            }
+            total_hops = total_hops.saturating_add(1);
+            let stripped = strip_via_comments(trimmed_entry);
+            let mut parts = stripped.split_whitespace();
+            let _received_protocol = parts.next();
+            if let Some(received_by_raw) = parts.next() {
+                let received_by = strip_via_port_and_brackets(received_by_raw);
+                if received_by.eq_ignore_ascii_case(own_pseudonym) {
+                    return Some(format!(
+                        "Loop Detected: request Via header already contains this FluxProxy instance ({own_pseudonym})"
+                    ));
+                }
+                if received_by.to_ascii_lowercase().starts_with("fluxproxy-") {
+                    fluxproxy_hops = fluxproxy_hops.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    if fluxproxy_hops >= MAX_FLUXPROXY_VIA_HOPS {
+        return Some(format!(
+            "Loop Detected: request traversed {fluxproxy_hops} FluxProxy hops (limit {MAX_FLUXPROXY_VIA_HOPS})"
+        ));
+    }
+    if total_hops >= MAX_VIA_PROXY_HOPS {
+        return Some(format!(
+            "Loop Detected: request Via hop count ({total_hops}) exceeds safety limit ({MAX_VIA_PROXY_HOPS})"
+        ));
+    }
+
+    None
+}
+
+fn format_via_protocol_version(version: http::Version) -> &'static str {
+    match version {
+        http::Version::HTTP_10 => "1.0",
+        http::Version::HTTP_11 => "1.1",
+        http::Version::HTTP_2 => "2",
+        http::Version::HTTP_3 => "3",
+        _ => "1.1",
+    }
+}
+
+pub(super) fn format_via_hop(version: http::Version, pseudonym: &str) -> String {
+    format!("{} {pseudonym}", format_via_protocol_version(version))
+}
+
+pub(super) fn append_via_header(
+    headers: &mut Vec<HeaderPair>,
+    version: http::Version,
+    pseudonym: &str,
+) {
+    headers.push(HeaderPair::new("Via", format_via_hop(version, pseudonym)));
+}
+
+pub(super) fn build_connect_via_header(
+    incoming: &http::HeaderMap,
+    version: http::Version,
+    pseudonym: &str,
+) -> String {
+    let mut hops: Vec<String> = Vec::new();
+    for hv in incoming.get_all(http::header::VIA) {
+        if let Ok(raw) = hv.to_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                hops.push(trimmed.to_string());
+            }
+        }
+    }
+    hops.push(format_via_hop(version, pseudonym));
+    hops.join(", ")
 }
 
 fn is_bind_narrowing(
@@ -2109,6 +2340,10 @@ impl ProxyEngineController {
         } else {
             false
         }
+    }
+
+    pub(crate) async fn acquire_op_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.op_lock.lock().await
     }
 
     pub fn get_upstream_proxy_config(&self) -> UpstreamProxyConfig {

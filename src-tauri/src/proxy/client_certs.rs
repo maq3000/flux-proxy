@@ -11,6 +11,7 @@ use rustls_pki_types::{
 };
 use serde::{Deserialize, Serialize};
 use x509_parser::extensions::GeneralName;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::models::ProxyError;
 use crate::proxy::hosts::HostRemapRegistry;
@@ -61,11 +62,25 @@ pub struct AddClientCertificateRequest {
     pub ephemeral: bool,
 }
 
+impl Drop for AddClientCertificateRequest {
+    fn drop(&mut self) {
+        if let Some(ref mut pw) = self.password {
+            pw.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedClientCertificate {
     pub common_name: String,
     pub expires_at: String,
     pub identity_pem_bytes: Vec<u8>,
+}
+
+impl Drop for ParsedClientCertificate {
+    fn drop(&mut self) {
+        self.identity_pem_bytes.zeroize();
+    }
 }
 
 fn ensure_secure_dir(dir: &Path) -> Result<(), std::io::Error> {
@@ -79,27 +94,7 @@ fn ensure_secure_dir(dir: &Path) -> Result<(), std::io::Error> {
 }
 
 fn write_bytes_securely(path: &Path, contents: &[u8]) -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    {
-        fs::write(path, contents)
-    }
+    crate::proxy::dpapi::write_atomic_secure_file(path, contents)
 }
 
 fn enforce_secure_file_permissions(path: &Path) -> Result<(), std::io::Error> {
@@ -326,7 +321,9 @@ fn parse_rustls_client_auth_from_pem(
                     block.into_contents(),
                 )));
             }
-            _ => {}
+            _ => {
+                block.into_contents().zeroize();
+            }
         }
     }
 
@@ -371,6 +368,17 @@ fn is_valid_identity_pem_file(path: &Path) -> bool {
     parse_rustls_client_auth_from_pem(&pem_bytes).is_ok()
 }
 
+fn append_zeroized_private_key_pem(
+    dest: &mut Zeroizing<String>,
+    tag: &str,
+    key_der: Vec<u8>,
+) {
+    let block = pem::Pem::new(tag, key_der);
+    let encoded = Zeroizing::new(pem::encode(&block));
+    dest.push_str(&encoded);
+    block.into_contents().zeroize();
+}
+
 /// Parses and validates a PKCS#12 (`.p12` / `.pfx`) archive in pure Rust,
 /// returning X.509 metadata and a validated PEM identity bundle for `rustls`.
 pub fn parse_pkcs12_identity(
@@ -403,15 +411,14 @@ pub fn parse_pkcs12_identity(
     let leaf_der = key_chain.chain()[0].as_der();
     let (common_name, expires_at) = extract_x509_metadata(leaf_der)?;
 
-    let mut pem_text = String::new();
+    let mut pem_text = Zeroizing::new(String::with_capacity(4096));
     for cert in key_chain.chain() {
         let block = pem::Pem::new("CERTIFICATE", cert.as_der().to_vec());
         pem_text.push_str(&pem::encode(&block));
     }
-    let key_block = pem::Pem::new("PRIVATE KEY", key_chain.key().to_vec());
-    pem_text.push_str(&pem::encode(&key_block));
+    append_zeroized_private_key_pem(&mut pem_text, "PRIVATE KEY", key_chain.key().to_vec());
 
-    let identity_pem_bytes = pem_text.into_bytes();
+    let identity_pem_bytes = std::mem::take(&mut *pem_text).into_bytes();
     validate_identity_pem(&identity_pem_bytes)?;
 
     Ok(ParsedClientCertificate {
@@ -440,18 +447,25 @@ pub fn parse_pem_identity(
     })?;
 
     let mut cert_ders: Vec<Vec<u8>> = Vec::new();
-    let mut inline_key: Option<pem::Pem> = None;
+    let mut inline_key: Option<(String, Zeroizing<Vec<u8>>)> = None;
 
     for block in cert_blocks {
         if block.tag() == "CERTIFICATE" {
-            cert_ders.push(block.contents().to_vec());
+            cert_ders.push(block.into_contents());
         } else if block.tag() == "ENCRYPTED PRIVATE KEY" {
+            block.into_contents().zeroize();
             return Err(ProxyError::Custom(
                 "Зашифрованный PEM-ключ (ENCRYPTED PRIVATE KEY) не поддерживается напрямую. Расшифруйте ключ или используйте .p12 / .pfx."
                     .into(),
             ));
-        } else if is_supported_unencrypted_key_tag(block.tag()) && key_pem_bytes.is_none() {
-            inline_key = Some(block);
+        } else if is_supported_unencrypted_key_tag(block.tag())
+            && key_pem_bytes.is_none()
+            && inline_key.is_none()
+        {
+            let tag = block.tag().to_string();
+            inline_key = Some((tag, Zeroizing::new(block.into_contents())));
+        } else {
+            block.into_contents().zeroize();
         }
     }
 
@@ -461,7 +475,7 @@ pub fn parse_pem_identity(
         ));
     }
 
-    let key_block = if let Some(raw_key) = key_pem_bytes {
+    let (key_tag, mut key_der) = if let Some(raw_key) = key_pem_bytes {
         if raw_key.is_empty() {
             return Err(ProxyError::Custom(
                 "Указанный файл закрытого ключа (.key/.pem) пуст.".into(),
@@ -470,17 +484,20 @@ pub fn parse_pem_identity(
         let key_blocks = pem::parse_many(raw_key).map_err(|e| {
             ProxyError::Custom(format!("Некорректный формат PEM в файле ключа: {e}"))
         })?;
-        let mut found_key: Option<pem::Pem> = None;
+        let mut found_key: Option<(String, Zeroizing<Vec<u8>>)> = None;
         for block in key_blocks {
             if block.tag() == "ENCRYPTED PRIVATE KEY" {
+                block.into_contents().zeroize();
                 return Err(ProxyError::Custom(
                     "Зашифрованный закрытый ключ (ENCRYPTED PRIVATE KEY) не поддерживается напрямую. Снимите пароль с ключа или импортируйте .p12 / .pfx."
                         .into(),
                 ));
             }
-            if is_supported_unencrypted_key_tag(block.tag()) {
-                found_key = Some(block);
-                break;
+            if is_supported_unencrypted_key_tag(block.tag()) && found_key.is_none() {
+                let tag = block.tag().to_string();
+                found_key = Some((tag, Zeroizing::new(block.into_contents())));
+            } else {
+                block.into_contents().zeroize();
             }
         }
         found_key.ok_or_else(|| {
@@ -500,13 +517,13 @@ pub fn parse_pem_identity(
 
     let (common_name, expires_at) = extract_x509_metadata(&cert_ders[0])?;
 
-    let mut normalized_pem = String::new();
+    let mut normalized_pem = Zeroizing::new(String::with_capacity(4096));
     for der in &cert_ders {
         normalized_pem.push_str(&pem::encode(&pem::Pem::new("CERTIFICATE", der.clone())));
     }
-    normalized_pem.push_str(&pem::encode(&key_block));
+    append_zeroized_private_key_pem(&mut normalized_pem, &key_tag, std::mem::take(&mut *key_der));
 
-    let identity_pem_bytes = normalized_pem.into_bytes();
+    let identity_pem_bytes = std::mem::take(&mut *normalized_pem).into_bytes();
     validate_identity_pem(&identity_pem_bytes)?;
 
     Ok(ParsedClientCertificate {
@@ -878,14 +895,14 @@ impl ClientCertificateStore {
             ClientCertificateFormat::Pem
         };
 
-        let cert_bytes = fs::read(&cert_path)?;
+        let cert_bytes = Zeroizing::new(fs::read(&cert_path)?);
         let parsed = match format {
             ClientCertificateFormat::Pkcs12 => {
                 let password = req.password.as_deref().unwrap_or("");
                 parse_pkcs12_identity(&cert_bytes, password)?
             }
             ClientCertificateFormat::Pem => {
-                let key_bytes = if let Some(raw_key_path) = req
+                let key_bytes: Option<Zeroizing<Vec<u8>>> = if let Some(raw_key_path) = req
                     .key_path
                     .as_deref()
                     .map(str::trim)
@@ -893,11 +910,11 @@ impl ClientCertificateStore {
                 {
                     let (kp, _) =
                         validate_cert_source_path(raw_key_path, &["key", "pem"], "закрытого ключа")?;
-                    Some(fs::read(&kp)?)
+                    Some(Zeroizing::new(fs::read(&kp)?))
                 } else {
                     None
                 };
-                parse_pem_identity(&cert_bytes, key_bytes.as_deref())?
+                parse_pem_identity(&cert_bytes, key_bytes.as_deref().map(Vec::as_slice))?
             }
         };
 
@@ -961,8 +978,8 @@ impl ClientCertificateStore {
             label,
             format,
             stored_cert_path,
-            common_name: parsed.common_name,
-            expires_at: parsed.expires_at,
+            common_name: parsed.common_name.clone(),
+            expires_at: parsed.expires_at.clone(),
             enabled: req.enabled.unwrap_or(true),
             ephemeral: is_ephemeral,
         };
@@ -2040,6 +2057,16 @@ mod tests {
             })
             .expect("authorized P12 must succeed");
         assert_eq!(added_p12.common_name, "dialog-gated.corp.local");
+
+        // SEC-06: verify atomic vault writes leave zero leftover `.tmp` files
+        let vault_dir = app_data.join(CLIENT_CERTS_DIR_NAME);
+        for item in fs::read_dir(&vault_dir).unwrap() {
+            let name = item.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.ends_with(".tmp"),
+                "client_certs atomic write left leftover temp file: {name}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

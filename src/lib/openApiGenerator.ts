@@ -893,30 +893,29 @@ function resolveBodyPayload(
 ): {
   hasBody: boolean;
   text: string | null;
+  bytes: Uint8Array | null;
   isBinary: boolean;
 } {
+  const decodedBytes = base64 ? decodeBase64ToBytes(base64) : null;
   if (text !== null && text !== undefined && text.length > 0) {
     return {
       hasBody: true,
       text,
+      bytes: decodedBytes,
       isBinary: isBinaryMediaType(mediaType),
     };
   }
-  if (!base64) {
-    return { hasBody: false, text: null, isBinary: false };
-  }
-  const bytes = decodeBase64ToBytes(base64);
-  if (bytes.length === 0) {
-    return { hasBody: false, text: null, isBinary: false };
+  if (!decodedBytes || decodedBytes.length === 0) {
+    return { hasBody: false, text: null, bytes: null, isBinary: false };
   }
   if (isBinaryMediaType(mediaType)) {
-    return { hasBody: true, text: null, isBinary: true };
+    return { hasBody: true, text: null, bytes: decodedBytes, isBinary: true };
   }
   try {
-    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return { hasBody: true, text: decoded, isBinary: false };
+    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(decodedBytes);
+    return { hasBody: true, text: decoded, bytes: decodedBytes, isBinary: false };
   } catch {
-    return { hasBody: true, text: null, isBinary: true };
+    return { hasBody: true, text: null, bytes: decodedBytes, isBinary: true };
   }
 }
 
@@ -926,61 +925,132 @@ interface ParsedBodyInfo {
   example?: unknown;
 }
 
-function parseMultipartBody(
-  rawBody: string,
+function findByteSequence(
+  haystack: Uint8Array,
+  needle: Uint8Array,
+  fromIndex: number
+): number {
+  if (needle.length === 0 || fromIndex + needle.length > haystack.length) {
+    return -1;
+  }
+  const limit = haystack.length - needle.length;
+  const first = needle[0];
+  for (let i = fromIndex; i <= limit; i += 1) {
+    if (haystack[i] !== first) continue;
+    let matched = true;
+    for (let j = 1; j < needle.length; j += 1) {
+      if (haystack[i + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return i;
+  }
+  return -1;
+}
+
+function splitByteSequence(rawBytes: Uint8Array, delimiter: Uint8Array): Uint8Array[] {
+  const parts: Uint8Array[] = [];
+  let start = 0;
+  while (start <= rawBytes.length) {
+    const idx = findByteSequence(rawBytes, delimiter, start);
+    if (idx === -1) {
+      parts.push(rawBytes.subarray(start));
+      break;
+    }
+    parts.push(rawBytes.subarray(start, idx));
+    start = idx + delimiter.length;
+  }
+  return parts;
+}
+
+function parseMultipartBodyBytes(
+  rawBytes: Uint8Array,
   boundary: string
 ): { schema: JsonSchemaObject; example: Record<string, unknown> } | null {
-  const delimiter = `--${boundary}`;
-  const rawParts = rawBody.split(delimiter);
+  const encoder = new TextEncoder();
+  const delimiter = encoder.encode(`--${boundary}`);
+  const rawParts = splitByteSequence(rawBytes, delimiter);
   if (rawParts.length < 2) return null;
+
+  const crlfCrlf = new Uint8Array([0x0d, 0x0a, 0x0d, 0x0a]);
+  const lfLf = new Uint8Array([0x0a, 0x0a]);
+  const headerDecoder = new TextDecoder("utf-8", { fatal: false });
+  const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
   const properties: Record<string, JsonSchemaObject> = {};
   const required: string[] = [];
   const exampleObj: Record<string, unknown> = {};
 
   for (const part of rawParts) {
-    const trimmed = part.replace(/^\r?\n/, "");
-    if (!trimmed || trimmed.startsWith("--")) continue;
+    let offset = 0;
+    if (part[0] === 0x0d && part[1] === 0x0a) {
+      offset = 2;
+    } else if (part[0] === 0x0a) {
+      offset = 1;
+    }
+    const trimmed = part.subarray(offset);
+    if (trimmed.length === 0) continue;
+    if (trimmed.length >= 2 && trimmed[0] === 0x2d && trimmed[1] === 0x2d) continue;
 
-    let sepIdx = trimmed.indexOf("\r\n\r\n");
+    let sepIdx = findByteSequence(trimmed, crlfCrlf, 0);
     let sepLen = 4;
     if (sepIdx === -1) {
-      sepIdx = trimmed.indexOf("\n\n");
+      sepIdx = findByteSequence(trimmed, lfLf, 0);
       sepLen = 2;
     }
     if (sepIdx === -1) continue;
 
-    const headersSection = trimmed.slice(0, sepIdx);
-    const bodySection = trimmed
-      .slice(sepIdx + sepLen)
-      .replace(/\r?\n$/, "");
+    const headersSection = headerDecoder.decode(trimmed.subarray(0, sepIdx));
+    let bodyBytes = trimmed.subarray(sepIdx + sepLen);
+    if (
+      bodyBytes.length >= 2 &&
+      bodyBytes[bodyBytes.length - 2] === 0x0d &&
+      bodyBytes[bodyBytes.length - 1] === 0x0a
+    ) {
+      bodyBytes = bodyBytes.subarray(0, bodyBytes.length - 2);
+    } else if (bodyBytes.length >= 1 && bodyBytes[bodyBytes.length - 1] === 0x0a) {
+      bodyBytes = bodyBytes.subarray(0, bodyBytes.length - 1);
+    }
 
-    const dispMatch = headersSection.match(
-      /content-disposition\s*:[^\r\n]*\bname="([^"]+)"/i
-    );
-    const fieldName = dispMatch?.[1]?.trim();
+    const dispLineMatch = headersSection.match(/content-disposition\s*:([^\r\n]+)/i);
+    if (!dispLineMatch) continue;
+    const dispLine = dispLineMatch[1];
+
+    const nameMatch = dispLine.match(/(?:^|;)\s*name\s*=\s*(?:"([^"]+)"|([^;\r\n]+))/i);
+    const fieldName = (nameMatch?.[1] ?? nameMatch?.[2] ?? "").trim();
     if (!fieldName) continue;
 
-    const hasFilename = /\bfilename="[^"]*"/i.test(headersSection);
+    const hasFilename = /(?:^|;)\s*filename\*?\s*=\s*(?:"[^"]*"|[^;\r\n]+)/i.test(dispLine);
     const partCtMatch = headersSection.match(/content-type\s*:\s*([^\r\n;]+)/i);
     const partCt = partCtMatch?.[1]?.trim().toLowerCase() ?? "";
 
-    if (hasFilename) {
+    let partText: string | null = null;
+    const hasNullByte = bodyBytes.includes(0);
+    if (!hasFilename && !isBinaryMediaType(partCt) && !hasNullByte) {
+      try {
+        partText = strictUtf8Decoder.decode(bodyBytes);
+      } catch {
+        partText = null;
+      }
+    }
+
+    if (hasFilename || isBinaryMediaType(partCt) || partText === null) {
       properties[fieldName] = { type: "string", format: "binary" };
       exampleObj[fieldName] = "<binary>";
     } else if (isJsonMediaType(partCt)) {
       try {
-        const parsed = JSON.parse(bodySection) as unknown;
+        const parsed = JSON.parse(partText) as unknown;
         properties[fieldName] = inferSchemaFromJsonValue(parsed);
         exampleObj[fieldName] = parsed;
       } catch {
-        properties[fieldName] = inferScalarSchemaFromString(bodySection);
-        exampleObj[fieldName] = bodySection;
+        properties[fieldName] = inferScalarSchemaFromString(partText);
+        exampleObj[fieldName] = partText;
       }
     } else {
-      const scalar = inferScalarSchemaFromString(bodySection);
+      const scalar = inferScalarSchemaFromString(partText);
       properties[fieldName] = scalar;
-      exampleObj[fieldName] = parseScalarExampleValue(bodySection, scalar);
+      exampleObj[fieldName] = parseScalarExampleValue(partText, scalar);
     }
 
     if (!required.includes(fieldName)) {
@@ -1012,6 +1082,31 @@ function inferBodyMediaEntry(
   let mediaType = normalizeMediaType(rawContentType);
   const payload = resolveBodyPayload(bodyText, bodyBase64, mediaType);
   if (!payload.hasBody) return null;
+
+  if (mediaType === "multipart/form-data") {
+    const boundary = rawContentType
+      ? extractMultipartBoundary(rawContentType)
+      : null;
+    if (boundary) {
+      const rawBytes =
+        payload.bytes ??
+        (payload.text !== null ? new TextEncoder().encode(payload.text) : null);
+      if (rawBytes) {
+        const parsed = parseMultipartBodyBytes(rawBytes, boundary);
+        if (parsed) {
+          return {
+            mediaType,
+            schema: parsed.schema,
+            example: parsed.example,
+          };
+        }
+      }
+    }
+    return {
+      mediaType,
+      schema: { type: "object" },
+    };
+  }
 
   if (payload.isBinary || payload.text === null) {
     return {
@@ -1102,26 +1197,6 @@ function inferBodyMediaEntry(
       mediaType,
       schema,
       example: exampleObj,
-    };
-  }
-
-  if (mediaType === "multipart/form-data") {
-    const boundary = rawContentType
-      ? extractMultipartBoundary(rawContentType)
-      : null;
-    if (boundary) {
-      const parsed = parseMultipartBody(text, boundary);
-      if (parsed) {
-        return {
-          mediaType,
-          schema: parsed.schema,
-          example: parsed.example,
-        };
-      }
-    }
-    return {
-      mediaType,
-      schema: { type: "object" },
     };
   }
 
@@ -1327,8 +1402,34 @@ interface OperationAccumulator {
 
 interface PathGroupAccumulator {
   structuralKey: string;
+  slotKinds: Array<"id" | "uuid">;
   paramNames: string[];
   operations: Map<HttpMethodLower, OperationAccumulator>;
+}
+
+function assignUniquePathParamNames(
+  slotKinds: Array<"id" | "uuid">,
+  structuralKey: string
+): string[] {
+  const used = new Set<string>();
+  for (const seg of structuralKey.split("/")) {
+    if (seg.startsWith("{") && seg.endsWith("}") && seg !== "{*}") {
+      used.add(seg.slice(1, -1));
+    }
+  }
+  return slotKinds.map((preferred, idx) => {
+    if (!used.has(preferred)) {
+      used.add(preferred);
+      return preferred;
+    }
+    let candidate = idx + 1;
+    while (used.has(`param${candidate}`)) {
+      candidate += 1;
+    }
+    const name = `param${candidate}`;
+    used.add(name);
+    return name;
+  });
 }
 
 function sortStatusKeys(keys: Iterable<string>): string[] {
@@ -1394,26 +1495,35 @@ export function createOpenApiAccumulator(accOptions?: {
 
     const normalizedPath = normalizeEndpointPath(parsedUrl.pathname);
 
+    const incomingSlotKinds: Array<"id" | "uuid"> = normalizedPath.params.map((p) =>
+      p.schema.format === "uuid" ? "uuid" : "id"
+    );
+
     let pathGroup = pathGroups.get(normalizedPath.structuralKey);
     if (!pathGroup) {
       pathGroup = {
         structuralKey: normalizedPath.structuralKey,
-        paramNames: normalizedPath.params.map((p) => p.name),
+        slotKinds: incomingSlotKinds,
+        paramNames: assignUniquePathParamNames(
+          incomingSlotKinds,
+          normalizedPath.structuralKey
+        ),
         operations: new Map(),
       };
       pathGroups.set(normalizedPath.structuralKey, pathGroup);
     } else {
-      // Prefer {id} over {uuid} at the same structural slot when merging across sessions
-      for (let i = 0; i < normalizedPath.params.length; i++) {
-        const existingName = pathGroup.paramNames[i];
-        const incomingName = normalizedPath.params[i].name;
-        if (
-          existingName === "uuid" &&
-          incomingName === "id" &&
-          !pathGroup.paramNames.includes("id")
-        ) {
-          pathGroup.paramNames[i] = "id";
+      let widened = false;
+      for (let i = 0; i < incomingSlotKinds.length; i++) {
+        if (incomingSlotKinds[i] === "id" && pathGroup.slotKinds[i] === "uuid") {
+          pathGroup.slotKinds[i] = "id";
+          widened = true;
         }
+      }
+      if (widened) {
+        pathGroup.paramNames = assignUniquePathParamNames(
+          pathGroup.slotKinds,
+          pathGroup.structuralKey
+        );
       }
     }
 

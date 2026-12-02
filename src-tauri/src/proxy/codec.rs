@@ -8,6 +8,7 @@ use flate2::Compression;
 use crate::models::{CodecOperation, CodecTransformResult, ProxyError};
 
 const MAX_CODEC_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CODEC_INPUT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 enum CodecDecompressError {
@@ -50,13 +51,36 @@ pub fn execute_codec_transform(
     input: &str,
     input_is_base64: bool,
 ) -> Result<CodecTransformResult, ProxyError> {
-    execute_codec_transform_with_limit(operation, input, input_is_base64, MAX_CODEC_DECOMPRESSED_BYTES)
+    execute_codec_transform_with_limits(
+        operation,
+        input,
+        input_is_base64,
+        MAX_CODEC_INPUT_BYTES,
+        MAX_CODEC_DECOMPRESSED_BYTES,
+    )
 }
 
+#[cfg(test)]
 fn execute_codec_transform_with_limit(
     operation: CodecOperation,
     input: &str,
     input_is_base64: bool,
+    max_decompressed_bytes: u64,
+) -> Result<CodecTransformResult, ProxyError> {
+    execute_codec_transform_with_limits(
+        operation,
+        input,
+        input_is_base64,
+        MAX_CODEC_INPUT_BYTES,
+        max_decompressed_bytes,
+    )
+}
+
+fn execute_codec_transform_with_limits(
+    operation: CodecOperation,
+    input: &str,
+    input_is_base64: bool,
+    max_input_bytes: usize,
     max_decompressed_bytes: u64,
 ) -> Result<CodecTransformResult, ProxyError> {
     let raw_bytes = match operation {
@@ -65,15 +89,20 @@ fn execute_codec_transform_with_limit(
         | CodecOperation::DeflateCompress
         | CodecOperation::ZstdCompress => {
             if input_is_base64 {
-                decode_base64_or_hex(input)?
+                decode_base64_or_hex_bounded(input, max_input_bytes)?
             } else {
+                if input.len() > max_input_bytes {
+                    return Err(ProxyError::Custom(format!(
+                        "Codec input exceeds safety limit ({max_input_bytes} bytes)"
+                    )));
+                }
                 input.as_bytes().to_vec()
             }
         }
         CodecOperation::GzipDecompress
         | CodecOperation::BrotliDecompress
         | CodecOperation::DeflateDecompress
-        | CodecOperation::ZstdDecompress => decode_base64_or_hex(input)?,
+        | CodecOperation::ZstdDecompress => decode_base64_or_hex_bounded(input, max_input_bytes)?,
     };
 
     let input_len = raw_bytes.len();
@@ -156,10 +185,15 @@ fn execute_codec_transform_with_limit(
     })
 }
 
-fn decode_base64_or_hex(raw: &str) -> Result<Vec<u8>, ProxyError> {
+fn decode_base64_or_hex_bounded(raw: &str, max_bytes: usize) -> Result<Vec<u8>, ProxyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
+    }
+    if trimmed.len() > max_bytes.saturating_mul(4).saturating_add(4096) {
+        return Err(ProxyError::Custom(format!(
+            "Codec input exceeds safety limit ({max_bytes} bytes)"
+        )));
     }
 
     // Check if clean hex string (even length, all hex chars after stripping spaces/colons/0x)
@@ -175,20 +209,39 @@ fn decode_base64_or_hex(raw: &str) -> Result<Vec<u8>, ProxyError> {
         && !trimmed.contains('+')
         && !trimmed.contains('/')
     {
+        if stripped_hex.len() / 2 > max_bytes {
+            return Err(ProxyError::Custom(format!(
+                "Codec input exceeds safety limit ({max_bytes} bytes)"
+            )));
+        }
         if let Ok(bytes) = hex::decode(&stripped_hex) {
             return Ok(bytes);
         }
     }
 
     let cleaned_b64: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
+    let max_b64_chars = (max_bytes / 3).saturating_add(2).saturating_mul(4);
+    if cleaned_b64.len() > max_b64_chars {
+        return Err(ProxyError::Custom(format!(
+            "Codec input exceeds safety limit ({max_bytes} bytes)"
+        )));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
         .decode(&cleaned_b64)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned_b64.trim_end_matches('=')))
+        .or_else(|_| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned_b64.trim_end_matches('='))
+        })
         .map_err(|e| {
             ProxyError::Custom(format!(
                 "Expected Base64 or Hex encoded compressed bytes: {e}"
             ))
-        })
+        })?;
+    if decoded.len() > max_bytes {
+        return Err(ProxyError::Custom(format!(
+            "Codec input exceeds safety limit ({max_bytes} bytes)"
+        )));
+    }
+    Ok(decoded)
 }
 
 #[cfg(test)]
@@ -259,5 +312,32 @@ mod tests {
         )
         .expect_err("must reject oversized zstd decompression output");
         assert!(err.to_string().contains("exceeds safety limit"));
+    }
+
+    #[test]
+    fn sec06_compress_operations_enforce_max_input_bytes_for_raw_and_base64() {
+        let raw_within = "A".repeat(32);
+        let raw_over = "A".repeat(33);
+        let b64_within = base64::engine::general_purpose::STANDARD.encode(vec![0xABu8; 32]);
+        let b64_over = base64::engine::general_purpose::STANDARD.encode(vec![0xABu8; 33]);
+
+        for op in [
+            CodecOperation::GzipCompress,
+            CodecOperation::BrotliCompress,
+            CodecOperation::DeflateCompress,
+            CodecOperation::ZstdCompress,
+        ] {
+            execute_codec_transform_with_limits(op, &raw_within, false, 32, 4096)
+                .expect("raw input at limit must succeed");
+            let err_raw = execute_codec_transform_with_limits(op, &raw_over, false, 32, 4096)
+                .expect_err("oversized raw input must be rejected");
+            assert!(err_raw.to_string().contains("exceeds safety limit"));
+
+            execute_codec_transform_with_limits(op, &b64_within, true, 32, 4096)
+                .expect("base64 input at limit must succeed");
+            let err_b64 = execute_codec_transform_with_limits(op, &b64_over, true, 32, 4096)
+                .expect_err("oversized base64 input must be rejected");
+            assert!(err_b64.to_string().contains("exceeds safety limit"));
+        }
     }
 }

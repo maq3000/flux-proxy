@@ -168,4 +168,68 @@ describe("curlParser — parseCurlCommand semantics", () => {
     expect(parseCurlCommand("curl -H").ok).toBe(false);
     expect(parseCurlCommand("curl --header").ok).toBe(false);
   });
+
+  it("BUG-06: handles Windows cmd ^-escaping variants and defaults followRedirects to false", () => {
+    const cmdComplex = [
+      String.raw`curl ^"https://api.test/search?a=1^&b=2^" ^`,
+      String.raw`  -H ^"X-Caret: a^^b^" ^`,
+      String.raw`  --data-raw ^"{\^"k\^":\^"v\^",^\^"q^\^":^\^"x^\^",^` +
+        "\r\n\r\n" +
+        String.raw`^\^"dir^\^":^\^"C:^\^\tmp^\^\^\^"}^"`,
+    ].join("\r\n");
+
+    const parsed = parseCurlCommand(cmdComplex);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.result.request.url).toBe("https://api.test/search?a=1&b=2");
+    expect(parsed.result.request.headers).toEqual([
+      { name: "X-Caret", value: "a^b" },
+    ]);
+    expect(parsed.result.request.body).toBe(
+      '{"k":"v","q":"x",\n"dir":"C:\\\\tmp\\\\"}'
+    );
+    expect(JSON.parse(parsed.result.request.body)).toEqual({
+      k: "v",
+      q: "x",
+      dir: "C:\\tmp\\",
+    });
+
+    const trailingBackslash = parseCurlCommand(
+      String.raw`curl --data-raw ^"C:^\^\^" https://api.test/path`
+    );
+    expect(trailingBackslash.ok).toBe(true);
+    if (trailingBackslash.ok) {
+      expect(trailingBackslash.result.request.body).toBe("C:\\");
+      expect(trailingBackslash.result.request.followRedirects).toBe(false);
+    }
+
+    // Unquoted cmd ^& and POSIX single quotes preserving ^" verbatim
+    const unquotedTok = tokenizeShellCommand(
+      "curl https://api.test/q?x=1^&y=2 'https://api.test/^\"keep^\"'"
+    );
+    expect(unquotedTok.ok).toBe(true);
+    if (unquotedTok.ok) {
+      expect(unquotedTok.tokens).toEqual([
+        "curl",
+        "https://api.test/q?x=1&y=2",
+        'https://api.test/^"keep^"',
+      ]);
+    }
+
+    // followRedirects semantics: false by default, enabled with -L / --location / --location-trusted, disabled by --no-location / --max-redirs 0
+    for (const [cmd, expected] of [
+      ["curl https://api.test", false],
+      ["curl -L https://api.test", true],
+      ["curl --location https://api.test", true],
+      ["curl --location-trusted https://api.test", true],
+      ["curl -L --no-location https://api.test", false],
+      ["curl -L --max-redirs 0 https://api.test", false],
+    ] as const) {
+      const res = parseCurlCommand(cmd);
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.result.request.followRedirects).toBe(expected);
+      }
+    }
+  });
 });

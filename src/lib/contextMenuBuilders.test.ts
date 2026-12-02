@@ -695,4 +695,57 @@ describe("contextMenuBuilders across all application zones", () => {
     expect(writeTextMock).not.toHaveBeenCalled();
     expect(pwdInput.value).toBe("s3cr3t-pass");
   });
+
+  it("supports Cut, Copy, and Paste on input type=number where selectionStart is null [BUG-06]", async () => {
+    const numInput = document.createElement("input");
+    numInput.type = "number";
+    numInput.value = "8888";
+    expect(numInput.selectionStart).toBeNull();
+
+    const snap = captureEditableSelection(numInput);
+    expect(snap.isNumberInput).toBe(true);
+    expect(snap.hasText).toBe(true);
+    expect(snap.selectedText).toBe("8888");
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    const readTextMock = vi.fn().mockResolvedValue("9090");
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock, readText: readTextMock },
+    });
+
+    const items = buildEditableInputMenuItems({ target: numInput, snapshot: snap });
+    const cutItem = items.find((i) => i.id === "edit-cut");
+    const copyItem = items.find((i) => i.id === "edit-copy");
+    const pasteItem = items.find((i) => i.id === "edit-paste");
+    const selectAllItem = items.find((i) => i.id === "edit-select-all");
+
+    expect(cutItem && !cutItem.type ? cutItem.disabled : undefined).toBe(false);
+    expect(copyItem && !copyItem.type ? copyItem.disabled : undefined).toBe(false);
+    expect(pasteItem && !pasteItem.type ? pasteItem.disabled : undefined).toBe(false);
+    expect(selectAllItem && !selectAllItem.type ? selectAllItem.disabled : undefined).toBe(false);
+
+    if (copyItem && !copyItem.type) await copyItem.onSelect();
+    expect(writeTextMock).toHaveBeenLastCalledWith("8888");
+
+    if (cutItem && !cutItem.type) await cutItem.onSelect();
+    expect(writeTextMock).toHaveBeenLastCalledWith("8888");
+    expect(numInput.value).toBe("");
+
+    if (pasteItem && !pasteItem.type) await pasteItem.onSelect();
+    expect(numInput.value).toBe("9090");
+
+    // Empty number input disables Cut/Copy/Select All while keeping Paste enabled
+    numInput.value = "";
+    const emptySnap = captureEditableSelection(numInput);
+    const emptyItems = buildEditableInputMenuItems({ target: numInput, snapshot: emptySnap });
+    const emptyCut = emptyItems.find((i) => i.id === "edit-cut");
+    const emptyCopy = emptyItems.find((i) => i.id === "edit-copy");
+    const emptyPaste = emptyItems.find((i) => i.id === "edit-paste");
+    const emptySelectAll = emptyItems.find((i) => i.id === "edit-select-all");
+    expect(emptyCut && !emptyCut.type ? emptyCut.disabled : undefined).toBe(true);
+    expect(emptyCopy && !emptyCopy.type ? emptyCopy.disabled : undefined).toBe(true);
+    expect(emptyPaste && !emptyPaste.type ? emptyPaste.disabled : undefined).toBe(false);
+    expect(emptySelectAll && !emptySelectAll.type ? emptySelectAll.disabled : undefined).toBe(true);
+  });
 });

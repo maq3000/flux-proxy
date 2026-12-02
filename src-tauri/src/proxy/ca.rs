@@ -18,7 +18,8 @@ use time::{Duration, OffsetDateTime, UtcOffset};
 use crate::models::{CaCertificateInfo, ProxyError};
 
 pub const ROOT_CA_COMMON_NAME: &str = "FluxProxy Local Debugging Root CA";
-pub const OS_PRIVILEGE_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub const OS_CERT_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+pub const OS_PRIVILEGE_COMMAND_TIMEOUT: std::time::Duration = OS_CERT_CLI_TIMEOUT;
 const MAX_OS_CMD_CAPTURE_BYTES: usize = 1024 * 1024;
 
 const LINUX_DEBIAN_CA_DIR: &str = "/usr/local/share/ca-certificates";
@@ -217,7 +218,7 @@ pub(crate) fn cert_file_matches_ca_der(installed_bytes: &[u8], active_ca_der: &[
 
 /// Verifies that the CLI trust-store output contains a 64-hex SHA-256 fingerprint matching
 /// the active Root CA certificate (case-insensitive, ignoring colon/space separators and localized labels).
-#[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn output_contains_sha256_fingerprint(output: &str, expected_sha256_hex: &str) -> bool {
     let expected: String = expected_sha256_hex
         .chars()
@@ -404,6 +405,83 @@ fn enforce_private_key_permissions(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win32_crypto {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CertFreeCertificateContext,
+        CertGetCertificateContextProperty, CertOpenStore, CERT_CONTEXT, CERT_SHA256_HASH_PROP_ID,
+        CERT_STORE_OPEN_EXISTING_FLAG, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG,
+        CERT_SYSTEM_STORE_CURRENT_USER, HCERTSTORE,
+    };
+
+    pub(super) struct CertStoreGuard(pub HCERTSTORE);
+
+    impl Drop for CertStoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn cert_store_contains_sha256(
+        store: HCERTSTORE,
+        expected_sha256: &[u8; 32],
+    ) -> bool {
+        if store.is_null() {
+            return false;
+        }
+        let mut ctx: *const CERT_CONTEXT = ptr::null();
+        loop {
+            ctx = unsafe { CertEnumCertificatesInStore(store, ctx) };
+            if ctx.is_null() {
+                return false;
+            }
+            let mut hash = [0u8; 32];
+            let mut hash_len: u32 = hash.len() as u32;
+            let ok = unsafe {
+                CertGetCertificateContextProperty(
+                    ctx,
+                    CERT_SHA256_HASH_PROP_ID,
+                    hash.as_mut_ptr().cast::<c_void>(),
+                    &mut hash_len,
+                )
+            };
+            if ok != 0 && hash_len == 32 && &hash == expected_sha256 {
+                unsafe {
+                    let _ = CertFreeCertificateContext(ctx);
+                }
+                return true;
+            }
+        }
+    }
+
+    pub(super) fn is_sha256_in_current_user_root(expected_sha256: &[u8; 32]) -> bool {
+        let root_wide: Vec<u16> = "Root\0".encode_utf16().collect();
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                CERT_SYSTEM_STORE_CURRENT_USER
+                    | CERT_STORE_READONLY_FLAG
+                    | CERT_STORE_OPEN_EXISTING_FLAG,
+                root_wide.as_ptr().cast::<c_void>(),
+            )
+        };
+        if store.is_null() {
+            return false;
+        }
+        let guard = CertStoreGuard(store);
+        cert_store_contains_sha256(guard.0, expected_sha256)
+    }
+}
+
 /// Manages the local Root Certificate Authority and caches dynamically minted
 /// per-host ECDSA P-256 TLS `ServerConfig` instances for low-latency MITM handshakes.
 pub struct CertificateAuthority {
@@ -508,7 +586,8 @@ impl CertificateAuthority {
 
                 fs::write(&cert_pem_path, &pem_text)?;
                 fs::write(&cert_cer_path, &der_bytes)?;
-                write_private_key_securely(&key_pem_path, &ca_key.serialize_pem())?;
+                let ca_key_pem = zeroize::Zeroizing::new(ca_key.serialize_pem());
+                write_private_key_securely(&key_pem_path, &ca_key_pem)?;
 
                 (ca_cert, ca_key, pem_text, der_bytes, valid_until)
             };
@@ -582,17 +661,8 @@ impl CertificateAuthority {
     pub fn is_installed_in_os_trust_store(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            new_os_command("certutil")
-                .args(["-user", "-store", "-v", "Root", ROOT_CA_COMMON_NAME])
-                .output()
-                .map(|o| {
-                    o.status.success()
-                        && output_contains_sha256_fingerprint(
-                            &String::from_utf8_lossy(&o.stdout),
-                            &self.sha256_fingerprint,
-                        )
-                })
-                .unwrap_or(false)
+            let expected_digest = sha256_digest(&self.ca_der);
+            win32_crypto::is_sha256_in_current_user_root(&expected_digest)
         }
 
         #[cfg(target_os = "macos")]
@@ -605,7 +675,7 @@ impl CertificateAuthority {
                 ROOT_CA_COMMON_NAME.to_string(),
             ];
             matches!(
-                run_command_with_timeout("security", &args, OS_PRIVILEGE_COMMAND_TIMEOUT),
+                run_command_with_timeout("security", &args, OS_CERT_CLI_TIMEOUT),
                 Ok(CommandExecutionOutcome::Completed {
                     success: true,
                     stdout,
@@ -1762,5 +1832,81 @@ mod tests {
         assert!(Arc::ptr_eq(&configs[0], &cached));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adr10_os_cert_cli_timeout_is_3_seconds_and_win32_cryptoapi_checks_store_in_process() {
+        assert_eq!(OS_CERT_CLI_TIMEOUT, std::time::Duration::from_secs(3));
+        assert_eq!(
+            OS_PRIVILEGE_COMMAND_TIMEOUT,
+            std::time::Duration::from_secs(3)
+        );
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::c_void;
+            use std::ptr;
+            use windows_sys::Win32::Security::Cryptography::{
+                CertAddEncodedCertificateToStore, CertOpenStore, CERT_STORE_ADD_NEW,
+                CERT_STORE_PROV_MEMORY, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+            };
+
+            let dir = std::env::temp_dir().join(format!(
+                "fluxproxy_ca_win32_crypto_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let ca = CertificateAuthority::init_or_load(&dir).expect("init CA");
+            let expected_digest = sha256_digest(&ca.ca_der);
+
+            let mem_store = unsafe {
+                CertOpenStore(
+                    CERT_STORE_PROV_MEMORY,
+                    0,
+                    0,
+                    0,
+                    ptr::null::<c_void>(),
+                )
+            };
+            assert!(!mem_store.is_null(), "in-memory HCERTSTORE must open");
+            let guard = win32_crypto::CertStoreGuard(mem_store);
+
+            assert!(!win32_crypto::cert_store_contains_sha256(
+                guard.0,
+                &expected_digest
+            ));
+
+            let added = unsafe {
+                CertAddEncodedCertificateToStore(
+                    guard.0,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    ca.ca_der.as_ptr(),
+                    ca.ca_der.len() as u32,
+                    CERT_STORE_ADD_NEW,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(added, 0, "CertAddEncodedCertificateToStore must succeed");
+
+            assert!(win32_crypto::cert_store_contains_sha256(
+                guard.0,
+                &expected_digest
+            ));
+            assert!(!win32_crypto::cert_store_contains_sha256(
+                guard.0,
+                &[0xFFu8; 32]
+            ));
+
+            // Real CurrentUser\Root check must run strictly in-process (< 100ms, no certutil spawn)
+            let started = std::time::Instant::now();
+            assert!(!ca.is_installed_in_os_trust_store());
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(100),
+                "in-process CryptoAPI trust check took {:?}",
+                started.elapsed()
+            );
+
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

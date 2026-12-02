@@ -855,7 +855,9 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
       effectiveDetail
         ? hasMultipartOrFormPayload(
             effectiveDetail.requestHeaders,
-            effectiveDetail.requestBodyBase64
+            effectiveDetail.requestBodyBase64,
+            Boolean(effectiveDetail.requestBodyOffloaded),
+            effectiveDetail.requestBodyText
           )
         : false,
     [effectiveDetail]

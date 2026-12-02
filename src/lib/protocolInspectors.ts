@@ -275,9 +275,11 @@ export interface MultipartAnalysis {
 
 export function hasMultipartOrFormPayload(
   headers: HeaderPair[],
-  bodyBase64: string
+  bodyBase64: string,
+  bodyOffloaded = false,
+  bodyText?: string | null
 ): boolean {
-  if (!bodyBase64) return false;
+  if (!bodyBase64 && !bodyOffloaded && !bodyText) return false;
   const ct =
     headers
       .find((h) => h.name.toLowerCase() === "content-type")
@@ -1147,11 +1149,40 @@ function tryDecodePrintableUtf8(bytes: Uint8Array): string | null {
 }
 
 function looksMoreLikeSubmessage(bytes: Uint8Array, decodedStr: string): boolean {
-  // If every char is standard printable text (letters, digits, spaces, punctuation), keep it as a String!
+  if (bytes.length < 2) return false;
+  const tag = bytes[0];
+  const wireType = tag & 0x07;
+  const fieldNum = tag >> 3;
+  if (fieldNum < 1 || fieldNum > 64) return false;
+  if (wireType !== 0 && wireType !== 1 && wireType !== 2 && wireType !== 5) {
+    return false;
+  }
+
+  // Tags 0x09 (field 1, I64), 0x0a (field 1, LEN), 0x0d (field 1, I32) are valid ASCII whitespace (\t/\n/\r)
+  if (tag === 0x09 || tag === 0x0a || tag === 0x0d) {
+    return true;
+  }
+
+  // Length-delimited inner field whose length varint is control-byte (< 0x20) or where prefix starts with non-alnum tag
+  if (wireType === 2) {
+    const innerLenRes = readVarint(bytes, 1);
+    if (innerLenRes) {
+      const innerLen = Number(innerLenRes.value);
+      if (
+        innerLen > 0 &&
+        innerLenRes.nextPos + innerLen <= bytes.length &&
+        (bytes[1] < 0x20 || !/^[A-Za-z0-9]/.test(decodedStr))
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // If every char is standard printable text (letters, digits, spaces, punctuation), keep it as a String
   if (/^[\p{L}\p{N}\s.,:;/_+\-@#$%&*()[\]{}'"!?=<>\\|~`^]+$/u.test(decodedStr)) {
     return false;
   }
-  return bytes[0] > 0 && (bytes[0] & 0x07) <= 5 && (bytes[0] >> 3) <= 64;
+  return true;
 }
 
 function collectFlatFields(
@@ -1674,21 +1705,32 @@ export function analyzeCaching(detail: SessionDetail): CachingAnalysis {
   const findResp = (name: string) =>
     responseHeaders.find((h) => h.name.toLowerCase() === name.toLowerCase())
       ?.value;
+  const findAllValues = (headers: HeaderPair[], name: string): string[] => {
+    const lower = name.toLowerCase();
+    return headers
+      .filter((h) => h.name.trim().toLowerCase() === lower)
+      .map((h) => h.value.trim())
+      .filter((v) => v.length > 0);
+  };
 
-  const reqCcRaw = findReq("cache-control") ?? "";
-  const reqPragma = findReq("pragma") ?? "";
+  const reqCcRaw = findAllValues(requestHeaders, "cache-control").join(", ");
+  const reqPragma = findAllValues(requestHeaders, "pragma").join(", ");
   const ifNoneMatch = findReq("if-none-match");
   const ifModifiedSince = findReq("if-modified-since");
   const hasAuthHeader = Boolean(findReq("authorization"));
 
-  const respCcRaw = findResp("cache-control") ?? "";
-  const respPragma = findResp("pragma") ?? "";
+  const respCcRaw = findAllValues(responseHeaders, "cache-control").join(", ");
+  const respPragma = findAllValues(responseHeaders, "pragma").join(", ");
   const etag = findResp("etag");
   const lastModified = findResp("last-modified");
   const expiresRaw = findResp("expires");
   const dateRaw = findResp("date");
   const ageRaw = findResp("age");
-  const vary = findResp("vary");
+  const varyValues = findAllValues(responseHeaders, "vary");
+  const vary = varyValues.length > 0 ? varyValues.join(", ") : undefined;
+  const hasVaryStar = varyValues.some((hdr) =>
+    hdr.split(",").some((tok) => tok.trim() === "*")
+  );
   const cdnCacheStatus =
     findResp("cf-cache-status") ??
     findResp("x-cache") ??
@@ -1732,20 +1774,22 @@ export function analyzeCaching(detail: SessionDetail): CachingAnalysis {
 
   let expiresLifetimeSec: number | null = null;
   if (expiresRaw) {
-    const expMs = Date.parse(expiresRaw);
-    const baseMs = dateRaw ? Date.parse(dateRaw) : Date.now();
-    if (!Number.isNaN(expMs) && !Number.isNaN(baseMs)) {
-      expiresLifetimeSec = Math.floor((expMs - baseMs) / 1000);
-    } else if (expiresRaw.trim() === "0" || expiresRaw.trim() === "-1") {
+    const trimmedExp = expiresRaw.trim();
+    if (trimmedExp === "0" || trimmedExp === "-1") {
       expiresLifetimeSec = 0;
+    } else {
+      const expMs = Date.parse(trimmedExp);
+      const baseRaw =
+        dateRaw ??
+        detail.timings?.gotResponseHeaders ??
+        detail.timings?.serverDoneResponse ??
+        summary.timestamp;
+      const baseMs = baseRaw ? Date.parse(baseRaw) : Number.NaN;
+      if (!Number.isNaN(expMs) && !Number.isNaN(baseMs)) {
+        expiresLifetimeSec = Math.floor((expMs - baseMs) / 1000);
+      }
     }
   }
-
-  const effectiveLifetimeSec = maxAgeSec ?? sMaxAgeSec ?? expiresLifetimeSec;
-  const remainingSec =
-    effectiveLifetimeSec !== null
-      ? effectiveLifetimeSec - (ageSec ?? 0)
-      : null;
 
   const hasNoStore =
     respDirectives.has("no-store") || reqDirectives.has("no-store");
@@ -1760,6 +1804,18 @@ export function analyzeCaching(detail: SessionDetail): CachingAnalysis {
       isPublic ||
       sMaxAgeSec !== null ||
       respDirectives.has("must-revalidate"));
+
+  const sharedCacheFresh =
+    sharedCacheAllowed && !hasNoCache && sMaxAgeSec !== null && sMaxAgeSec > 0;
+
+  const effectiveLifetimeSec =
+    maxAgeSec === 0 && sharedCacheFresh
+      ? sMaxAgeSec
+      : (maxAgeSec ?? (sharedCacheAllowed ? sMaxAgeSec : null) ?? expiresLifetimeSec);
+  const remainingSec =
+    effectiveLifetimeSec !== null
+      ? effectiveLifetimeSec - (ageSec ?? 0)
+      : null;
 
   let verdict: CacheVerdictKind;
   let verdictHeadline: string;
@@ -1792,13 +1848,13 @@ export function analyzeCaching(detail: SessionDetail): CachingAnalysis {
         ? "Сервер вернул Cache-Control: no-store."
         : "Клиент отправил Cache-Control: no-store."
     );
-  } else if (vary?.trim() === "*") {
+  } else if (hasVaryStar) {
     verdict = "non-cacheable";
     verdictHeadline = "Не кэшируется (Vary: *)";
     verdictSummary =
       "Заголовок Vary: * означает, что ответ зависит от неперечислимых факторов и не может переиспользоваться из кэша.";
     reasons.push("Vary: * блокирует повторное использование кэша.");
-  } else if (hasNoCache || maxAgeSec === 0) {
+  } else if (hasNoCache || (maxAgeSec === 0 && !sharedCacheFresh)) {
     verdict = etag || lastModified ? "cacheable-revalidate" : "non-cacheable";
     verdictHeadline =
       etag || lastModified
@@ -1814,15 +1870,24 @@ export function analyzeCaching(detail: SessionDetail): CachingAnalysis {
   } else if (effectiveLifetimeSec !== null && effectiveLifetimeSec > 0) {
     verdict = "cacheable-fresh";
     const ttlHuman = formatSecondsSpan(effectiveLifetimeSec);
-    verdictHeadline = `Кэшируется (${isPrivate ? "только браузер" : "браузер + CDN"} • TTL ${ttlHuman})`;
-    verdictSummary =
-      remainingSec !== null && remainingSec <= 0
-        ? `Базовый TTL (${ttlHuman}) уже истёк с учётом Age=${ageSec ?? 0}с — следующий запрос вызовет ревалидацию.`
-        : `Ресурс считается свежим в течение ${ttlHuman}${respDirectives.has("immutable") ? " и помечен как immutable (не перезапрашивается при перезагрузке вкладки)" : ""}.`;
-    if (maxAgeSec !== null) {
-      reasons.push(`Явный срок свежести max-age=${maxAgeSec} (${formatSecondsSpan(maxAgeSec)}).`);
+    if (maxAgeSec === 0 && sharedCacheFresh) {
+      verdictHeadline = `Кэшируется (CDN / общие кэши • s-maxage ${ttlHuman})`;
+      verdictSummary =
+        remainingSec !== null && remainingSec <= 0
+          ? `Общий TTL s-maxage (${ttlHuman}) уже истёк с учётом Age=${ageSec ?? 0}с; для браузера max-age=0 требует ревалидации.`
+          : `Для CDN и общих прокси ответ свеж в течение ${ttlHuman} (s-maxage=${sMaxAgeSec}), тогда как браузер ревалидирует локальный кэш (max-age=0).`;
+      reasons.push("max-age=0 требует ревалидации в приватном кэше браузера.");
+    } else {
+      verdictHeadline = `Кэшируется (${isPrivate ? "только браузер" : "браузер + CDN"} • TTL ${ttlHuman})`;
+      verdictSummary =
+        remainingSec !== null && remainingSec <= 0
+          ? `Базовый TTL (${ttlHuman}) уже истёк с учётом Age=${ageSec ?? 0}с — следующий запрос вызовет ревалидацию.`
+          : `Ресурс считается свежим в течение ${ttlHuman}${respDirectives.has("immutable") ? " и помечен как immutable (не перезапрашивается при перезагрузке вкладки)" : ""}.`;
+      if (maxAgeSec !== null) {
+        reasons.push(`Явный срок свежести max-age=${maxAgeSec} (${formatSecondsSpan(maxAgeSec)}).`);
+      }
     }
-    if (sMaxAgeSec !== null) {
+    if (sMaxAgeSec !== null && sharedCacheAllowed) {
       reasons.push(`Для общих CDN/прокси задан s-maxage=${sMaxAgeSec} (${formatSecondsSpan(sMaxAgeSec)}).`);
     }
     if (maxAgeSec === null && expiresRaw) {
@@ -1856,7 +1921,7 @@ export function analyzeCaching(detail: SessionDetail): CachingAnalysis {
         : "Запрос содержит Authorization — общие CDN/прокси-кэши не сохраняют ответ (только приватный кэш браузера)."
     );
   }
-  if (vary && vary.trim() !== "*") {
+  if (vary && !hasVaryStar) {
     reasons.push(
       `Ключ кэширования разделяется по заголовкам Vary: ${vary} (разные значения создают отдельные записи в кэше).`
     );

@@ -1488,3 +1488,389 @@ async fn bug01_clear_during_streaming_response_does_not_resurrect_session_with_m
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[tokio::test]
+async fn bug04_on_response_unified_2mib_wire_threshold_and_4mib_decompressed_cap() {
+    use std::convert::Infallible;
+
+    let large_len = BODY_OFFLOAD_THRESHOLD_BYTES + 32 * 1024;
+    let chunk_64k = Bytes::from(vec![b'L'; 64 * 1024]);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let chunk_64k = chunk_64k.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let chunk_64k = chunk_64k.clone();
+                    async move {
+                        match req.uri().path() {
+                            "/chunked-over-2mib" => {
+                                let mut remaining = large_len;
+                                let mut chunks = Vec::new();
+                                while remaining > 0 {
+                                    let take = remaining.min(chunk_64k.len());
+                                    chunks.push(Ok::<_, ProxyBodyError>(Frame::data(
+                                        chunk_64k.slice(..take),
+                                    )));
+                                    remaining -= take;
+                                }
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/octet-stream")
+                                        .body(http_body_util::BodyExt::boxed(StreamBody::new(
+                                            futures_util::stream::iter(chunks),
+                                        )))
+                                        .unwrap(),
+                                )
+                            }
+                            "/cl-over-2mib" => {
+                                let body = vec![b'C'; large_len];
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/octet-stream")
+                                        .header(http::header::CONTENT_LENGTH, large_len.to_string())
+                                        .body(boxed_full(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            }
+                            "/zstd-within-4mib" => {
+                                let z = zstd::encode_all(vec![b'Z'; 4_000_000].as_slice(), 3)
+                                    .unwrap();
+                                assert!(z.len() < BODY_OFFLOAD_THRESHOLD_BYTES);
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "text/plain")
+                                        .header("Content-Encoding", "zstd")
+                                        .body(boxed_full(Bytes::from(z)))
+                                        .unwrap(),
+                                )
+                            }
+                            "/zstd-over-4mib" => {
+                                let z = zstd::encode_all(
+                                    vec![b'Y'; 4 * 1024 * 1024 + 4096].as_slice(),
+                                    3,
+                                )
+                                .unwrap();
+                                assert!(z.len() < BODY_OFFLOAD_THRESHOLD_BYTES);
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "text/plain")
+                                        .header("Content-Encoding", "zstd")
+                                        .body(boxed_full(Bytes::from(z)))
+                                        .unwrap(),
+                                )
+                            }
+                            _ => Ok::<_, Infallible>(plain_response(StatusCode::NOT_FOUND, "missing")),
+                        }
+                    }
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, _store, tmp_dir) = make_stage44_controller("bug04_2mib");
+    controller
+        .context
+        .script_runner
+        .force_enable_response_hook_for_test();
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{}", status.port)).unwrap())
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
+        .build()
+        .unwrap();
+
+    // 1. Chunked > 2 MiB spills seamlessly & emits warn log
+    let chunked_resp = client
+        .get(format!("http://{upstream_addr}/chunked-over-2mib"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chunked_resp.status(), StatusCode::OK);
+    let chunked_bytes = chunked_resp.bytes().await.unwrap();
+    assert_eq!(chunked_bytes.len(), large_len);
+
+    // 2. Content-Length > 2 MiB streams directly & emits warn log
+    let cl_resp = client
+        .get(format!("http://{upstream_addr}/cl-over-2mib"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cl_resp.status(), StatusCode::OK);
+    let cl_bytes = cl_resp.bytes().await.unwrap();
+    assert_eq!(cl_bytes.len(), large_len);
+
+    let warn_logs = controller.context.script_runner.take_test_logs();
+    assert_eq!(
+        warn_logs
+            .iter()
+            .filter(|l| l.level == "warn"
+                && l.hook.as_deref() == Some("on_response")
+                && l.message.contains("2 MiB"))
+            .count(),
+        2,
+        "expected 2 warn logs when > 2 MiB chunked and Content-Length responses bypass on_response, got: {warn_logs:?}"
+    );
+
+    // 3. If Python is available, test compressed <= 2 MiB wire expanding <= 4 MiB vs > 4 MiB
+    if controller.context.script_runner.get_status().await.available {
+        let py_code = r#"
+def on_response(response, request):
+    response["headers"]["X-Py-Resp-Hit"] = "1"
+"#;
+        controller
+            .context
+            .script_runner
+            .set_script(py_code.to_string(), true)
+            .await
+            .unwrap();
+        let _ = controller.context.script_runner.take_test_logs();
+
+        let within = client
+            .get(format!("http://{upstream_addr}/zstd-within-4mib"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(within.status(), StatusCode::OK);
+        assert_eq!(
+            within
+                .headers()
+                .get("x-py-resp-hit")
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "compressed response <= 2 MiB wire expanding <= 4 MiB must invoke on_response"
+        );
+
+        let over_4mib = client
+            .get(format!("http://{upstream_addr}/zstd-over-4mib"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_4mib.status(), StatusCode::OK);
+        assert!(
+            over_4mib.headers().get("x-py-resp-hit").is_none(),
+            "compressed response expanding > 4 MiB must skip on_response"
+        );
+    }
+
+    controller.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn bug04_autoresponder_and_python_mock_strip_body_for_head_204_304() {
+    // 1. Direct invariant check on `normalize_mock_response_body_and_headers`
+    let mut head_headers = vec![HeaderPair::new("X-Mock", "1")];
+    let mut head_body = b"hello world".to_vec();
+    normalize_mock_response_body_and_headers("HEAD", 200, &mut head_headers, &mut head_body);
+    assert!(head_body.is_empty());
+    assert!(head_headers
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("content-length") && h.value == "11"));
+
+    let mut head_explicit_cl = vec![HeaderPair::new("Content-Length", "999")];
+    let mut head_explicit_body = b"abc".to_vec();
+    normalize_mock_response_body_and_headers("HEAD", 200, &mut head_explicit_cl, &mut head_explicit_body);
+    assert!(head_explicit_body.is_empty());
+    assert!(head_explicit_cl
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("content-length") && h.value == "999"));
+
+    for status_code in [204u16, 304u16] {
+        let mut h = vec![
+            HeaderPair::new("Content-Length", "6"),
+            HeaderPair::new("X-Mock", "yes"),
+        ];
+        let mut b = b"secret".to_vec();
+        normalize_mock_response_body_and_headers("GET", status_code, &mut h, &mut b);
+        assert!(b.is_empty(), "status {status_code} must strip body");
+        assert!(
+            !h.iter().any(|hdr| hdr.name.eq_ignore_ascii_case("content-length")),
+            "status {status_code} must omit Content-Length"
+        );
+    }
+
+    // 2. End-to-end AutoResponder wire check for HEAD & 204
+    let (controller, rules, _filters, _store, tmp_dir) = make_stage44_controller("bug04_mocks");
+    rules.set_rules(vec![
+        crate::models::AutoResponderRule {
+            id: "mock-head".into(),
+            enabled: true,
+            name: "Mock HEAD".into(),
+            match_target: crate::models::RuleMatchTarget::UrlContains,
+            pattern: "/mock-head".into(),
+            method_filter: None,
+            header_name: None,
+            action: RuleActionType::MockResponse,
+            status_code: 200,
+            latency_ms: 0,
+            response_headers: vec![HeaderPair::new("Content-Type", "text/plain")],
+            response_body: "head-body".into(),
+        },
+        crate::models::AutoResponderRule {
+            id: "mock-204".into(),
+            enabled: true,
+            name: "Mock 204".into(),
+            match_target: crate::models::RuleMatchTarget::UrlContains,
+            pattern: "/mock-204".into(),
+            method_filter: None,
+            header_name: None,
+            action: RuleActionType::MockResponse,
+            status_code: 204,
+            latency_ms: 0,
+            response_headers: vec![HeaderPair::new("Content-Length", "12")],
+            response_body: "should-clear".into(),
+        },
+        crate::models::AutoResponderRule {
+            id: "mock-304".into(),
+            enabled: true,
+            name: "Mock 304".into(),
+            match_target: crate::models::RuleMatchTarget::UrlContains,
+            pattern: "/mock-304".into(),
+            method_filter: None,
+            header_name: None,
+            action: RuleActionType::MockResponse,
+            status_code: 304,
+            latency_ms: 0,
+            response_headers: vec![HeaderPair::new("Content-Length", "12")],
+            response_body: "should-clear".into(),
+        },
+    ]);
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+
+    // HEAD request on raw TcpStream (so hyper/reqwest client won't mask wire framing)
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", status.port)).await.unwrap();
+        sock.write_all(
+            b"HEAD http://mock.example/mock-head HTTP/1.1\r\nHost: mock.example\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let raw_str = String::from_utf8_lossy(&raw);
+        let (head, body) = raw_str.split_once("\r\n\r\n").expect("HTTP head separator");
+        assert!(head.starts_with("HTTP/1.1 200"));
+        assert!(head.to_ascii_lowercase().contains("content-length: 9"));
+        assert!(body.is_empty(), "HEAD wire response must send zero body bytes, got: {body:?}");
+    }
+
+    for (path, code) in [("/mock-204", "204"), ("/mock-304", "304")] {
+        let mut sock = TcpStream::connect(("127.0.0.1", status.port)).await.unwrap();
+        let req = format!(
+            "GET http://mock.example{path} HTTP/1.1\r\nHost: mock.example\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let raw_str = String::from_utf8_lossy(&raw);
+        let (head, body) = raw_str.split_once("\r\n\r\n").expect("HTTP head separator");
+        assert!(head.starts_with(&format!("HTTP/1.1 {code}")), "got: {head}");
+        assert!(
+            !head.to_ascii_lowercase().contains("content-length:"),
+            "{code} response must omit Content-Length: {head}"
+        );
+        assert!(body.is_empty(), "{code} wire response must send zero body bytes");
+    }
+
+    controller.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn bug04_websocket_upgrade_gate_and_empty_body_zstd_parity() {
+    use super::super::websocket_relay::is_websocket_upgrade_request;
+
+    let valid_ws = Request::builder()
+        .method(hyper::Method::GET)
+        .version(http::Version::HTTP_11)
+        .uri("/chat")
+        .header("Upgrade", "websocket")
+        .header("Connection", "keep-alive, Upgrade")
+        .body(())
+        .unwrap();
+    assert!(is_websocket_upgrade_request(&valid_ws));
+
+    let post_ws = Request::builder()
+        .method(hyper::Method::POST)
+        .version(http::Version::HTTP_11)
+        .uri("/chat")
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .body(())
+        .unwrap();
+    assert!(!is_websocket_upgrade_request(&post_ws));
+
+    let h2_ws = Request::builder()
+        .method(hyper::Method::GET)
+        .version(http::Version::HTTP_2)
+        .uri("/chat")
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .body(())
+        .unwrap();
+    assert!(!is_websocket_upgrade_request(&h2_ws));
+
+    let h10_ws = Request::builder()
+        .method(hyper::Method::GET)
+        .version(http::Version::HTTP_10)
+        .uri("/chat")
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .body(())
+        .unwrap();
+    assert!(!is_websocket_upgrade_request(&h10_ws));
+
+    let no_conn = Request::builder()
+        .method(hyper::Method::GET)
+        .version(http::Version::HTTP_11)
+        .uri("/chat")
+        .header("Upgrade", "websocket")
+        .body(())
+        .unwrap();
+    assert!(!is_websocket_upgrade_request(&no_conn));
+
+    let no_upgrade = Request::builder()
+        .method(hyper::Method::GET)
+        .version(http::Version::HTTP_11)
+        .uri("/chat")
+        .header("Connection", "Upgrade")
+        .body(())
+        .unwrap();
+    assert!(!is_websocket_upgrade_request(&no_upgrade));
+
+    // Empty-body decompression parity across zstd, x-zstd, gzip, deflate, br, and identity
+    for enc in ["zstd", "x-zstd", "gzip", "deflate", "br"] {
+        let headers = vec![HeaderPair::new("Content-Encoding", enc)];
+        let res = maybe_decompress_content_encodings(&headers, Bytes::new()).await;
+        assert!(!res.decoded_any, "{enc} empty body must set decoded_any = false");
+        assert!(res.body.is_empty());
+        assert_eq!(res.remaining_encodings, vec![enc.to_string()]);
+    }
+
+    let zstd_headers = vec![HeaderPair::new("Content-Encoding", "zstd")];
+    let (zbody, zdecoded) = maybe_decompress_zstd(&zstd_headers, Bytes::new()).await;
+    assert!(zbody.is_empty());
+    assert!(!zdecoded, "maybe_decompress_zstd empty body must return false");
+
+    let id_headers = vec![HeaderPair::new("Content-Encoding", "identity")];
+    let id_res = maybe_decompress_content_encodings(&id_headers, Bytes::new()).await;
+    assert!(!id_res.decoded_any);
+    assert!(id_res.remaining_encodings.is_empty());
+}
+

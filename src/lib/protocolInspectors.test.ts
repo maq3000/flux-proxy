@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { SessionDetail } from "../types/proxy";
 import { encodeTextToBase64 } from "./formatters";
 import { bytesToBase64, encodeBase64Text } from "./textWizard";
@@ -486,5 +486,152 @@ describe("protocolInspectors — Auth & HTTP Caching analyzers", () => {
     expect(fresh.freshness.ageSec).toBe(100);
     expect(fresh.freshness.remainingSec).toBe(3500);
     expect(fresh.freshness.sharedCacheAllowed).toBe(true);
+  });
+
+  it("handles BUG-06 Protobuf ASCII submessages, multi-header/s-maxage/deterministic Expires caching, and offloaded multipart detection", () => {
+    // 1. ASCII Protobuf submessages (tags 0x09/0x0a/0x0d and inner printable submessages)
+    const enc = new TextEncoder();
+    const innerTag0a = new Uint8Array([0x0a, 0x06, ...enc.encode("nested")]); // inner field 1 = "nested" (8 bytes), looks like "\n\x06nested"
+    const uuidStr = "550e8400-e29b-41d4-a716-446655440000";
+    const innerUuidSubmsg = new Uint8Array([
+      0x0a,
+      uuidStr.length,
+      ...enc.encode(uuidStr),
+    ]); // field 1 LEN 36 = UUID
+    const outerWrapper = [
+      // Field 1 (0x0a): wrapped innerTag0a
+      0x0a,
+      innerTag0a.length,
+      ...innerTag0a,
+      // Field 2 (0x12): plain string "hello\nworld" -> must remain string
+      0x12,
+      11,
+      ...enc.encode("hello\nworld"),
+      // Field 3 (0x1a): wrapped innerUuidSubmsg (starts with 0x0a 0x24 = "\n$")
+      0x1a,
+      innerUuidSubmsg.length,
+      ...innerUuidSubmsg,
+      // Field 4 (0x22): wireType 2 whose payload starts with printable `"` (0x22) followed by inner `\n` (0x0a)
+      0x22,
+      innerTag0a.length + 2,
+      0x22,
+      innerTag0a.length,
+      ...innerTag0a,
+      // Field 5 (0x2a): "\nhello" -> invalid inner length 0x68, must remain plain string
+      0x2a,
+      6,
+      ...enc.encode("\nhello"),
+    ];
+
+    const pbRes = decodeProtobufOrGrpc(
+      [{ name: "Content-Type", value: "application/x-protobuf" }],
+      bytesToBase64(new Uint8Array(outerWrapper))
+    );
+    expect(pbRes.detected).toBe(true);
+    const f = pbRes.frames[0].fields;
+    expect(f[0].children).toHaveLength(1);
+    expect(f[0].children?.[0].valueSummary).toBe('"nested"');
+    expect(f[1].children).toBeUndefined();
+    expect(f[1].valueSummary).toBe('"hello\nworld"');
+    expect(f[2].children).toHaveLength(1);
+    expect(f[2].children?.[0].valueSummary).toBe(`"${uuidStr}"`);
+    expect(f[3].children).toHaveLength(1);
+    expect(f[3].children?.[0].fieldNumber).toBe(4);
+    expect(f[4].children).toBeUndefined();
+    expect(f[4].valueSummary).toBe('"\nhello"');
+
+    // 2. Multiple Cache-Control & Vary headers + s-maxage vs private + deterministic Expires without Date.now()
+    const multiVary = analyzeCaching(
+      makeSession({
+        responseHeaders: [
+          { name: "Cache-Control", value: "public" },
+          { name: "Cache-Control", value: "max-age=600" },
+          { name: "Vary", value: "Accept-Encoding" },
+          { name: "Vary", value: "*" },
+        ],
+      })
+    );
+    expect(multiVary.validators.vary).toBe("Accept-Encoding, *");
+    expect(multiVary.verdict).toBe("non-cacheable");
+
+    const sMaxAgeFresh = analyzeCaching(
+      makeSession({
+        responseHeaders: [
+          { name: "Cache-Control", value: "max-age=0, s-maxage=3600" },
+        ],
+      })
+    );
+    expect(sMaxAgeFresh.verdict).toBe("cacheable-fresh");
+    expect(sMaxAgeFresh.freshness.maxAgeSec).toBe(0);
+    expect(sMaxAgeFresh.freshness.sMaxAgeSec).toBe(3600);
+    expect(sMaxAgeFresh.freshness.remainingSec).toBe(3600);
+    expect(sMaxAgeFresh.freshness.sharedCacheAllowed).toBe(true);
+
+    const privateOverridesSMaxAge = analyzeCaching(
+      makeSession({
+        responseHeaders: [
+          { name: "Cache-Control", value: "private, max-age=0, s-maxage=3600" },
+          { name: "ETag", value: '"e1"' },
+        ],
+      })
+    );
+    expect(privateOverridesSMaxAge.verdict).toBe("cacheable-revalidate");
+    expect(privateOverridesSMaxAge.freshness.sharedCacheAllowed).toBe(false);
+
+    const nowSpy = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.parse("2099-01-01T00:00:00Z"));
+    try {
+      const expiresFromDateHdr = analyzeCaching(
+        makeSession({
+          responseHeaders: [
+            { name: "Date", value: "Thu, 19 Nov 2026 12:00:00 GMT" },
+            { name: "Expires", value: "Thu, 19 Nov 2026 13:00:00 GMT" },
+          ],
+        })
+      );
+      expect(expiresFromDateHdr.verdict).toBe("cacheable-fresh");
+      expect(expiresFromDateHdr.freshness.remainingSec).toBe(3600);
+
+      const expiresFromSummaryTs = analyzeCaching(
+        makeSession({
+          summary: {
+            ...makeSession().summary,
+            timestamp: "2026-11-19T12:00:00.000Z",
+          },
+          responseHeaders: [
+            { name: "Expires", value: "Thu, 19 Nov 2026 12:30:00 GMT" },
+          ],
+        })
+      );
+      expect(expiresFromSummaryTs.verdict).toBe("cacheable-fresh");
+      expect(expiresFromSummaryTs.freshness.remainingSec).toBe(1800);
+      expect(nowSpy).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    // 3. Offloaded bodies still count for multipart / form-urlencoded tab visibility
+    expect(
+      hasMultipartOrFormPayload(
+        [{ name: "Content-Type", value: "multipart/form-data; boundary=b1" }],
+        "",
+        true
+      )
+    ).toBe(true);
+    expect(
+      hasMultipartOrFormPayload(
+        [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+        "",
+        true
+      )
+    ).toBe(true);
+    expect(
+      hasMultipartOrFormPayload(
+        [{ name: "Content-Type", value: "multipart/form-data; boundary=b1" }],
+        "",
+        false
+      )
+    ).toBe(false);
   });
 });

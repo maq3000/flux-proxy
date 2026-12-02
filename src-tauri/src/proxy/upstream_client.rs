@@ -30,7 +30,7 @@ use crate::proxy::server::{
     validate_resolved_addrs_for_peer,
 };
 use crate::proxy::upstream_proxy::{
-    connect_http_proxy_direct_with_tls, connect_tunnel_via_upstream_with_tls,
+    connect_http_proxy_direct_with_tls, connect_tunnel_via_upstream_with_tls_and_via,
     format_via_proxy_telemetry, proxy_authorization_header_value, UpstreamProxyManager,
     UpstreamTransportStream,
 };
@@ -656,9 +656,10 @@ impl Service<Uri> for InstrumentedConnector {
                     remap_rule.as_ref().map(|_| connect_host.as_str()),
                     remap_rule.as_ref().map(|_| connect_port),
                 )
+                .map(|cfg| (cfg, format!("1.1 {}", mgr.via_pseudonym())))
             });
 
-            if let Some(proxy_cfg) = active_proxy {
+            if let Some((proxy_cfg, via_header_val)) = active_proxy {
                 validate_remote_target_for_upstream_proxy(
                     &proxy_cfg,
                     &connect_host,
@@ -683,12 +684,13 @@ impl Service<Uri> for InstrumentedConnector {
                         )
                         .await
                     } else {
-                        connect_tunnel_via_upstream_with_tls(
+                        connect_tunnel_via_upstream_with_tls_and_via(
                             &proxy_cfg,
                             &connect_host,
                             connect_port,
                             tunnel_timeout,
                             Some(&upstream_proxy_tls_config),
+                            Some(via_header_val.as_str()),
                         )
                         .await
                     }
@@ -726,12 +728,13 @@ impl Service<Uri> for InstrumentedConnector {
 
                 // HTTPS over upstream proxy (`CONNECT` or `SOCKS5` tunnel + inner TLS with original SNI & mTLS)
                 let tunnel_timeout = remaining_connect_budget("Upstream proxy tunnel")?;
-                let tunnel = connect_tunnel_via_upstream_with_tls(
+                let tunnel = connect_tunnel_via_upstream_with_tls_and_via(
                     &proxy_cfg,
                     &connect_host,
                     connect_port,
                     tunnel_timeout,
                     Some(&upstream_proxy_tls_config),
+                    Some(via_header_val.as_str()),
                 )
                 .await
                 .map_err(UpstreamConnectorError::new)?;

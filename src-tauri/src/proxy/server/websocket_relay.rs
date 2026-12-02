@@ -37,16 +37,18 @@ use crate::proxy::upstream_client::{
     format_tls_cipher, format_tls_protocol, timestamp_at_instant,
 };
 use crate::proxy::upstream_proxy::{
-    connect_tunnel_via_upstream_with_tls, format_via_proxy_telemetry, UpstreamTransportStream,
+    connect_tunnel_via_upstream_with_tls_and_via, format_via_proxy_telemetry,
+    UpstreamTransportStream,
 };
 
 use super::{
-    boxed_full, extract_hyper_headers, format_error_chain, format_mitm_tls_display,
-    format_raw_http_version, is_hop_by_hop_header, is_loopback_ip, is_loopback_or_unspecified_host,
-    parse_host_and_optional_port, plain_response, record_and_return_error,
-    record_and_return_error_with_opts, record_and_return_error_with_opts_and_code,
-    record_completed_session, should_use_host_mtls_for_peer, validate_resolved_addrs_for_peer,
-    ClientConnContext, ProxyBoxBody, SharedProxyContext, FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET,
+    boxed_full, build_connect_via_header, extract_hyper_headers, format_error_chain,
+    format_mitm_tls_display, format_raw_http_version, format_via_hop, is_hop_by_hop_header,
+    is_loopback_ip, is_loopback_or_unspecified_host, parse_host_and_optional_port, plain_response,
+    record_and_return_error, record_and_return_error_with_opts,
+    record_and_return_error_with_opts_and_code, record_completed_session,
+    should_use_host_mtls_for_peer, validate_resolved_addrs_for_peer, ClientConnContext,
+    ProxyBoxBody, SharedProxyContext, FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET,
     MAX_CAPTURED_BODY_BYTES,
 };
 
@@ -478,6 +480,7 @@ async fn establish_ws_upstream_transport(
     start: Instant,
     start_utc: chrono::DateTime<Utc>,
     connect_timeout: Duration,
+    connect_via: Option<&str>,
 ) -> Result<(WsUpstreamStream, WsServerConnTelemetry, Instant), WsTransportError> {
     let deadline = Instant::now() + connect_timeout;
 
@@ -491,12 +494,13 @@ async fn establish_ws_upstream_transport(
         .await
         .map_err(WsTransportError::Forbidden)?;
 
-        let tunnel_res = connect_tunnel_via_upstream_with_tls(
+        let tunnel_res = connect_tunnel_via_upstream_with_tls_and_via(
             proxy_cfg,
             connect_host,
             connect_port,
             connect_timeout,
             Some(&ctx.shared_http1_tls_config),
+            connect_via,
         )
         .await
         .map_err(|err_msg| {
@@ -1290,6 +1294,30 @@ where
     client_resp
 }
 
+/// Validates RFC 6455 HTTP/1.1 WebSocket upgrade handshake headers:
+/// strictly requires `Method::GET`, `Version::HTTP_11`, `Upgrade: websocket`, and `Connection: Upgrade`.
+pub(super) fn is_websocket_upgrade_request<B>(req: &Request<B>) -> bool {
+    if req.method() != http::Method::GET || req.version() != http::Version::HTTP_11 {
+        return false;
+    }
+    let has_ws_upgrade = req
+        .headers()
+        .get_all(UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"));
+    if !has_ws_upgrade {
+        return false;
+    }
+    req.headers()
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|s| s.split(','))
+        .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+}
+
 /// Intercepts `ws://` and decrypted `wss://` WebSocket connections, relaying frames
 /// bidirectionally while recording frame metadata in `TrafficStore`, routing through
 /// `upstream_proxy` (unless matched by `bypass_list`), and supporting live frame injection.
@@ -1317,6 +1345,9 @@ pub(super) async fn handle_websocket_intercept(
     let start = Instant::now();
     let start_utc = Utc::now();
     let req_begin_at = format_rfc3339_micros(start_utc);
+    let own_pseudonym = ctx.via_pseudonym();
+    let connect_via = build_connect_via_header(req.headers(), req.version(), &own_pseudonym);
+    let ws_via_hop = format_via_hop(req.version(), &own_pseudonym);
     let client_http_ver = format_raw_http_version(req.version()).to_string();
     let (client_reused, client_tls_ms) = client_conn.claim_request_seq();
     let ws_scheme = if scheme == "https" { "wss" } else { "ws" };
@@ -1370,6 +1401,9 @@ pub(super) async fn handle_websocket_intercept(
             .await;
         }
     };
+    if let Ok(hv) = http::header::HeaderValue::from_str(&ws_via_hop) {
+        ws_req.headers_mut().append(http::header::VIA, hv);
+    }
 
     let peer_is_remote = !is_loopback_ip(client_addr.ip());
     let (target_host, opt_port) = parse_host_and_optional_port(&host_header);
@@ -1501,6 +1535,7 @@ pub(super) async fn handle_websocket_intercept(
         start,
         start_utc,
         connect_timeout,
+        Some(connect_via.as_str()),
     )
     .await
     {

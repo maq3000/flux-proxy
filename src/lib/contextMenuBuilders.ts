@@ -134,6 +134,13 @@ export function isPasswordInput(target: EventTarget | null): boolean {
   );
 }
 
+export function isNumberInput(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLInputElement &&
+    (target.type || "").toLowerCase() === "number"
+  );
+}
+
 export function findEditableTextTarget(
   target: EventTarget | null
 ): HTMLInputElement | HTMLTextAreaElement | HTMLElement | null {
@@ -169,6 +176,7 @@ export interface EditableSelectionSnapshot {
   disabled: boolean;
   isContentEditable: boolean;
   isPassword?: boolean;
+  isNumberInput?: boolean;
 }
 
 export function captureEditableSelection(
@@ -176,6 +184,21 @@ export function captureEditableSelection(
 ): EditableSelectionSnapshot {
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
     const isPassword = isPasswordInput(el);
+    const isNumber = isNumberInput(el);
+    const value = el.value ?? "";
+    if (isNumber) {
+      return {
+        start: null,
+        end: null,
+        selectedText: value,
+        hasText: value.length > 0,
+        readOnly: el.readOnly,
+        disabled: el.disabled,
+        isContentEditable: false,
+        isPassword: false,
+        isNumberInput: true,
+      };
+    }
     let start: number | null = null;
     let end: number | null = null;
     try {
@@ -185,7 +208,6 @@ export function captureEditableSelection(
       start = null;
       end = null;
     }
-    const value = el.value ?? "";
     const selectedText =
       !isPassword && start !== null && end !== null && end > start
         ? value.slice(start, end)
@@ -199,6 +221,7 @@ export function captureEditableSelection(
       disabled: el.disabled,
       isContentEditable: false,
       isPassword,
+      isNumberInput: false,
     };
   }
 
@@ -356,8 +379,11 @@ export function buildEditableInputMenuItems(opts: {
   const { target, extraItems = [], onNotify } = opts;
   const snap = opts.snapshot ?? captureEditableSelection(target);
   const isPassword = isPasswordInput(target) || Boolean(snap.isPassword);
+  const isNumber = isNumberInput(target) || Boolean(snap.isNumberInput);
   const canEdit = !snap.readOnly && !snap.disabled;
-  const hasSelection = !isPassword && snap.selectedText.length > 0;
+  const hasSelection =
+    !isPassword &&
+    (isNumber ? snap.hasText || snap.selectedText.length > 0 : snap.selectedText.length > 0);
 
   const isTextControl =
     target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
@@ -371,14 +397,23 @@ export function buildEditableInputMenuItems(opts: {
       disabled: isPassword || !canEdit || !hasSelection,
       onSelect: async () => {
         if (isPassword || !canEdit || !hasSelection) return;
-        await copyTextToClipboard(snap.selectedText);
+        const textToCut =
+          isNumber && isTextControl
+            ? target.value || snap.selectedText
+            : snap.selectedText;
+        await copyTextToClipboard(textToCut);
         if (isTextControl) {
-          const val = target.value;
-          const start = snap.start ?? 0;
-          const end = snap.end ?? val.length;
-          const next = val.slice(0, start) + val.slice(end);
-          target.focus();
-          setNativeEditableValue(target, next, start);
+          if (isNumber) {
+            target.focus();
+            setNativeEditableValue(target, "");
+          } else {
+            const val = target.value;
+            const start = snap.start ?? 0;
+            const end = snap.end ?? val.length;
+            const next = val.slice(0, start) + val.slice(end);
+            target.focus();
+            setNativeEditableValue(target, next, start);
+          }
         } else {
           target.focus();
           document.execCommand?.("cut");
@@ -393,7 +428,11 @@ export function buildEditableInputMenuItems(opts: {
       disabled: isPassword || !hasSelection,
       onSelect: async () => {
         if (isPassword || !hasSelection) return;
-        await copyTextToClipboard(snap.selectedText, onNotify);
+        const textToCopy =
+          isNumber && isTextControl
+            ? target.value || snap.selectedText
+            : snap.selectedText;
+        await copyTextToClipboard(textToCopy, onNotify);
       },
     },
     {
@@ -412,12 +451,17 @@ export function buildEditableInputMenuItems(opts: {
           return;
         }
         if (isTextControl) {
-          const val = target.value;
-          const start = snap.start ?? val.length;
-          const end = snap.end ?? val.length;
-          const next = val.slice(0, start) + pasted + val.slice(end);
-          target.focus();
-          setNativeEditableValue(target, next, start + pasted.length);
+          if (isNumber) {
+            target.focus();
+            setNativeEditableValue(target, pasted.trim());
+          } else {
+            const val = target.value;
+            const start = snap.start ?? val.length;
+            const end = snap.end ?? val.length;
+            const next = val.slice(0, start) + pasted + val.slice(end);
+            target.focus();
+            setNativeEditableValue(target, next, start + pasted.length);
+          }
         } else {
           target.focus();
           document.execCommand?.("insertText", false, pasted);

@@ -29,16 +29,18 @@ use crate::proxy::upstream_client::{
     format_rfc3339_micros, format_tls_cipher, format_tls_protocol, timestamp_at_instant,
 };
 use crate::proxy::upstream_proxy::{
-    connect_tunnel_via_upstream_with_tls, format_via_proxy_telemetry, UpstreamTransportStream,
+    connect_tunnel_via_upstream_with_tls_and_via, format_via_proxy_telemetry,
+    UpstreamTransportStream,
 };
 
 use super::http_handler::handle_intercepted_request;
 use super::mobile_portal::{is_builtin_portal_target, is_virtual_portal_domain};
 use super::{
-    boxed_full, extract_hyper_headers, format_raw_http_version, is_loopback_ip,
-    is_loopback_or_unspecified_host, plain_response, record_and_return_error_with_opts,
-    record_completed_session, split_authority, validate_resolved_addrs_for_peer, ClientConnContext,
-    ProxyBoxBody, SharedProxyContext, FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET,
+    boxed_full, build_connect_via_header, detect_via_loop, extract_hyper_headers,
+    format_raw_http_version, is_loopback_ip, is_loopback_or_unspecified_host, plain_response,
+    plain_response_with_proxy_error, record_and_return_error_with_opts, record_completed_session,
+    split_authority, validate_resolved_addrs_for_peer, ClientConnContext, ProxyBoxBody,
+    SharedProxyContext, FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET, FLUXPROXY_ERR_PROXY_LOOP_DETECTED,
 };
 
 /// Entry handler for outer proxy TCP connections:
@@ -64,6 +66,14 @@ pub(super) async fn handle_outer_proxy_request(
         return plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "Service Unavailable: FluxProxy is stopping",
+        );
+    }
+
+    if let Some(loop_reason) = detect_via_loop(req.headers(), &ctx.via_pseudonym()) {
+        return plain_response_with_proxy_error(
+            StatusCode::LOOP_DETECTED,
+            &loop_reason,
+            Some(FLUXPROXY_ERR_PROXY_LOOP_DETECTED),
         );
     }
 
@@ -262,12 +272,15 @@ pub(super) async fn handle_outer_proxy_request(
                     )
                     .await;
                 }
-                let tunnel_res = match connect_tunnel_via_upstream_with_tls(
+                let connect_via =
+                    build_connect_via_header(req.headers(), req.version(), &ctx.via_pseudonym());
+                let tunnel_res = match connect_tunnel_via_upstream_with_tls_and_via(
                     &proxy_cfg,
                     &connect_host,
                     connect_port,
                     connect_timeout,
                     Some(&ctx.shared_http1_tls_config),
+                    Some(connect_via.as_str()),
                 )
                 .await
                 {

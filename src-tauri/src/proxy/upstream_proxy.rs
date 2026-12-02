@@ -2,13 +2,14 @@ use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use regex::Regex;
 use rustls_pki_types::ServerName;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -230,10 +231,23 @@ fn compile_bypass_rule(raw: &str) -> Option<UpstreamBypassRule> {
     })
 }
 
+fn extract_siit_ipv4_upstream(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    let segs = v6.segments();
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return Some(Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
 fn ip_to_effective_v4(ip: IpAddr) -> Option<Ipv4Addr> {
     match ip {
         IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().or_else(|| extract_siit_ipv4_upstream(v6)),
     }
 }
 
@@ -241,9 +255,117 @@ fn is_loopback_ip_addr(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            v6.is_loopback()
+                || ip_to_effective_v4(IpAddr::V6(v6)).is_some_and(|v4| v4.is_loopback())
         }
     }
+}
+
+fn is_unspecified_ip_addr(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || ip_to_effective_v4(IpAddr::V6(v6)).is_some_and(|v4| v4.is_unspecified())
+        }
+    }
+}
+
+fn parse_inet_aton_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
+    }
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return u32::from_str_radix(part, 8).ok();
+    }
+    part.parse::<u32>().ok()
+}
+
+/// Parses POSIX `inet_aton`-style IPv4 notations (`127.1`, `127.0.1`, `0177.0.0.1`,
+/// `0x7f000001`, `2130706433`, `0`) into a canonical `Ipv4Addr`.
+pub(crate) fn parse_legacy_ipv4(host: &str) -> Option<Ipv4Addr> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut vals = [0u32; 4];
+    for (idx, p) in parts.iter().enumerate() {
+        vals[idx] = parse_inet_aton_part(p)?;
+    }
+    let addr_u32 = match parts.len() {
+        1 => vals[0],
+        2 => {
+            if vals[0] > 0xff || vals[1] > 0x00ff_ffff {
+                return None;
+            }
+            (vals[0] << 24) | vals[1]
+        }
+        3 => {
+            if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | vals[2]
+        }
+        4 => {
+            if vals.iter().any(|&v| v > 0xff) {
+                return None;
+            }
+            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
+        }
+        _ => return None,
+    };
+    Some(Ipv4Addr::from(addr_u32))
+}
+
+pub(crate) fn parse_ip_lenient(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    parse_legacy_ipv4(trimmed).map(IpAddr::V4)
+}
+
+pub(crate) fn is_localhost_hostname(norm_host: &str) -> bool {
+    norm_host == "localhost"
+        || norm_host.ends_with(".localhost")
+        || norm_host == "ip6-localhost"
+        || norm_host == "ip6-loopback"
+}
+
+fn local_machine_hostname_lower() -> Option<&'static str> {
+    static HOSTNAME_CACHE: OnceLock<Option<String>> = OnceLock::new();
+    HOSTNAME_CACHE
+        .get_or_init(|| {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .ok()
+                .map(|s| s.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+pub(crate) fn matches_local_machine_hostname(norm_host: &str) -> bool {
+    let Some(local_name) = local_machine_hostname_lower() else {
+        return false;
+    };
+    if norm_host == local_name {
+        return true;
+    }
+    if let Some(stem) = norm_host.strip_suffix(".local") {
+        return stem == local_name;
+    }
+    false
 }
 
 fn ips_equivalent(a: IpAddr, b: IpAddr) -> bool {
@@ -304,7 +426,7 @@ impl UpstreamBypassMatcher {
         if norm_host.is_empty() {
             return false;
         }
-        let target_ip = norm_host.parse::<IpAddr>().ok();
+        let target_ip = parse_ip_lenient(&norm_host);
         let target_v4 = target_ip.and_then(ip_to_effective_v4);
 
         for rule in &self.rules {
@@ -318,10 +440,16 @@ impl UpstreamBypassMatcher {
 
             let matched = match rule {
                 UpstreamBypassRule::Any => true,
-                UpstreamBypassRule::Local => match target_ip {
-                    Some(ip) => is_loopback_ip_addr(ip),
-                    None => !norm_host.contains('.'),
-                },
+                UpstreamBypassRule::Local => {
+                    is_localhost_hostname(&norm_host)
+                        || match target_ip {
+                            Some(ip) => is_loopback_ip_addr(ip) || is_unspecified_ip_addr(ip),
+                            None => {
+                                !norm_host.contains('.')
+                                    || matches_local_machine_hostname(&norm_host)
+                            }
+                        }
+                }
                 UpstreamBypassRule::Localhost { port: rp } => {
                     port_ok(*rp)
                         && (norm_host == "localhost"
@@ -445,6 +573,25 @@ impl UpstreamProxyManager {
         Self {
             state: RwLock::new((cfg, matcher)),
         }
+    }
+
+    pub fn via_pseudonym(&self) -> String {
+        static PROCESS_NONCE: OnceLock<u64> = OnceLock::new();
+        let nonce = *PROCESS_NONCE.get_or_init(|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+        });
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update((self as *const Self as usize).to_le_bytes());
+        hasher.update(nonce.to_le_bytes());
+        let digest = hasher.finalize();
+        format!(
+            "fluxproxy-{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        )
     }
 
     pub fn get_runtime_config(&self) -> UpstreamProxyConfig {
@@ -839,11 +986,22 @@ async fn perform_http_connect_handshake(
     target_host: &str,
     target_port: u16,
     deadline: Instant,
+    via_header: Option<&str>,
 ) -> Result<(), String> {
     let authority = format_authority(target_host, target_port)?;
     let mut req = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
     );
+    if let Some(via) = via_header {
+        let clean_via: String = via
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n' && !c.is_control())
+            .collect();
+        let trimmed_via = clean_via.trim();
+        if !trimmed_via.is_empty() {
+            req.push_str(&format!("Via: {trimmed_via}\r\n"));
+        }
+    }
     if let Some(auth_val) = proxy_authorization_header_value(cfg) {
         req.push_str(&format!("Proxy-Authorization: {auth_val}\r\n"));
     }
@@ -1129,13 +1287,39 @@ pub async fn connect_tunnel_via_upstream_with_tls(
     timeout: Duration,
     shared_tls_config: Option<&Arc<rustls::ClientConfig>>,
 ) -> Result<UpstreamTunnelResult, String> {
+    connect_tunnel_via_upstream_with_tls_and_via(
+        cfg,
+        target_host,
+        target_port,
+        timeout,
+        shared_tls_config,
+        None,
+    )
+    .await
+}
+
+pub async fn connect_tunnel_via_upstream_with_tls_and_via(
+    cfg: &UpstreamProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+    shared_tls_config: Option<&Arc<rustls::ClientConfig>>,
+    via_header: Option<&str>,
+) -> Result<UpstreamTunnelResult, String> {
     let deadline = Instant::now() + timeout;
     match cfg.protocol {
         UpstreamProxyProtocol::Http | UpstreamProxyProtocol::Https => {
             let (mut stream, proxy_addr, dns_ms, tcp_connect_ms) =
                 connect_proxy_transport(cfg, deadline, shared_tls_config).await?;
-            perform_http_connect_handshake(&mut stream, cfg, target_host, target_port, deadline)
-                .await?;
+            perform_http_connect_handshake(
+                &mut stream,
+                cfg,
+                target_host,
+                target_port,
+                deadline,
+                via_header,
+            )
+            .await?;
             Ok(UpstreamTunnelResult {
                 stream,
                 proxy_addr,
@@ -1230,6 +1414,31 @@ mod tests {
         assert!(catch_all.should_bypass("8.8.8.8", Some(443)));
         let star = UpstreamBypassMatcher::parse("*");
         assert!(star.should_bypass("example.com", Some(443)));
+
+        // SEC-05: <local> matches *.localhost, shorthand/hex/decimal/SIIT loopback & unspecified, and single-label names
+        let local_only = UpstreamBypassMatcher::parse("<local>");
+        for local_host in [
+            "localhost",
+            "sub.localhost",
+            "deep.sub.localhost.",
+            "127.0.0.1",
+            "127.1",
+            "127.0.1",
+            "0x7f000001",
+            "2130706433",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:0:127.0.0.1]",
+            "0.0.0.0",
+            "intranet",
+        ] {
+            assert!(
+                local_only.should_bypass(local_host, Some(443)),
+                "<local> must bypass '{local_host}'"
+            );
+        }
+        assert!(!local_only.should_bypass("example.com", Some(443)));
+        assert!(!local_only.should_bypass("8.8.8.8", Some(443)));
     }
 
     #[test]

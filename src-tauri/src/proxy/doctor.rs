@@ -72,8 +72,12 @@ fn resolve_probe_socket_addr(status: &ProxyStatus) -> String {
     format_bind_sock_addr(&status.bind_addr, status.port)
 }
 
-async fn check_port_binding(status: &ProxyStatus) -> DoctorCheckResult {
-    let target_ips = resolve_target_ips_for_status(status);
+async fn check_port_binding(
+    controller: &ProxyEngineController,
+) -> (ProxyStatus, DoctorCheckResult) {
+    let _op = controller.acquire_op_lock().await;
+    let status = controller.status().await;
+    let target_ips = resolve_target_ips_for_status(&status);
     let endpoints = format_endpoints_label(&target_ips, status.port);
     let mode_label = match status.bind_mode {
         BindHostMode::Loopback => "Loopback (127.0.0.1)",
@@ -82,52 +86,60 @@ async fn check_port_binding(status: &ProxyStatus) -> DoctorCheckResult {
     };
 
     if status.running {
-        return DoctorCheckResult {
-            id: "port_binding".to_string(),
-            title: "Привязка порта и сокетов прокси".to_string(),
-            status: "ok".to_string(),
-            summary: format!("Прокси-листенер активен на {endpoints}"),
-            details: format!(
-                "Режим привязки: {mode_label}, порт: {}, сокеты: [{}], remote/LAN: {}.",
-                status.port,
-                target_ips.join(", "),
-                if status.allow_remote { "вкл" } else { "выкл" }
-            ),
-            can_auto_fix: false,
-            fix_label: None,
-            suggested_command: None,
-        };
-    }
-
-    let retry_attempts = if status.running { 6 } else { 3 };
-    match bind_listeners_with_cleanup(&target_ips, status.port, retry_attempts).await {
-        Ok((trial_listeners, actual_port)) => {
-            drop(trial_listeners);
+        return (
+            status.clone(),
             DoctorCheckResult {
                 id: "port_binding".to_string(),
                 title: "Привязка порта и сокетов прокси".to_string(),
-                status: "warning".to_string(),
-                summary: format!("Прокси остановлен, но порт {actual_port} свободен ({endpoints})"),
+                status: "ok".to_string(),
+                summary: format!("Прокси-листенер активен на {endpoints}"),
                 details: format!(
-                    "Пробный TcpListener::bind прошёл успешно на [{endpoints}]. Запустите захват трафика (F12) или нажмите кнопку исправления для запуска."
+                    "Режим привязки: {mode_label}, порт: {}, сокеты: [{}], remote/LAN: {}.",
+                    status.port,
+                    target_ips.join(", "),
+                    if status.allow_remote { "вкл" } else { "выкл" }
+                ),
+                can_auto_fix: false,
+                fix_label: None,
+                suggested_command: None,
+            },
+        );
+    }
+
+    match bind_listeners_with_cleanup(&target_ips, status.port, 3).await {
+        Ok((trial_listeners, actual_port)) => {
+            drop(trial_listeners);
+            (
+                status,
+                DoctorCheckResult {
+                    id: "port_binding".to_string(),
+                    title: "Привязка порта и сокетов прокси".to_string(),
+                    status: "warning".to_string(),
+                    summary: format!("Прокси остановлен, но порт {actual_port} свободен ({endpoints})"),
+                    details: format!(
+                        "Пробный TcpListener::bind прошёл успешно на [{endpoints}]. Запустите захват трафика (F12) или нажмите кнопку исправления для запуска."
+                    ),
+                    can_auto_fix: true,
+                    fix_label: Some("Запустить листенер прокси".to_string()),
+                    suggested_command: None,
+                },
+            )
+        }
+        Err(err) => (
+            status.clone(),
+            DoctorCheckResult {
+                id: "port_binding".to_string(),
+                title: "Привязка порта и сокетов прокси".to_string(),
+                status: "error".to_string(),
+                summary: format!("Порт {} недоступен для привязки ({endpoints})", status.port),
+                details: format!(
+                    "Пробный TcpListener::bind завершился ошибкой: {err}. Автоисправление перезапустит листенер (при занятом порте попробует соседние порты в текущем режиме привязки, затем откатится на 127.0.0.1)."
                 ),
                 can_auto_fix: true,
-                fix_label: Some("Запустить листенер прокси".to_string()),
+                fix_label: Some("Перезапустить листенер".to_string()),
                 suggested_command: None,
-            }
-        }
-        Err(err) => DoctorCheckResult {
-            id: "port_binding".to_string(),
-            title: "Привязка порта и сокетов прокси".to_string(),
-            status: "error".to_string(),
-            summary: format!("Порт {} недоступен для привязки ({endpoints})", status.port),
-            details: format!(
-                "Пробный TcpListener::bind завершился ошибкой: {err}. Автоисправление перезапустит листенер (при занятом порте или недоступном интерфейсе выберет свободный порт на 127.0.0.1)."
-            ),
-            can_auto_fix: true,
-            fix_label: Some("Перезапустить листенер".to_string()),
-            suggested_command: None,
-        },
+            },
+        ),
     }
 }
 
@@ -570,12 +582,151 @@ pub(crate) fn evaluate_firewall_result(
     }
 }
 
+pub(crate) const FW_PROFILE_DOMAIN: u8 = 0b001;
+pub(crate) const FW_PROFILE_PRIVATE: u8 = 0b010;
+pub(crate) const FW_PROFILE_PUBLIC: u8 = 0b100;
+pub(crate) const FW_PROFILE_ALL: u8 = FW_PROFILE_DOMAIN | FW_PROFILE_PRIVATE | FW_PROFILE_PUBLIC;
+
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) fn scan_firewall_rules_with_enumerator<F>(port: u16, mut enumerate: F) -> bool
+fn port_spec_matches_port(spec: &str, target_port: u16) -> bool {
+    for part in spec.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = item.split_once('-') {
+            if let (Ok(start_p), Ok(end_p)) = (
+                start_s.trim().parse::<u16>(),
+                end_s.trim().parse::<u16>(),
+            ) {
+                if start_p <= target_port && target_port <= end_p {
+                    return true;
+                }
+            }
+        } else if let Ok(p) = item.parse::<u16>() {
+            if p == target_port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn firewall_rule_covered_profiles(rule_str_lower: &str, port: u16) -> u8 {
+    let mut is_active = false;
+    let mut is_allow = false;
+    let mut is_dir_in = false;
+    let mut saw_protocol = false;
+    let mut is_tcp = false;
+    let mut saw_lport = false;
+    let mut lport_matches = false;
+    let mut matches_flux_app = false;
+    let mut matches_flux_name = false;
+    let mut profile_mask: u8 = 0;
+
+    for seg in rule_str_lower.split('|') {
+        let item = seg.trim();
+        let Some((key, val)) = item.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "active" => {
+                if val == "true" {
+                    is_active = true;
+                } else {
+                    return 0;
+                }
+            }
+            "action" => {
+                if val == "allow" {
+                    is_allow = true;
+                } else {
+                    return 0;
+                }
+            }
+            "dir" => {
+                if val == "in" {
+                    is_dir_in = true;
+                } else {
+                    return 0;
+                }
+            }
+            "protocol" => {
+                saw_protocol = true;
+                if val == "6" || val == "tcp" {
+                    is_tcp = true;
+                } else {
+                    return 0;
+                }
+            }
+            "lport" => {
+                saw_lport = true;
+                if port_spec_matches_port(val, port) {
+                    lport_matches = true;
+                }
+            }
+            "app" => {
+                if val.contains("fluxproxy") || val.contains("flux-proxy") {
+                    matches_flux_app = true;
+                }
+            }
+            "name" => {
+                if val.contains("fluxproxy") || val.contains("flux-proxy") {
+                    matches_flux_name = true;
+                }
+            }
+            "profile" => match val {
+                "domain" => profile_mask |= FW_PROFILE_DOMAIN,
+                "private" => profile_mask |= FW_PROFILE_PRIVATE,
+                "public" => profile_mask |= FW_PROFILE_PUBLIC,
+                "all" => profile_mask |= FW_PROFILE_ALL,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    if !(is_active && is_allow && is_dir_in) {
+        return 0;
+    }
+
+    let protocol_and_target_ok = if saw_lport {
+        saw_protocol && is_tcp && lport_matches
+    } else if saw_protocol {
+        is_tcp && (matches_flux_app || matches_flux_name)
+    } else {
+        matches_flux_app
+    };
+
+    if !protocol_and_target_ok {
+        return 0;
+    }
+
+    if profile_mask == 0 {
+        FW_PROFILE_ALL
+    } else {
+        profile_mask
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn scan_firewall_rules_with_enumerator<F>(
+    port: u16,
+    required_profiles_mask: u8,
+    mut enumerate: F,
+) -> bool
 where
     F: FnMut(u32, &mut [u16], &mut u32, &mut u32, &mut [u8], &mut u32) -> u32,
 {
-    let port_token = format!("lport={port}");
+    let required = if required_profiles_mask & FW_PROFILE_ALL == 0 {
+        FW_PROFILE_ALL
+    } else {
+        required_profiles_mask & FW_PROFILE_ALL
+    };
+    let mut covered_mask: u8 = 0;
     let mut idx: u32 = 0;
     let mut retries_for_idx: u8 = 0;
     let mut name_buf = vec![0u16; 512];
@@ -650,15 +801,8 @@ where
             let rule_str = String::from_utf16_lossy(&wide_slice)
                 .trim_end_matches('\0')
                 .to_ascii_lowercase();
-            let is_active = rule_str.contains("active=true");
-            let is_allow_in =
-                rule_str.contains("action=allow") && rule_str.contains("dir=in");
-            let matches_flux_or_port = rule_str.contains("fluxproxy")
-                || rule_str.contains("flux-proxy")
-                || rule_str
-                    .split('|')
-                    .any(|seg| seg.trim() == port_token);
-            if is_active && is_allow_in && matches_flux_or_port {
+            covered_mask |= firewall_rule_covered_profiles(&rule_str, port);
+            if (covered_mask & required) == required {
                 return true;
             }
         }
@@ -765,43 +909,148 @@ mod win_reg {
 }
 
 #[cfg(target_os = "windows")]
+fn query_active_firewall_profiles_mask() -> Option<u8> {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    use windows_sys::core::{GUID, HRESULT};
+    use windows_sys::Win32::NetworkManagement::WindowsFirewall::{
+        NetFwPolicy2, NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC,
+    };
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+
+    const IID_INET_FW_POLICY2: GUID = GUID::from_u128(0x98325047_c671_4174_8d81_defcd3f03186);
+    const S_OK: HRESULT = 0;
+    const S_FALSE: HRESULT = 1;
+    const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+
+    struct CoUninitGuard(bool);
+    impl Drop for CoUninitGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct ComObjectGuard(*mut *const usize);
+    impl Drop for ComObjectGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let vtable = *self.0;
+                    let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*vtable.add(2));
+                    let _ = release(self.0.cast::<c_void>());
+                }
+            }
+        }
+    }
+
+    let hr_init = unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED as u32) };
+    let should_uninit = hr_init == S_OK || hr_init == S_FALSE;
+    if !should_uninit && hr_init != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    let _co_guard = CoUninitGuard(should_uninit);
+
+    let mut obj_raw: *mut c_void = null_mut();
+    let hr_create = unsafe {
+        CoCreateInstance(
+            &NetFwPolicy2,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_INET_FW_POLICY2,
+            &mut obj_raw,
+        )
+    };
+    if hr_create < 0 || obj_raw.is_null() {
+        return None;
+    }
+    let com_guard = ComObjectGuard(obj_raw.cast::<*const usize>());
+
+    let mut raw_mask: i32 = 0;
+    let hr_get = unsafe {
+        let vtable = *com_guard.0;
+        let get_current_profile_types: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT =
+            std::mem::transmute(*vtable.add(7));
+        get_current_profile_types(obj_raw, &mut raw_mask)
+    };
+    if hr_get < 0 {
+        return None;
+    }
+
+    let mut mask = 0u8;
+    if (raw_mask & NET_FW_PROFILE2_DOMAIN) != 0 {
+        mask |= FW_PROFILE_DOMAIN;
+    }
+    if (raw_mask & NET_FW_PROFILE2_PRIVATE) != 0 {
+        mask |= FW_PROFILE_PRIVATE;
+    }
+    if (raw_mask & NET_FW_PROFILE2_PUBLIC) != 0 {
+        mask |= FW_PROFILE_PUBLIC;
+    }
+    (mask != 0).then_some(mask)
+}
+
+#[cfg(target_os = "windows")]
 fn inspect_os_firewall_non_privileged(port: u16) -> FirewallInspection {
     use std::ptr::null_mut;
 
     let profiles = [
         (
             "Private",
+            FW_PROFILE_PRIVATE,
             "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile",
         ),
         (
             "Public",
+            FW_PROFILE_PUBLIC,
             "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\PublicProfile",
         ),
         (
             "Domain",
+            FW_PROFILE_DOMAIN,
             "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile",
         ),
     ];
 
+    let active_profiles_mask = query_active_firewall_profiles_mask();
     let mut inspected = false;
     let mut any_enabled = false;
     let mut blocks_inbound = false;
+    let mut blocking_profiles_mask: u8 = 0;
+    let mut blocking_active_profiles_mask: u8 = 0;
     let mut parts = Vec::new();
 
-    for (label, key_path) in profiles {
+    for (label, profile_bit, key_path) in profiles {
         if let Some(guard) = win_reg::open_hklm(key_path) {
             inspected = true;
             let enabled = win_reg::query_dword(guard.0, "EnableFirewall").unwrap_or(1) != 0;
             let def_inbound_block =
                 win_reg::query_dword(guard.0, "DefaultInboundAction").unwrap_or(1) != 0;
+            let is_active = active_profiles_mask.is_none_or(|m| (m & profile_bit) != 0);
             if enabled {
-                any_enabled = true;
+                if is_active {
+                    any_enabled = true;
+                }
                 if def_inbound_block {
-                    blocks_inbound = true;
+                    blocking_profiles_mask |= profile_bit;
+                    if is_active {
+                        blocks_inbound = true;
+                        blocking_active_profiles_mask |= profile_bit;
+                    }
                 }
             }
+            let active_tag = if active_profiles_mask.is_some() && is_active {
+                "[Active]"
+            } else {
+                ""
+            };
             parts.push(format!(
-                "{label}={}",
+                "{label}{active_tag}={}",
                 if enabled {
                     if def_inbound_block {
                         "ON(BlockInbound)"
@@ -815,12 +1064,23 @@ fn inspect_os_firewall_non_privileged(port: u16) -> FirewallInspection {
         }
     }
 
+    let required_profiles_mask = if blocking_active_profiles_mask != 0 {
+        blocking_active_profiles_mask
+    } else if let Some(active) = active_profiles_mask {
+        active
+    } else if blocking_profiles_mask != 0 {
+        blocking_profiles_mask
+    } else {
+        FW_PROFILE_ALL
+    };
+
     let mut has_allow_rule = None;
     if let Some(rules_guard) = win_reg::open_hklm(
         "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
     ) {
         let found = scan_firewall_rules_with_enumerator(
             port,
+            required_profiles_mask,
             |idx, name_buf, name_len, reg_type, data_buf, data_len| unsafe {
                 win_reg::RegEnumValueW(
                     rules_guard.0,
@@ -1451,9 +1711,8 @@ async fn check_loopback_e2e(
 }
 
 pub async fn run_proxy_doctor(controller: &ProxyEngineController) -> Vec<DoctorCheckResult> {
-    let status = controller.status().await;
+    let (status, port_check) = check_port_binding(controller).await;
 
-    let port_check = check_port_binding(&status).await;
     let ca_check = check_root_ca_trust(controller).await;
     let sysproxy_check = evaluate_system_proxy_sync(controller, &status);
     let vpn_check = check_vpn_interfaces().await;
@@ -1480,11 +1739,21 @@ async fn restart_listener_with_recovery(
         controller.stop().await;
     }
 
+    // 1. Try desired port and nearby fallback ports while preserving the active `bind_mode`
     if let Ok(started) = controller.start_with_config(desired_port).await {
         return Ok(started);
     }
 
-    // If Specific / AllInterfaces bind failed (e.g. disconnected Wi-Fi adapter), fall back to Loopback
+    for offset in 1..=10 {
+        if let Some(candidate) = desired_port.checked_add(offset) {
+            if let Ok(started) = controller.start_with_config(candidate).await {
+                controller.save_persisted_proxy_port(started.port);
+                return Ok(started);
+            }
+        }
+    }
+
+    // 2. Only if all desired/nearby ports failed under Specific/AllInterfaces, fall back to Loopback
     if current.bind_mode != BindHostMode::Loopback {
         let _ = controller
             .set_bind_configuration(BindHostMode::Loopback, None, true)
@@ -1492,14 +1761,12 @@ async fn restart_listener_with_recovery(
         if let Ok(started) = controller.start_with_config(desired_port).await {
             return Ok(started);
         }
-    }
-
-    // If desired_port is occupied by another application, try nearby ports before ephemeral :0
-    for offset in 1..=10 {
-        if let Some(candidate) = desired_port.checked_add(offset) {
-            if let Ok(started) = controller.start_with_config(candidate).await {
-                controller.save_persisted_proxy_port(started.port);
-                return Ok(started);
+        for offset in 1..=10 {
+            if let Some(candidate) = desired_port.checked_add(offset) {
+                if let Ok(started) = controller.start_with_config(candidate).await {
+                    controller.save_persisted_proxy_port(started.port);
+                    return Ok(started);
+                }
             }
         }
     }
@@ -1777,7 +2044,7 @@ mod tests {
         assert!(!configured.running);
         assert_eq!(configured.port, conflict_port);
 
-        let port_check = check_port_binding(&controller.status().await).await;
+        let (_, port_check) = check_port_binding(&controller).await;
         assert_eq!(port_check.status, "error");
         assert!(port_check.can_auto_fix);
         assert!(port_check.details.contains("AddrInUse"));
@@ -1914,7 +2181,7 @@ mod tests {
         let long_name_wide: Vec<u16> = long_name_rule.encode_utf16().chain(std::iter::once(0)).collect();
         let long_name_bytes: Vec<u8> = long_name_wide.iter().flat_map(|u| u.to_le_bytes()).collect();
 
-        let flux_rule = "v2.31|Action=Allow|Active=TRUE|Dir=In|LPort=9443|Name=FluxProxy|";
+        let flux_rule = "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=9443|Name=FluxProxy|";
         let flux_wide: Vec<u16> = flux_rule.encode_utf16().chain(std::iter::once(0)).collect();
         let flux_bytes: Vec<u8> = flux_wide.iter().flat_map(|u| u.to_le_bytes()).collect();
 
@@ -1923,6 +2190,7 @@ mod tests {
 
         let found = scan_firewall_rules_with_enumerator(
             9443,
+            FW_PROFILE_PRIVATE,
             |idx, name_buf, name_len, reg_type, data_buf, data_len| {
                 max_seen_data_buf = max_seen_data_buf.max(data_buf.len());
                 max_seen_name_buf = max_seen_name_buf.max(name_buf.len());
@@ -1977,6 +2245,7 @@ mod tests {
 
         let not_found = scan_firewall_rules_with_enumerator(
             7777,
+            FW_PROFILE_ALL,
             |idx, name_buf, name_len, reg_type, data_buf, data_len| match idx {
                 0 => {
                     if data_buf.len() < oversized_bytes.len() {
@@ -2211,5 +2480,155 @@ mod tests {
         assert!(check.details.contains(&edr_leaf_fp));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn bug05_restart_recovery_preserves_bind_mode_across_nearby_ports_and_syncs_op_lock() {
+        let (controller, _backend, tmp_dir) = make_test_controller("bug05_recovery_bind_mode");
+        let controller = Arc::new(controller);
+
+        // Pick a port `conflict_port` where `0.0.0.0:conflict_port` is held busy and at least
+        // `conflict_port + 1` is free so recovery stays within `desired_port+1..=10`.
+        let mut chosen = None;
+        for _ in 0..10 {
+            let b0 = TcpListener::bind("0.0.0.0:0").await.unwrap();
+            let p0 = b0.local_addr().unwrap().port();
+            if p0 <= u16::MAX - 10 {
+                if let Ok(b1) = TcpListener::bind(("0.0.0.0", p0 + 1)).await {
+                    drop(b1);
+                    chosen = Some((b0, p0));
+                    break;
+                }
+            }
+        }
+        let (blocker, conflict_port) = chosen.expect("must find adjacent free port pair");
+
+        controller
+            .set_bind_configuration(BindHostMode::AllInterfaces, None, false)
+            .await
+            .unwrap();
+        controller.set_port(conflict_port).await.unwrap();
+
+        let recovered = restart_listener_with_recovery(&controller)
+            .await
+            .expect("recovery on nearby port must succeed");
+        assert!(recovered.running);
+        assert_eq!(
+            recovered.bind_mode,
+            BindHostMode::AllInterfaces,
+            "nearby port recovery must preserve AllInterfaces instead of falling back to Loopback early"
+        );
+        assert!(
+            recovered.port > conflict_port && recovered.port <= conflict_port + 10,
+            "expected recovered port in {}..={}, got {}",
+            conflict_port + 1,
+            conflict_port + 10,
+            recovered.port
+        );
+
+        let _ = controller.stop().await;
+        drop(blocker);
+
+        // Verify `check_port_binding` serializes behind `op_lock`
+        let held_op = controller.acquire_op_lock().await;
+        let ctrl_for_task = Arc::clone(&controller);
+        let mut check_handle = tokio::spawn(async move { check_port_binding(&ctrl_for_task).await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut check_handle)
+                .await
+                .is_err(),
+            "check_port_binding must wait for server op_lock before probing port binding"
+        );
+        drop(held_op);
+        let (checked_status, checked_res) = check_handle.await.expect("check_port_binding join");
+        assert!(!checked_status.running);
+        assert_eq!(checked_res.id, "port_binding");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn bug05_firewall_scanner_filters_tcp_protocol_and_multi_profile_coverage() {
+        // UDP (Protocol=17), wrong port, inactive, and wrong profile must be ignored
+        assert_eq!(
+            firewall_rule_covered_profiles(
+                "v2.31|action=allow|active=true|dir=in|protocol=17|profile=private|lport=8888|",
+                8888
+            ),
+            0
+        );
+        assert_eq!(
+            firewall_rule_covered_profiles(
+                "v2.31|action=allow|active=true|dir=in|protocol=6|profile=private|lport=9999|",
+                8888
+            ),
+            0
+        );
+        assert_eq!(
+            firewall_rule_covered_profiles(
+                "v2.31|action=allow|active=false|dir=in|protocol=6|profile=private|lport=8888|",
+                8888
+            ),
+            0
+        );
+        assert_eq!(
+            firewall_rule_covered_profiles(
+                "v2.31|action=allow|active=true|dir=in|protocol=6|profile=private|lport=8888|",
+                8888
+            ),
+            FW_PROFILE_PRIVATE
+        );
+
+        let to_utf16_bytes = |rule: &str| -> Vec<u8> {
+            rule.encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(|u| u.to_le_bytes())
+                .collect()
+        };
+
+        let rules_private_only = vec![
+            to_utf16_bytes("v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Public|LPort=8888|"),
+            to_utf16_bytes("v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=8888|"),
+        ];
+        let enum_rules = |rules: &[Vec<u8>],
+                          idx: u32,
+                          name_buf: &mut [u16],
+                          name_len: &mut u32,
+                          reg_type: &mut u32,
+                          data_buf: &mut [u8],
+                          data_len: &mut u32|
+         -> u32 {
+            let Some(bytes) = rules.get(idx as usize) else {
+                return 259;
+            };
+            let name_u16: Vec<u16> = format!("Rule{idx}")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            name_buf[..name_u16.len()].copy_from_slice(&name_u16);
+            *name_len = (name_u16.len() - 1) as u32;
+            data_buf[..bytes.len()].copy_from_slice(bytes);
+            *data_len = bytes.len() as u32;
+            *reg_type = WIN32_REG_SZ;
+            WIN32_ERROR_SUCCESS
+        };
+
+        // Requires Private + Public active, but only Private has TCP rule (Public is UDP) -> false
+        assert!(!scan_firewall_rules_with_enumerator(
+            8888,
+            FW_PROFILE_PRIVATE | FW_PROFILE_PUBLIC,
+            |i, nb, nl, rt, db, dl| enum_rules(&rules_private_only, i, nb, nl, rt, db, dl),
+        ));
+
+        // Add TCP allow rule for Public profile -> combined Private + Public coverage -> true
+        let mut rules_both = rules_private_only;
+        rules_both.push(to_utf16_bytes(
+            "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|LPort=8888|",
+        ));
+        assert!(scan_firewall_rules_with_enumerator(
+            8888,
+            FW_PROFILE_PRIVATE | FW_PROFILE_PUBLIC,
+            |i, nb, nl, rt, db, dl| enum_rules(&rules_both, i, nb, nl, rt, db, dl),
+        ));
     }
 }

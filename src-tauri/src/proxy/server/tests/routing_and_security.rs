@@ -2574,3 +2574,205 @@ fn should_resolve_client_process_skips_remote_lan_and_zero_port_peers() {
     assert!(should_resolve_client_process("[::ffff:127.0.0.1]:54321".parse().unwrap()));
 }
 
+#[test]
+fn sec05_self_loop_detection_covers_sub_localhost_legacy_ip_and_dns_aliases() {
+    let bound_ips = vec!["127.0.0.1".to_string()];
+    let local_host_ips = vec![IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 10, 50))];
+
+    for loop_host in [
+        "localhost",
+        "foo.localhost",
+        "bar.baz.localhost.",
+        "127.1",
+        "127.0.1",
+        "0x7f000001",
+        "2130706433",
+        "[::ffff:0:127.0.0.1]",
+        "0.0.0.0",
+    ] {
+        assert!(
+            host_matches_local_self_loop(loop_host, &bound_ips, &local_host_ips),
+            "host_matches_local_self_loop must detect '{loop_host}'"
+        );
+    }
+    assert!(!host_matches_local_self_loop(
+        "proxy.external.example",
+        &bound_ips,
+        &local_host_ips
+    ));
+
+    let make_cfg = |host: &str| crate::models::UpstreamProxyConfig {
+        enabled: true,
+        protocol: crate::models::UpstreamProxyProtocol::Http,
+        host: host.into(),
+        port: 8888,
+        username: None,
+        password: None,
+        has_password: false,
+        bypass_list: vec![],
+    };
+
+    // DNS alias resolving to local loopback IP must be blocked
+    let alias_err = validate_no_upstream_proxy_self_loop_with_resolver(
+        &make_cfg("loop-alias.example.test"),
+        8888,
+        &bound_ips,
+        &local_host_ips,
+        |h, p| {
+            assert_eq!(h, "loop-alias.example.test");
+            assert_eq!(p, 8888);
+            vec![IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))]
+        },
+    )
+    .expect_err("DNS alias resolving to loopback must be blocked as self-loop");
+    assert!(alias_err.to_string().contains("Защита от петли трафика"));
+
+    // DNS host resolving to public IP must be allowed
+    validate_no_upstream_proxy_self_loop_with_resolver(
+        &make_cfg("corp-proxy.example.test"),
+        8888,
+        &bound_ips,
+        &local_host_ips,
+        |_, _| vec![IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))],
+    )
+    .expect("public proxy IP must be allowed");
+
+    // DNS lookup timeout/empty result must fail open
+    validate_no_upstream_proxy_self_loop_with_resolver(
+        &make_cfg("offline-proxy.example.test"),
+        8888,
+        &bound_ips,
+        &local_host_ips,
+        |_, _| Vec::new(),
+    )
+    .expect("failed/timed-out DNS resolution must fail open");
+}
+
+#[tokio::test]
+async fn sec05_via_loop_guard_returns_508_and_normal_forward_appends_via() {
+    use std::convert::Infallible;
+    use std::sync::Mutex as StdMutex;
+
+    let observed_via = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let observed_via_srv = Arc::clone(&observed_via);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = upstream_listener.accept().await else {
+                break;
+            };
+            let observed = Arc::clone(&observed_via_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let observed = Arc::clone(&observed);
+                    async move {
+                        let vias: Vec<String> = req
+                            .headers()
+                            .get_all(http::header::VIA)
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .map(str::to_owned)
+                            .collect();
+                        *observed.lock().unwrap() = vias;
+                        Ok::<_, Infallible>(plain_response(StatusCode::OK, "upstream-ok"))
+                    }
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, _store, tmp_dir) = make_stage44_controller("sec05_via_loop");
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let own_pseudonym = controller.context.upstream_proxy.via_pseudonym();
+    assert!(own_pseudonym.starts_with("fluxproxy-"));
+
+    // 1. Direct Via loop-detector unit checks (comment with comma, fluxproxy hop cap, total hop cap)
+    let mut hm = http::HeaderMap::new();
+    hm.append(
+        http::header::VIA,
+        format!("1.0 other (a, b), 1.1 {own_pseudonym}:8888 (FluxProxy)")
+            .parse()
+            .unwrap(),
+    );
+    assert!(detect_via_loop(&hm, &own_pseudonym).is_some());
+
+    let mut hm_flux_hops = http::HeaderMap::new();
+    hm_flux_hops.append(
+        http::header::VIA,
+        "1.1 fluxproxy-11111111, 1.1 fluxproxy-22222222, 1.1 fluxproxy-33333333, 1.1 fluxproxy-44444444"
+            .parse()
+            .unwrap(),
+    );
+    assert!(detect_via_loop(&hm_flux_hops, &own_pseudonym).is_some());
+
+    let mut hm_16_hops = http::HeaderMap::new();
+    let sixteen = (0..MAX_VIA_PROXY_HOPS)
+        .map(|i| format!("1.1 proxy-{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    hm_16_hops.append(http::header::VIA, sixteen.parse().unwrap());
+    assert!(detect_via_loop(&hm_16_hops, &own_pseudonym).is_some());
+
+    // 2. End-to-end HTTP request with own Via pseudonym -> 508 Loop Detected + X-FluxProxy-Error
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", status.port)).await.unwrap();
+        let raw_req = format!(
+            "GET http://{upstream_addr}/test HTTP/1.1\r\n\
+             Host: {upstream_addr}\r\n\
+             Via: 1.1 {own_pseudonym}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(resp.starts_with("HTTP/1.1 508"), "HTTP loop expected 508, got: {resp}");
+        assert!(resp.to_ascii_lowercase().contains("x-fluxproxy-error: proxy-loop-detected"));
+    }
+
+    // 3. End-to-end CONNECT request with own Via pseudonym -> 508 Loop Detected + X-FluxProxy-Error
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", status.port)).await.unwrap();
+        let raw_req = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\n\
+             Host: example.com:443\r\n\
+             Via: 1.1 {own_pseudonym}\r\n\r\n"
+        );
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = sock.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("HTTP/1.1 508"), "CONNECT loop expected 508, got: {resp}");
+        assert!(resp.to_ascii_lowercase().contains("x-fluxproxy-error: proxy-loop-detected"));
+    }
+
+    // 4. Normal HTTP request (no colliding Via) forwards successfully and appends `Via: 1.1 <own_pseudonym>`
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", status.port)).await.unwrap();
+        let raw_req = format!(
+            "GET http://{upstream_addr}/ok HTTP/1.1\r\n\
+             Host: {upstream_addr}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        sock.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        sock.read_to_end(&mut raw).await.unwrap();
+        let resp = String::from_utf8_lossy(&raw);
+        assert!(resp.starts_with("HTTP/1.1 200"), "normal HTTP expected 200, got: {resp}");
+        let vias = observed_via.lock().unwrap().clone();
+        assert!(
+            vias.iter().any(|v| v == &format!("1.1 {own_pseudonym}")),
+            "expected outbound Via: 1.1 {own_pseudonym}, got: {vias:?}"
+        );
+    }
+
+    controller.shutdown_sync();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

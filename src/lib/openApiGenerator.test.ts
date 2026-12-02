@@ -265,4 +265,91 @@ describe("openApiGenerator — buildOpenApiDocument & YAML serializer", () => {
     expect(yaml).toContain("  - name: alpha");
     expect(yaml).toContain("    count: 2");
   });
+
+  it("BUG-06: parses binary/unquoted multipart bodies and eliminates {uuid}/{id} collisions independent of order", () => {
+    const boundary = "binbound";
+    const enc = new TextEncoder();
+    const headBytes = enc.encode(
+      [
+        `--${boundary}`,
+        "Content-Disposition: form-data; name=avatar; filename=pic.png",
+        "Content-Type: image/png",
+        "",
+        "",
+      ].join("\r\n")
+    );
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xd8]);
+    const tailBytes = enc.encode(
+      [
+        "",
+        `--${boundary}`,
+        "Content-Disposition: form-data; name=title",
+        "",
+        "profile",
+        `--${boundary}--`,
+        "",
+      ].join("\r\n")
+    );
+    const fullBytes = new Uint8Array(
+      headBytes.length + pngBytes.length + tailBytes.length
+    );
+    fullBytes.set(headBytes, 0);
+    fullBytes.set(pngBytes, headBytes.length);
+    fullBytes.set(tailBytes, headBytes.length + pngBytes.length);
+    let binStr = "";
+    for (let k = 0; k < fullBytes.length; k++) {
+      binStr += String.fromCharCode(fullBytes[k]);
+    }
+    const multipartB64 = btoa(binStr);
+
+    const uuidFirst = makeSession({
+      summary: {
+        ...makeSession().summary,
+        id: 101,
+        method: "POST",
+        path: "/orgs/550e8400-e29b-41d4-a716-446655440000/users/42",
+        url: "https://api.example.com/orgs/550e8400-e29b-41d4-a716-446655440000/users/42",
+      },
+      requestHeaders: [
+        { name: "Content-Type", value: `multipart/form-data; boundary=${boundary}` },
+      ],
+      requestBodyText: null,
+      requestBodyBase64: multipartB64,
+    });
+
+    const idFirst = makeSession({
+      summary: {
+        ...makeSession().summary,
+        id: 102,
+        method: "POST",
+        path: "/orgs/10/users/550e8400-e29b-41d4-a716-446655440000",
+        url: "https://api.example.com/orgs/10/users/550e8400-e29b-41d4-a716-446655440000",
+      },
+    });
+
+    const docAB = buildOpenApiDocument([uuidFirst, idFirst]);
+    const docBA = buildOpenApiDocument([idFirst, uuidFirst]);
+
+    const pathsAB = Object.keys(docAB.spec.paths);
+    const pathsBA = Object.keys(docBA.spec.paths);
+    expect(pathsAB).toHaveLength(1);
+    expect(pathsAB).toEqual(pathsBA);
+
+    const template = pathsAB[0];
+    const op = docAB.spec.paths[template]?.post;
+    expect(op).toBeDefined();
+    const pathParamNames = (op?.parameters ?? [])
+      .filter((p) => p.in === "path")
+      .map((p) => p.name);
+    expect(pathParamNames).toHaveLength(2);
+    expect(new Set(pathParamNames).size).toBe(2);
+
+    const mpSchema =
+      op?.requestBody?.content["multipart/form-data"]?.schema;
+    expect(mpSchema?.properties?.avatar).toEqual({
+      type: "string",
+      format: "binary",
+    });
+    expect(mpSchema?.properties?.title).toEqual({ type: "string" });
+  });
 });

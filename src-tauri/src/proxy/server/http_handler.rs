@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use http::header::{HOST, UPGRADE};
+use http::header::HOST;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, LengthLimitError, Limited, StreamBody};
 use hyper::body::{Frame, Incoming};
@@ -29,16 +29,17 @@ use crate::storage::BODY_OFFLOAD_THRESHOLD_BYTES;
 
 use super::mobile_portal::{handle_builtin_portal_request, is_builtin_portal_target};
 use super::pipeline_stages::*;
-use super::websocket_relay::handle_websocket_intercept;
+use super::websocket_relay::{handle_websocket_intercept, is_websocket_upgrade_request};
 use super::{
-    boxed_full, encode_inline_or_offload, extract_hyper_headers, format_http_version,
-    format_mitm_tls_display, format_raw_http_version, is_loopback_ip,
-    is_loopback_or_unspecified_host, parse_host_and_optional_port, plain_response,
-    record_completed_session, record_in_flight_session_with_remap,
-    request_targets_loopback_or_unspecified, resolve_protocol_label,
-    should_use_host_mtls_for_peer, ClientConnContext, ProxyBodyError, ProxyBoxBody,
-    SharedProxyContext, MAX_BUFFERED_RESPONSE_BODY_BYTES, MAX_CAPTURED_BODY_BYTES,
-    MAX_CAPTURED_REQUEST_BODY_BYTES, MAX_CONTENT_ENCODING_LAYERS, STREAM_TEXT_PREVIEW_MAX_BYTES,
+    append_via_header, boxed_full, detect_via_loop, encode_inline_or_offload,
+    extract_hyper_headers, format_http_version, format_mitm_tls_display, format_raw_http_version,
+    is_loopback_ip, is_loopback_or_unspecified_host, parse_host_and_optional_port, plain_response,
+    plain_response_with_proxy_error, record_completed_session,
+    record_in_flight_session_with_remap, request_targets_loopback_or_unspecified,
+    resolve_protocol_label, should_use_host_mtls_for_peer, ClientConnContext, ProxyBodyError,
+    ProxyBoxBody, SharedProxyContext, FLUXPROXY_ERR_PROXY_LOOP_DETECTED,
+    MAX_BUFFERED_RESPONSE_BODY_BYTES, MAX_CAPTURED_BODY_BYTES, MAX_CAPTURED_REQUEST_BODY_BYTES,
+    MAX_CONTENT_ENCODING_LAYERS, STREAM_TEXT_PREVIEW_MAX_BYTES,
     ZSTD_SPAWN_BLOCKING_THRESHOLD_BYTES,
 };
 
@@ -490,21 +491,10 @@ pub(crate) async fn maybe_decompress_content_encodings(
     }
 
     if body.is_empty() {
-        let had_supported = remaining.iter().any(|t| {
-            matches!(
-                t.to_ascii_lowercase().as_str(),
-                "identity" | "zstd" | "x-zstd" | "gzip" | "x-gzip" | "deflate" | "br"
-            )
-        });
-        remaining.retain(|t| {
-            !matches!(
-                t.to_ascii_lowercase().as_str(),
-                "identity" | "zstd" | "x-zstd"
-            )
-        });
+        remaining.retain(|t| !t.eq_ignore_ascii_case("identity"));
         return ContentEncodingDecodeResult {
             body,
-            decoded_any: had_supported && remaining.is_empty(),
+            decoded_any: false,
             remaining_encodings: remaining,
         };
     }
@@ -618,6 +608,14 @@ pub(super) async fn handle_intercepted_request(
         return plain_response(
             StatusCode::SERVICE_UNAVAILABLE,
             "Service Unavailable: FluxProxy is stopping",
+        );
+    }
+
+    if let Some(loop_reason) = detect_via_loop(req.headers(), &ctx.via_pseudonym()) {
+        return plain_response_with_proxy_error(
+            StatusCode::LOOP_DETECTED,
+            &loop_reason,
+            Some(FLUXPROXY_ERR_PROXY_LOOP_DETECTED),
         );
     }
 
@@ -789,14 +787,7 @@ pub(super) async fn handle_intercepted_request(
     }
 
     // 1. Check for WebSocket Upgrade (`ws://` or decrypted `wss://`)
-    let is_ws_upgrade = req
-        .headers()
-        .get(UPGRADE)
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false);
-
-    if is_ws_upgrade {
+    if is_websocket_upgrade_request(&req) {
         return handle_websocket_intercept(
             req,
             session_id,
@@ -1131,6 +1122,7 @@ pub(super) async fn handle_intercepted_request(
                 );
 
                 let mock_status = mock.status;
+                let is_head_mock = method_str.eq_ignore_ascii_case("HEAD");
                 let (mut detail, mock_resp_headers, mock_bytes) = build_python_mock_detail(
                     &ctx,
                     PythonMockSessionInput {
@@ -1195,16 +1187,22 @@ pub(super) async fn handle_intercepted_request(
                 }
 
                 let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
+                let is_bodyless = is_bodyless_http_status(mock_status);
                 let resp_builder = append_filtered_response_headers(
                     Response::builder()
                         .status(StatusCode::from_u16(mock_status).unwrap_or(StatusCode::OK)),
                     &mock_resp_headers,
                     strip_alt_svc,
                     false,
-                    true,
+                    is_bodyless,
                 );
+                let wire_body = if is_bodyless || is_head_mock {
+                    Bytes::new()
+                } else {
+                    mock_bytes
+                };
                 return resp_builder
-                    .body(boxed_full(mock_bytes))
+                    .body(boxed_full(wire_body))
                     .unwrap_or_else(|_| {
                         plain_response(
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1228,6 +1226,7 @@ pub(super) async fn handle_intercepted_request(
         }
 
         if matches!(rule.action, RuleActionType::MockResponse) {
+            let is_head_mock = method_str.eq_ignore_ascii_case("HEAD");
             let (mut mock_detail, mock_resp_headers, mock_bytes) = build_autoresponder_mock_detail(
                 &ctx,
                 AutoResponderMockInput {
@@ -1292,19 +1291,22 @@ pub(super) async fn handle_intercepted_request(
             }
 
             let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
-            let mock_body_bytes = Bytes::from(mock_bytes);
-            let mock_cl = mock_body_bytes.len().to_string();
+            let is_bodyless = is_bodyless_http_status(rule.status_code);
+            let wire_body = if is_bodyless || is_head_mock {
+                Bytes::new()
+            } else {
+                Bytes::from(mock_bytes)
+            };
             let resp_builder = append_filtered_response_headers(
                 Response::builder()
                     .status(StatusCode::from_u16(rule.status_code).unwrap_or(StatusCode::OK)),
                 &mock_resp_headers,
                 strip_alt_svc,
                 true,
-                true,
-            )
-            .header(http::header::CONTENT_LENGTH, mock_cl);
+                is_bodyless,
+            );
             return resp_builder
-                .body(boxed_full(mock_body_bytes))
+                .body(boxed_full(wire_body))
                 .unwrap_or_else(|_| {
                     plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Mock build error")
                 });
@@ -1543,8 +1545,9 @@ pub(super) async fn handle_intercepted_request(
         }
     }
 
-    let outbound_headers =
+    let mut outbound_headers =
         filter_outbound_request_headers(&req_headers, effective_host_override.is_some());
+    append_via_header(&mut outbound_headers, req_version, &ctx.via_pseudonym());
     let response_timeout = ctx.response_header_timeout();
 
     let exchange = match upstream_client
@@ -2194,6 +2197,8 @@ pub(super) async fn handle_intercepted_request(
     let ct_lower = content_type.to_ascii_lowercase();
     let is_media_or_partial =
         final_status == 206 || ct_lower.starts_with("video/") || ct_lower.starts_with("audio/");
+    let is_streaming_response = is_sse_stream || is_media_or_partial;
+    let has_response_script = !is_streaming_response && ctx.script_runner.should_run_response();
     let resp_content_length = resp_headers
         .iter()
         .find(|h| h.name.eq_ignore_ascii_case("content-length"))
@@ -2210,6 +2215,18 @@ pub(super) async fn handle_intercepted_request(
         && !resp_has_zstd
         && (is_media_or_partial || is_large_stream_body)
     {
+        if is_large_stream_body && !is_media_or_partial && has_response_script {
+            ctx.script_runner.emit_console_log(
+                "warn",
+                Some("on_response"),
+                Some(session_id),
+                format!(
+                    "Skipping on_response: response Content-Length ({} bytes) exceeds {} byte (2 MiB) wire threshold; streaming directly (fail-open).",
+                    resp_content_length.unwrap_or(0),
+                    BODY_OFFLOAD_THRESHOLD_BYTES
+                ),
+            );
+        }
         in_flight_guard.disarm();
         return build_and_spawn_raw_stream_response(RawBodyStreamParams {
             ctx,
@@ -2249,18 +2266,12 @@ pub(super) async fn handle_intercepted_request(
         .await;
     }
 
-    // 4c. Standard Buffered Upstream Response (+ Seamless Stream Spill at >2 MiB for Chunked + Live Breakpoint After Response)
-    let is_streaming_response = is_sse_stream
-        || final_status == 206
-        || ct_lower.starts_with("video/")
-        || ct_lower.starts_with("audio/");
-    let has_response_script = !is_streaming_response && ctx.script_runner.should_run_response();
+    // 4c. Standard Buffered Upstream Response (+ Seamless Stream Spill at >2 MiB for Chunked)
     let has_override_status = matched_rule
         .as_ref()
         .is_some_and(|r| matches!(r.action, RuleActionType::OverrideStatus));
     let can_spill_to_stream = !is_head_request
         && !should_break_resp
-        && !has_response_script
         && !has_override_status
         && resp_content_length.is_none();
     let spill_threshold = can_spill_to_stream.then_some(BODY_OFFLOAD_THRESHOLD_BYTES);
@@ -2277,6 +2288,17 @@ pub(super) async fn handle_intercepted_request(
         Ok(ResponseBodyCollectOutcome::Spilled {
             prefix, remaining, ..
         }) => {
+            if has_response_script {
+                ctx.script_runner.emit_console_log(
+                    "warn",
+                    Some("on_response"),
+                    Some(session_id),
+                    format!(
+                        "Skipping on_response: chunked response wire size exceeded {} byte (2 MiB) threshold; switched to streaming (fail-open).",
+                        BODY_OFFLOAD_THRESHOLD_BYTES
+                    ),
+                );
+            }
             in_flight_guard.disarm();
             return build_and_spawn_raw_stream_response(RawBodyStreamParams {
                 ctx,
@@ -2409,37 +2431,49 @@ pub(super) async fn handle_intercepted_request(
 
     // 4c-script. Python Scripting Engine: on_response(response)
     // Explicitly skipped for SSE (`text/event-stream`), media (`video/*`, `audio/*`),
-    // and `206 Partial Content` streams so zero-buffering paths remain untouched.
+    // `206 Partial Content` streams, and responses exceeding the 2 MiB wire threshold
+    // (plus 4 MiB post-decompression ceiling enforced by `run_on_response`).
     if has_response_script {
-        let py_resp_start = Instant::now();
-        let outcome = ctx
-            .script_runner
-            .run_on_response(
-                session_id,
-                &method_str,
-                &full_url,
-                final_status,
-                &resp_headers,
-                &resp_bytes,
-            )
-            .await;
-        total_script_hook_ms += elapsed_ms(py_resp_start);
-        if let ScriptResponseOutcome::Modified(edits) = outcome {
-            let applied = apply_script_response_edits(
-                &ctx,
-                edits,
-                &mut final_status,
-                &mut resp_headers,
-                &mut content_type,
-                &mut resp_mutated,
+        if response_wire_len > BODY_OFFLOAD_THRESHOLD_BYTES {
+            ctx.script_runner.emit_console_log(
+                "warn",
+                Some("on_response"),
+                Some(session_id),
+                format!(
+                    "Skipping on_response: response wire size ({response_wire_len} bytes) exceeds {BODY_OFFLOAD_THRESHOLD_BYTES} byte (2 MiB) threshold (fail-open)."
+                ),
             );
-            if applied.touched_content_encoding && !resp_body_modified {
-                remaining_content_encodings = extract_content_encoding_tokens(&resp_headers);
-            }
-            if let Some(next_body) = applied.new_body {
-                resp_bytes = Bytes::from(next_body);
-                remaining_content_encodings.clear();
-                resp_body_modified = true;
+        } else {
+            let py_resp_start = Instant::now();
+            let outcome = ctx
+                .script_runner
+                .run_on_response(
+                    session_id,
+                    &method_str,
+                    &full_url,
+                    final_status,
+                    &resp_headers,
+                    &resp_bytes,
+                )
+                .await;
+            total_script_hook_ms += elapsed_ms(py_resp_start);
+            if let ScriptResponseOutcome::Modified(edits) = outcome {
+                let applied = apply_script_response_edits(
+                    &ctx,
+                    edits,
+                    &mut final_status,
+                    &mut resp_headers,
+                    &mut content_type,
+                    &mut resp_mutated,
+                );
+                if applied.touched_content_encoding && !resp_body_modified {
+                    remaining_content_encodings = extract_content_encoding_tokens(&resp_headers);
+                }
+                if let Some(next_body) = applied.new_body {
+                    resp_bytes = Bytes::from(next_body);
+                    remaining_content_encodings.clear();
+                    resp_body_modified = true;
+                }
             }
         }
     }

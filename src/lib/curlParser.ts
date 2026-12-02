@@ -104,6 +104,7 @@ const LONG_BOOLEAN_FLAGS = new Set([
   "http3",
   "http3-only",
   "globoff",
+  "no-location",
   "no-buffer",
   "ipv4",
   "ipv6",
@@ -141,41 +142,227 @@ export function isCurlCommand(text: string): boolean {
   return /^curl(?:\.exe)?\s+/i.test(text.trimStart());
 }
 
-/**
- * Converts Chrome/Edge DevTools "Copy as cURL (cmd)" caret-escaped syntax (`^"..."^`)
- * into standard shell-quoted text before tokenization.
- */
-function preprocessCmdCaretEscapes(rawInput: string): string {
-  let out = "";
-  let i = 0;
+const CMD_UNQUOTED_META_CHARS = new Set([
+  "&",
+  "|",
+  "<",
+  ">",
+  "(",
+  ")",
+  "%",
+  "^",
+]);
 
+/**
+ * Quote-aware detector for Chrome/Edge DevTools "Copy as cURL (cmd)" syntax (`^"..."^"`),
+ * ignoring `^"` inside regular single/double/ANSI-C quotes so POSIX bash commands stay intact.
+ */
+function hasUnquotedCmdCaretQuotes(rawInput: string): boolean {
+  let i = 0;
   while (i < rawInput.length) {
     const ch = rawInput[i];
-    if (ch === "^") {
+    if (ch === "\\") {
       if (rawInput[i + 1] === "\r" && rawInput[i + 2] === "\n") {
         i += 3;
-        if (rawInput[i] === "\r" && rawInput[i + 1] === "\n") {
-          out += "\n";
-          i += 2;
-        } else if (rawInput[i] === "\n") {
-          out += "\n";
-          i += 1;
-        }
-        continue;
-      }
-      if (rawInput[i + 1] === "\n") {
+      } else {
         i += 2;
-        if (rawInput[i] === "\r" && rawInput[i + 1] === "\n") {
-          out += "\n";
+      }
+      continue;
+    }
+    if (ch === "$" && rawInput[i + 1] === "'") {
+      i += 2;
+      while (i < rawInput.length) {
+        if (rawInput[i] === "\\") {
           i += 2;
-        } else if (rawInput[i] === "\n") {
-          out += "\n";
-          i += 1;
+          continue;
         }
+        if (rawInput[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      const closeIdx = rawInput.indexOf("'", i + 1);
+      if (closeIdx === -1) return false;
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < rawInput.length) {
+        if (rawInput[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (rawInput[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "^") {
+      if (rawInput[i + 1] === '"') {
+        return true;
+      }
+      if (rawInput[i + 1] === "\r" && rawInput[i + 2] === "\n") {
+        i += 3;
+      } else {
+        i += 2;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function tokenizeCmdCaretCommand(input: string): TokenizeOutcome {
+  const tokens: string[] = [];
+  let current = "";
+  let inToken = false;
+  let i = 0;
+
+  const flushToken = () => {
+    if (inToken) {
+      tokens.push(current);
+      current = "";
+      inToken = false;
+    }
+  };
+
+  while (i < input.length) {
+    const ch = input[i];
+
+    // Unquoted whitespace separates tokens
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      flushToken();
+      i += 1;
+      continue;
+    }
+
+    // Enter cmd caret-quoted segment ^" ... ^"
+    if (ch === "^" && input[i + 1] === '"') {
+      inToken = true;
+      i += 2;
+      let closed = false;
+
+      while (i < input.length) {
+        const c = input[i];
+        if (c === "^") {
+          if (input[i + 1] === '"') {
+            closed = true;
+            i += 2;
+            break;
+          }
+          if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+            i += 3;
+            if (input[i] === "\r" && input[i + 1] === "\n") {
+              current += "\n";
+              i += 2;
+            } else if (input[i] === "\n") {
+              current += "\n";
+              i += 1;
+            }
+            continue;
+          }
+          if (input[i + 1] === "\n") {
+            i += 2;
+            if (input[i] === "\r" && input[i + 1] === "\n") {
+              current += "\n";
+              i += 2;
+            } else if (input[i] === "\n") {
+              current += "\n";
+              i += 1;
+            }
+            continue;
+          }
+          if (input[i + 1] === "\\" && input[i + 2] === "^" && input[i + 3] === '"') {
+            current += '"';
+            i += 4;
+            continue;
+          }
+          if (input[i + 1] === "\\" && input[i + 2] === "^" && input[i + 3] === "\\") {
+            if (input[i + 4] === "^" && input[i + 5] === '"') {
+              current += "\\";
+            } else {
+              current += "\\\\";
+            }
+            i += 4;
+            continue;
+          }
+          if (i + 1 < input.length) {
+            current += input[i + 1];
+            i += 2;
+            continue;
+          }
+          i += 1;
+          continue;
+        }
+
+        if (c === "\\") {
+          if (input[i + 1] === "^" && input[i + 2] === '"') {
+            current += '"';
+            i += 3;
+            continue;
+          }
+          if (input[i + 1] === '"') {
+            current += '"';
+            i += 2;
+            continue;
+          }
+          if (input[i + 1] === "^" && input[i + 2] === "\\") {
+            if (input[i + 3] === "^" && input[i + 4] === '"') {
+              current += "\\";
+              i += 3;
+            } else {
+              current += "\\\\";
+              i += 3;
+            }
+            continue;
+          }
+          if (input[i + 1] === "\\") {
+            current += "\\";
+            i += 2;
+            continue;
+          }
+          if (i + 1 < input.length) {
+            current += `\\${input[i + 1]}`;
+            i += 2;
+          } else {
+            current += "\\";
+            i += 1;
+          }
+          continue;
+        }
+
+        current += c;
+        i += 1;
+      }
+
+      if (!closed) {
+        return { ok: false, error: 'Незакрытая двойная кавычка ^"..."^"' };
+      }
+      continue;
+    }
+
+    // Outside quotes: cmd line continuation ^\r\n / ^\n or ^<char> escape
+    if (ch === "^") {
+      if (input[i + 1] === "\r" && input[i + 2] === "\n") {
+        i += 3;
         continue;
       }
-      if (i + 1 < rawInput.length) {
-        out += rawInput[i + 1];
+      if (input[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (i + 1 < input.length) {
+        current += input[i + 1];
+        inToken = true;
         i += 2;
         continue;
       }
@@ -183,11 +370,61 @@ function preprocessCmdCaretEscapes(rawInput: string): string {
       continue;
     }
 
-    out += ch;
+    // Regular single-quoted segment (preserved verbatim)
+    if (ch === "'") {
+      const closeIdx = input.indexOf("'", i + 1);
+      if (closeIdx === -1) {
+        return { ok: false, error: "Незакрытая одинарная кавычка '...'" };
+      }
+      current += input.slice(i + 1, closeIdx);
+      inToken = true;
+      i = closeIdx + 1;
+      continue;
+    }
+
+    // Regular double-quoted segment (preserves `^` inside quotes)
+    if (ch === '"') {
+      let j = i + 1;
+      let closed = false;
+      while (j < input.length) {
+        const c = input[j];
+        if (c === "\\") {
+          const next = input[j + 1];
+          if (next === undefined) {
+            return { ok: false, error: 'Незакрытая двойная кавычка "..."' };
+          }
+          if (next === '"' || next === "\\" || next === "$" || next === "`") {
+            current += next;
+            j += 2;
+          } else {
+            current += `\\${next}`;
+            j += 2;
+          }
+          continue;
+        }
+        if (c === '"') {
+          closed = true;
+          j += 1;
+          break;
+        }
+        current += c;
+        j += 1;
+      }
+      if (!closed) {
+        return { ok: false, error: 'Незакрытая двойная кавычка "..."' };
+      }
+      inToken = true;
+      i = j;
+      continue;
+    }
+
+    current += ch;
+    inToken = true;
     i += 1;
   }
 
-  return out;
+  flushToken();
+  return { ok: true, tokens };
 }
 
 function isHexDigit(ch: string | undefined): boolean {
@@ -361,9 +598,10 @@ function readAnsiCQuoted(
  * PowerShell (`` ` ``) line continuations, `'...'`, `"..."`, and ANSI-C `$'...'` quotes.
  */
 export function tokenizeShellCommand(rawInput: string): TokenizeOutcome {
-  const input = /(?:^|[\s=])\^"/.test(rawInput)
-    ? preprocessCmdCaretEscapes(rawInput)
-    : rawInput;
+  if (hasUnquotedCmdCaretQuotes(rawInput)) {
+    return tokenizeCmdCaretCommand(rawInput);
+  }
+  const input = rawInput;
 
   const tokens: string[] = [];
   let current = "";
@@ -409,6 +647,12 @@ export function tokenizeShellCommand(rawInput: string): TokenizeOutcome {
         continue;
       }
       if (input[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (i + 1 < input.length && CMD_UNQUOTED_META_CHARS.has(input[i + 1])) {
+        current += input[i + 1];
+        inToken = true;
         i += 2;
         continue;
       }
@@ -592,7 +836,8 @@ export function parseCurlCommand(rawInput: string): ParseCurlOutcome {
   let implicitHead = false;
   let forceGetQuery = false;
   let url = "";
-  let followRedirects = true;
+  let followRedirects = false;
+  let maxRedirsZero = false;
   const headers: HeaderPair[] = [];
   const dataParts: string[] = [];
   const jsonParts: string[] = [];
@@ -722,6 +967,7 @@ export function parseCurlCommand(rawInput: string): ParseCurlOutcome {
       case "max-redirs": {
         const parsedRedirs = Number(value);
         if (parsedRedirs === 0) {
+          maxRedirsZero = true;
           followRedirects = false;
         }
         break;
@@ -778,6 +1024,11 @@ export function parseCurlCommand(rawInput: string): ParseCurlOutcome {
       }
       if (flagName === "location" || flagName === "location-trusted") {
         followRedirects = true;
+        i += 1;
+        continue;
+      }
+      if (flagName === "no-location") {
+        followRedirects = false;
         i += 1;
         continue;
       }
@@ -917,7 +1168,7 @@ export function parseCurlCommand(rawInput: string): ParseCurlOutcome {
         url,
         headers,
         body,
-        followRedirects,
+        followRedirects: followRedirects && !maxRedirsZero,
       },
       warnings,
     },
