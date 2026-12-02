@@ -181,9 +181,7 @@ pub fn run() {
         ) {
             if let Some(state) = app_handle.try_state::<AppState>() {
                 state.controller.shutdown_sync();
-                if matches!(event, tauri::RunEvent::Exit)
-                    && state.controller.context.store.clear_db_on_exit()
-                {
+                if matches!(event, tauri::RunEvent::Exit) {
                     let drop_enabled = state
                         .controller
                         .context

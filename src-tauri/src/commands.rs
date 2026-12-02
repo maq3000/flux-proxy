@@ -146,14 +146,12 @@ pub async fn get_session_detail(
     id: u64,
     state: State<'_, AppState>,
 ) -> Result<Option<SessionDetail>, ProxyError> {
-    let store = state.controller.context.store.clone();
-    run_blocking("Get session detail", move || store.get(id)).await
+    Ok(state.controller.context.store.get_async(id).await)
 }
 
 #[tauri::command]
 pub async fn clear_sessions(state: State<'_, AppState>) -> Result<(), ProxyError> {
-    let store = state.controller.context.store.clone();
-    run_blocking("Clear sessions", move || store.clear()).await?;
+    state.controller.context.clear_sessions().await;
     state.controller.context.emit_storage_stats_changed();
     Ok(())
 }
@@ -163,8 +161,7 @@ pub async fn delete_sessions(
     ids: Vec<u64>,
     state: State<'_, AppState>,
 ) -> Result<usize, ProxyError> {
-    let store = state.controller.context.store.clone();
-    let removed = run_blocking("Delete sessions", move || store.remove_many(&ids)).await?;
+    let removed = state.controller.context.delete_sessions(&ids).await;
     state.controller.context.emit_storage_stats_changed();
     Ok(removed)
 }
@@ -430,11 +427,12 @@ pub async fn set_session_retention_limit(
     limit: Option<usize>,
     state: State<'_, AppState>,
 ) -> Result<(), ProxyError> {
-    let store = state.controller.context.store.clone();
-    run_blocking("Set session retention limit", move || {
-        store.set_retention_limit(limit)
-    })
-    .await??;
+    state
+        .controller
+        .context
+        .store
+        .set_retention_limit_async(limit)
+        .await?;
     state.controller.context.emit_storage_stats_changed();
     Ok(())
 }
@@ -457,28 +455,39 @@ pub async fn set_drop_non_matching(
 pub async fn get_memory_storage_stats(
     state: State<'_, AppState>,
 ) -> Result<StorageStats, ProxyError> {
-    let store = state.controller.context.store.clone();
     let drop_enabled = state
         .controller
         .context
         .filters
         .is_drop_non_matching_enabled();
-    run_blocking("Get storage stats", move || store.storage_stats(drop_enabled)).await
+    Ok(state
+        .controller
+        .context
+        .store
+        .storage_stats_async(drop_enabled)
+        .await)
 }
 
 #[tauri::command]
 pub async fn clear_sqlite_database(
     state: State<'_, AppState>,
 ) -> Result<StorageStats, ProxyError> {
-    let store = state.controller.context.store.clone();
     let drop_enabled = state
         .controller
         .context
         .filters
         .is_drop_non_matching_enabled();
-    let stats = tokio::task::spawn_blocking(move || store.clear_sqlite_archive(drop_enabled))
-        .await
-        .map_err(|e| ProxyError::Custom(format!("Clear SQLite task join error: {e}")))??;
+    let active_bp_keys = state
+        .controller
+        .context
+        .breakpoints
+        .active_offloaded_keys();
+    let stats = state
+        .controller
+        .context
+        .store
+        .clear_sqlite_archive_with_active_breakpoints_async(drop_enabled, &active_bp_keys)
+        .await?;
     state.controller.context.emit_storage_stats_changed();
     Ok(stats)
 }
@@ -506,11 +515,12 @@ pub async fn load_session_body(
     is_response: bool,
     state: State<'_, AppState>,
 ) -> Result<LoadedSessionBody, ProxyError> {
-    let store = state.controller.context.store.clone();
-    run_blocking("Load session body", move || {
-        store.load_session_body(id, is_response)
-    })
-    .await?
+    state
+        .controller
+        .context
+        .store
+        .load_session_body_async(id, is_response)
+        .await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

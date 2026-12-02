@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
@@ -210,17 +211,13 @@ impl BreakpointEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_stage_body(
-        store: Option<&Arc<TrafficStore>>,
-        session_id: u64,
-        is_response: bool,
+    fn prepare_stage_body_bytes(
         raw: Option<&[u8]>,
         body_base64: &mut String,
         body_text: &mut Option<String>,
         body_offloaded: &mut bool,
         body_size: &mut usize,
-        offloaded_keys: &mut Vec<(u64, bool)>,
-    ) {
+    ) -> Option<Vec<u8>> {
         let decoded_owned: Option<Vec<u8>> = if raw.is_some() {
             None
         } else if !body_base64.is_empty() {
@@ -239,29 +236,7 @@ impl BreakpointEngine {
 
         *body_size = effective_bytes.len();
         if effective_bytes.len() > BREAKPOINT_INLINE_BODY_LIMIT_BYTES {
-            let offloaded_ok = store
-                .map(|st| {
-                    st.save_breakpoint_offloaded_body(
-                        session_id,
-                        is_response,
-                        effective_bytes.to_vec(),
-                    )
-                    .is_ok()
-                })
-                .unwrap_or(false);
-
-            if offloaded_ok {
-                *body_offloaded = true;
-                body_base64.clear();
-                *body_text = None;
-                offloaded_keys.push((session_id, is_response));
-            } else {
-                *body_offloaded = false;
-                let clipped =
-                    &effective_bytes[..effective_bytes.len().min(BREAKPOINT_INLINE_BODY_LIMIT_BYTES)];
-                *body_base64 = base64::engine::general_purpose::STANDARD.encode(clipped);
-                *body_text = truncate_utf8_prefix(clipped);
-            }
+            Some(effective_bytes.to_vec())
         } else {
             *body_offloaded = false;
             if let Some(slice) = raw {
@@ -273,6 +248,117 @@ impl BreakpointEngine {
                     *body_text = std::str::from_utf8(slice).ok().map(str::to_owned);
                 }
             }
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_stage_body_offload(
+        session_id: u64,
+        is_response: bool,
+        offload_bytes: &[u8],
+        offloaded_ok: bool,
+        body_base64: &mut String,
+        body_text: &mut Option<String>,
+        body_offloaded: &mut bool,
+        offloaded_keys: &mut Vec<(u64, bool)>,
+    ) {
+        if offloaded_ok {
+            *body_offloaded = true;
+            body_base64.clear();
+            *body_text = None;
+            offloaded_keys.push((session_id, is_response));
+        } else {
+            *body_offloaded = false;
+            let clipped =
+                &offload_bytes[..offload_bytes.len().min(BREAKPOINT_INLINE_BODY_LIMIT_BYTES)];
+            *body_base64 = base64::engine::general_purpose::STANDARD.encode(clipped);
+            *body_text = truncate_utf8_prefix(clipped);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_stage_body(
+        store: Option<&Arc<TrafficStore>>,
+        session_id: u64,
+        is_response: bool,
+        raw: Option<&[u8]>,
+        body_base64: &mut String,
+        body_text: &mut Option<String>,
+        body_offloaded: &mut bool,
+        body_size: &mut usize,
+        offloaded_keys: &mut Vec<(u64, bool)>,
+    ) {
+        if let Some(offload_bytes) = Self::prepare_stage_body_bytes(
+            raw,
+            body_base64,
+            body_text,
+            body_offloaded,
+            body_size,
+        ) {
+            let offloaded_ok = store
+                .map(|st| {
+                    st.save_breakpoint_offloaded_body(
+                        session_id,
+                        is_response,
+                        offload_bytes.clone(),
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false);
+            Self::finalize_stage_body_offload(
+                session_id,
+                is_response,
+                &offload_bytes,
+                offloaded_ok,
+                body_base64,
+                body_text,
+                body_offloaded,
+                offloaded_keys,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_stage_body_async(
+        store: Option<&Arc<TrafficStore>>,
+        session_id: u64,
+        is_response: bool,
+        raw: Option<&[u8]>,
+        body_base64: &mut String,
+        body_text: &mut Option<String>,
+        body_offloaded: &mut bool,
+        body_size: &mut usize,
+        offloaded_keys: &mut Vec<(u64, bool)>,
+    ) {
+        if let Some(offload_bytes) = Self::prepare_stage_body_bytes(
+            raw,
+            body_base64,
+            body_text,
+            body_offloaded,
+            body_size,
+        ) {
+            let offloaded_ok = if let Some(st) = store {
+                st.save_breakpoint_offloaded_body_async(
+                    session_id,
+                    is_response,
+                    offload_bytes.clone(),
+                )
+                .await
+                .is_ok()
+            } else {
+                false
+            };
+            Self::finalize_stage_body_offload(
+                session_id,
+                is_response,
+                &offload_bytes,
+                offloaded_ok,
+                body_base64,
+                body_text,
+                body_offloaded,
+                offloaded_keys,
+            );
         }
     }
 
@@ -322,6 +408,44 @@ impl BreakpointEngine {
         self.park_with_bodies(item, None, None)
     }
 
+    fn park_finalize_and_insert(
+        &self,
+        mut item: PausedBreakpointItem,
+        timeout_secs: u64,
+        offloaded_keys: Vec<(u64, bool)>,
+    ) -> (oneshot::Receiver<BreakpointResolution>, u64) {
+        match item.stage {
+            BreakpointStage::Request | BreakpointStage::Both => {
+                item.body_offloaded = item.request_body_offloaded;
+                item.body_size = item.request_body_size;
+            }
+            BreakpointStage::Response => {
+                item.body_offloaded = item.response_body_offloaded;
+                item.body_size = item.response_body_size;
+            }
+        }
+
+        let (tx, rx) = oneshot::channel();
+        let bp_id = item.breakpoint_id.clone();
+        self.pending.insert(
+            bp_id,
+            PendingBreakpoint {
+                item,
+                offloaded_keys,
+                tx,
+            },
+        );
+        self.emit_snapshot();
+        (rx, timeout_secs)
+    }
+
+    fn current_timeout_secs(&self) -> u64 {
+        self.state
+            .read()
+            .map(|g| g.config.timeout_secs.clamp(5, 600))
+            .unwrap_or(120)
+    }
+
     /// Registers a paused request/response with optional raw byte buffers so payloads exceeding
     /// `BREAKPOINT_INLINE_BODY_LIMIT_BYTES` (256 KiB) are offloaded into `offloaded_bodies` instead
     /// of inflating `PausedBreakpointItem` snapshots and IPC broadcasts.
@@ -331,11 +455,7 @@ impl BreakpointEngine {
         raw_req_bytes: Option<&[u8]>,
         raw_resp_bytes: Option<&[u8]>,
     ) -> (oneshot::Receiver<BreakpointResolution>, u64) {
-        let timeout_secs = self
-            .state
-            .read()
-            .map(|g| g.config.timeout_secs.clamp(5, 600))
-            .unwrap_or(120);
+        let timeout_secs = self.current_timeout_secs();
         item.timeout_secs = timeout_secs;
 
         let mut offloaded_keys = Vec::new();
@@ -362,29 +482,45 @@ impl BreakpointEngine {
             &mut offloaded_keys,
         );
 
-        match item.stage {
-            BreakpointStage::Request | BreakpointStage::Both => {
-                item.body_offloaded = item.request_body_offloaded;
-                item.body_size = item.request_body_size;
-            }
-            BreakpointStage::Response => {
-                item.body_offloaded = item.response_body_offloaded;
-                item.body_size = item.response_body_size;
-            }
-        }
+        self.park_finalize_and_insert(item, timeout_secs, offloaded_keys)
+    }
 
-        let (tx, rx) = oneshot::channel();
-        let bp_id = item.breakpoint_id.clone();
-        self.pending.insert(
-            bp_id,
-            PendingBreakpoint {
-                item,
-                offloaded_keys,
-                tx,
-            },
-        );
-        self.emit_snapshot();
-        (rx, timeout_secs)
+    pub async fn park_with_bodies_async(
+        &self,
+        mut item: PausedBreakpointItem,
+        raw_req_bytes: Option<&[u8]>,
+        raw_resp_bytes: Option<&[u8]>,
+    ) -> (oneshot::Receiver<BreakpointResolution>, u64) {
+        let timeout_secs = self.current_timeout_secs();
+        item.timeout_secs = timeout_secs;
+
+        let mut offloaded_keys = Vec::new();
+        Self::prepare_stage_body_async(
+            self.store.as_ref(),
+            item.session_id,
+            false,
+            raw_req_bytes,
+            &mut item.request_body_base64,
+            &mut item.request_body_text,
+            &mut item.request_body_offloaded,
+            &mut item.request_body_size,
+            &mut offloaded_keys,
+        )
+        .await;
+        Self::prepare_stage_body_async(
+            self.store.as_ref(),
+            item.session_id,
+            true,
+            raw_resp_bytes,
+            &mut item.response_body_base64,
+            &mut item.response_body_text,
+            &mut item.response_body_offloaded,
+            &mut item.response_body_size,
+            &mut offloaded_keys,
+        )
+        .await;
+
+        self.park_finalize_and_insert(item, timeout_secs, offloaded_keys)
     }
 
     /// Lazily loads a paused breakpoint's full body (hydrating from `offloaded_bodies` if > 256 KiB).
@@ -515,13 +651,23 @@ impl BreakpointEngine {
         }
     }
 
-    /// Cancels all parked breakpoint entries belonging to `session_id` and emits an updated
-    /// snapshot if at least one entry was removed.
-    pub fn cancel_session(&self, session_id: u64) -> usize {
+    /// Returns all `(session_id, is_response)` offloaded blob keys owned by currently paused breakpoints.
+    pub fn active_offloaded_keys(&self) -> Vec<(u64, bool)> {
+        let mut keys = Vec::new();
+        for entry in self.pending.iter() {
+            keys.extend(entry.value().offloaded_keys.iter().copied());
+        }
+        keys
+    }
+
+    fn remove_matching_pending(
+        &self,
+        mut pred: impl FnMut(&PausedBreakpointItem) -> bool,
+    ) -> usize {
         let keys: Vec<String> = self
             .pending
             .iter()
-            .filter(|entry| entry.value().item.session_id == session_id)
+            .filter(|entry| pred(&entry.value().item))
             .map(|entry| entry.key().clone())
             .collect();
         let mut count = 0usize;
@@ -539,6 +685,28 @@ impl BreakpointEngine {
         count
     }
 
+    /// Cancels all parked breakpoint entries belonging to `session_ids` (dropping their channels
+    /// without delivering a verdict) and emits an updated snapshot if at least one entry was removed.
+    pub fn cancel_sessions(&self, session_ids: &[u64]) -> usize {
+        if session_ids.is_empty() {
+            return 0;
+        }
+        let target_ids: HashSet<u64> = session_ids.iter().copied().collect();
+        self.remove_matching_pending(|item| target_ids.contains(&item.session_id))
+    }
+
+    /// Cancels all currently parked breakpoint entries (e.g. on `clear_sessions`) by dropping
+    /// their oneshot senders without sending a verdict, cleaning up their offloaded blobs.
+    pub fn cancel_all(&self) -> usize {
+        self.remove_matching_pending(|_| true)
+    }
+
+    /// Cancels all parked breakpoint entries belonging to `session_id` and emits an updated
+    /// snapshot if at least one entry was removed.
+    pub fn cancel_session(&self, session_id: u64) -> usize {
+        self.cancel_sessions(&[session_id])
+    }
+
     pub fn list_paused(&self) -> Vec<PausedBreakpointItem> {
         let mut list: Vec<PausedBreakpointItem> = self
             .pending
@@ -551,7 +719,7 @@ impl BreakpointEngine {
 
     fn emit_snapshot(&self) {
         if let Some(ref tx) = self.snapshot_tx {
-            let _ = tx.send(self.list_paused());
+            let _ = tx.emit_snapshot(|| self.list_paused());
         }
     }
 }
@@ -1042,6 +1210,106 @@ mod tests {
             store.load_breakpoint_offloaded_body(14, true).unwrap(),
             None
         );
+
+        drop(engine);
+        drop(store);
+        cleanup(&db_path);
+    }
+
+    #[tokio::test]
+    async fn conc05_cancel_sessions_and_cancel_all_clean_blobs_and_keep_snapshots_ordered() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!(
+            "fluxproxy_conc05_bp_cancel_{}_{nanos}.sqlite",
+            std::process::id()
+        ));
+        let cleanup = |p: &std::path::Path| {
+            let _ = std::fs::remove_file(p);
+            for suffix in ["-wal", "-shm"] {
+                let mut sc = p.as_os_str().to_os_string();
+                sc.push(suffix);
+                let _ = std::fs::remove_file(sc);
+            }
+        };
+        cleanup(&db_path);
+
+        let store = Arc::new(TrafficStore::new(db_path.clone()).expect("init store"));
+        let (bp_tx, mut bp_rx) = crate::proxy::ipc_channels::breakpoint_snapshot_channel();
+        let engine = BreakpointEngine::new_with_store(Some(bp_tx), Some(Arc::clone(&store)));
+
+        let heavy_req = vec![b'A'; BREAKPOINT_INLINE_BODY_LIMIT_BYTES + 1024];
+        let heavy_resp = vec![b'B'; BREAKPOINT_INLINE_BODY_LIMIT_BYTES + 2048];
+        let mk = |bp_id: &str, sid: u64| PausedBreakpointItem {
+            breakpoint_id: bp_id.into(),
+            session_id: sid,
+            stage: BreakpointStage::Response,
+            created_at: "2026-12-01T00:00:00Z".into(),
+            timeout_secs: 60,
+            scheme: "https".into(),
+            method: "POST".into(),
+            url: format!("https://example.com/{sid}"),
+            host: "example.com".into(),
+            path: format!("/{sid}"),
+            request_headers: Vec::new(),
+            request_body_base64: String::new(),
+            request_body_text: None,
+            request_body_offloaded: false,
+            request_body_size: 0,
+            response_status: Some(200),
+            response_headers: Vec::new(),
+            response_body_base64: String::new(),
+            response_body_text: None,
+            response_body_offloaded: false,
+            response_body_size: 0,
+            body_offloaded: false,
+            body_size: 0,
+            process_name: None,
+            process_pid: None,
+        };
+
+        let (rx1, _) = engine
+            .park_with_bodies_async(mk("bp-s1", 101), Some(&heavy_req), Some(&heavy_resp))
+            .await;
+        let (rx2, _) = engine
+            .park_with_bodies_async(mk("bp-s2", 102), Some(&heavy_req), None)
+            .await;
+        let (rx3, _) = engine
+            .park_with_bodies_async(mk("bp-s3", 103), None, Some(&heavy_resp))
+            .await;
+        assert_eq!(engine.active_offloaded_keys().len(), 4);
+
+        // cancel_sessions(&[101]) removes only session 101, drops its oneshot, and updates snapshot
+        assert_eq!(engine.cancel_session(101), 1);
+        assert!(rx1.await.is_err());
+        let snap_after_del = bp_rx.recv().await.unwrap();
+        let remaining_bp_sids: Vec<u64> = snap_after_del.iter().map(|i| i.session_id).collect();
+        assert_eq!(remaining_bp_sids, vec![102, 103]);
+
+        // cancel_all clears all remaining breakpoints & updates snapshot to empty
+        assert_eq!(engine.cancel_all(), 2);
+        assert!(rx2.await.is_err());
+        assert!(rx3.await.is_err());
+        let final_snap = bp_rx.recv().await.unwrap();
+        assert!(final_snap.is_empty());
+        assert!(engine.active_offloaded_keys().is_empty());
+
+        store.flush_sqlite_async().await.unwrap();
+        let store_check = Arc::clone(&store);
+        tokio::task::spawn_blocking(move || {
+            for (sid, is_resp) in [(101, false), (101, true), (102, false), (103, true)] {
+                assert_eq!(
+                    store_check
+                        .load_breakpoint_offloaded_body(sid, is_resp)
+                        .unwrap(),
+                    None
+                );
+            }
+        })
+        .await
+        .unwrap();
 
         drop(engine);
         drop(store);

@@ -126,7 +126,8 @@ pub(super) async fn handle_outer_proxy_request(
                     StatusCode::SERVICE_UNAVAILABLE,
                     None,
                     "Network Offline (Bandwidth Throttling: Offline)".to_string(),
-                );
+                )
+                .await;
             }
 
             if let ConnectTunnelDecision::Passthrough(reason) =
@@ -171,7 +172,8 @@ pub(super) async fn handle_outer_proxy_request(
                                 "Forbidden: remote LAN clients cannot open CONNECT tunnels via HOSTS Remapping to loopback or unspecified host '{target_host}'"
                             ),
                             Some(FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET),
-                        );
+                        )
+                        .await;
                     }
                     (
                         target_host.clone(),
@@ -202,7 +204,8 @@ pub(super) async fn handle_outer_proxy_request(
                     StatusCode::SERVICE_UNAVAILABLE,
                     remapped_to,
                     err.to_string(),
-                );
+                )
+                .await;
             }
 
             let active_upstream_proxy = ctx.upstream_proxy.resolve_for_target(
@@ -256,7 +259,8 @@ pub(super) async fn handle_outer_proxy_request(
                         remapped_to,
                         err_msg,
                         Some(FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET),
-                    );
+                    )
+                    .await;
                 }
                 let tunnel_res = match connect_tunnel_via_upstream_with_tls(
                     &proxy_cfg,
@@ -296,7 +300,8 @@ pub(super) async fn handle_outer_proxy_request(
                                 "TLS Passthrough upstream proxy connect failed for {connect_host}:{connect_port}: {err_msg}"
                             ),
                             Some(proxy_err_code),
-                        );
+                        )
+                        .await;
                     }
                 };
                 let proto_label = match proxy_cfg.protocol {
@@ -345,7 +350,8 @@ pub(super) async fn handle_outer_proxy_request(
                                     connect_timeout.as_secs()
                                 ),
                                 Some(super::FLUXPROXY_ERR_UPSTREAM_CONNECT_TIMEOUT),
-                            );
+                            )
+                            .await;
                         }
                         let dns_start = Instant::now();
                         match tokio::time::timeout(
@@ -378,7 +384,8 @@ pub(super) async fn handle_outer_proxy_request(
                                         "TLS Passthrough DNS lookup failed for {connect_host}:{connect_port}: {err}"
                                     ),
                                     Some(super::FLUXPROXY_ERR_UPSTREAM_CONNECT_ERROR),
-                                );
+                                )
+                                .await;
                             }
                             Err(_) => {
                                 return super::record_and_return_error_with_opts_and_code(
@@ -404,7 +411,8 @@ pub(super) async fn handle_outer_proxy_request(
                                         connect_timeout.as_secs()
                                     ),
                                     Some(super::FLUXPROXY_ERR_UPSTREAM_CONNECT_TIMEOUT),
-                                );
+                                )
+                                .await;
                             }
                         }
                     };
@@ -434,7 +442,8 @@ pub(super) async fn handle_outer_proxy_request(
                         remapped_to,
                         err_msg,
                         Some(FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET),
-                    );
+                    )
+                    .await;
                 }
 
                 let tcp_start = Instant::now();
@@ -499,7 +508,8 @@ pub(super) async fn handle_outer_proxy_request(
                                 "TLS Passthrough TCP connect failed for {connect_host}:{connect_port}: {err_detail}"
                             ),
                             Some(proxy_err_code),
-                        );
+                        )
+                        .await;
                     }
                 };
                 (
@@ -677,7 +687,7 @@ pub(super) async fn handle_outer_proxy_request(
             };
 
             if !client_conn.is_capture_suppressed() {
-                record_completed_session(&ctx, detail, None, None);
+                record_completed_session(&ctx, detail, None, None).await;
             }
 
             let tunnel_lifecycle = client_conn.lifecycle.clone();

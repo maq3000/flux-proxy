@@ -2469,3 +2469,365 @@ async fn bug03_set_bind_configuration_rollback_uses_drain_fallback_and_recovers_
     let _ = up_srv_task.await;
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn conc05_clear_and_delete_sessions_cancel_paused_breakpoints_and_clean_blobs() {
+    let big_resp_len = crate::proxy::breakpoints::BREAKPOINT_INLINE_BODY_LIMIT_BYTES + 4096;
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = up_listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    if req.uri().path() == "/bp-resp-clear" {
+                        let body = Bytes::from(vec![b'R'; big_resp_len]);
+                        return Ok::<_, Infallible>(Response::new(Full::new(body)));
+                    }
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, store, tmp_dir) =
+        make_stage44_controller("conc05_delete_clear_bp");
+    controller.context.breakpoints.update_config(BreakpointConfig {
+        break_before_request: false,
+        break_after_response: false,
+        timeout_secs: 30,
+        rules: vec![
+            crate::models::BreakpointRule {
+                id: "bp-req-del".into(),
+                enabled: true,
+                name: "Req Delete".into(),
+                stage: BreakpointStage::Request,
+                url_pattern: "/bp-req-del".into(),
+                method_filter: None,
+            },
+            crate::models::BreakpointRule {
+                id: "bp-resp-clear".into(),
+                enabled: true,
+                name: "Resp Clear".into(),
+                stage: BreakpointStage::Response,
+                url_pattern: "/bp-resp-clear".into(),
+                method_filter: None,
+            },
+        ],
+    });
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+
+    // 1. Delete session while paused at Request Live Breakpoint with offloaded >256KiB body
+    let heavy_req_len = crate::proxy::breakpoints::BREAKPOINT_INLINE_BODY_LIMIT_BYTES + 4096;
+    let heavy_req_body = "X".repeat(heavy_req_len);
+    let port = status.port;
+    let req1_task = tokio::spawn(async move {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req_str = format!(
+            "POST http://{up_addr}/bp-req-del HTTP/1.1\r\nHost: {up_addr}\r\nContent-Length: {heavy_req_len}\r\nConnection: close\r\n\r\n{heavy_req_body}"
+        );
+        sock.write_all(req_str.as_bytes()).await.unwrap();
+        let (head, _body) = read_raw_http_head_and_body(&mut sock).await;
+        String::from_utf8_lossy(&head).into_owned()
+    });
+
+    let mut paused_sid1 = None;
+    for _ in 0..100 {
+        let paused = controller.context.breakpoints.list_paused();
+        if let Some(item) = paused.into_iter().find(|i| i.stage == BreakpointStage::Request) {
+            paused_sid1 = Some(item.session_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let sid1 = paused_sid1.expect("request should pause at Live Breakpoint");
+    assert!(controller.context.breakpoints.active_offloaded_keys().contains(&(sid1, false)));
+
+    let removed = controller.context.delete_sessions(&[sid1]).await;
+    assert_eq!(removed, 1);
+
+    let head1 = tokio::time::timeout(Duration::from_secs(2), req1_task)
+        .await
+        .expect("deleted paused request must unwind immediately")
+        .unwrap();
+    assert!(head1.starts_with("HTTP/1.1 502"), "got: {head1}");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        store.get_async(sid1).await.is_none(),
+        "deleted paused request session must NOT be resurrected in TrafficStore"
+    );
+    assert!(controller.context.breakpoints.list_paused().is_empty());
+
+    // 2. Clear sessions while paused at Response Live Breakpoint with offloaded >256KiB body
+    let req2_task = tokio::spawn(async move {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req_str = format!(
+            "GET http://{up_addr}/bp-resp-clear HTTP/1.1\r\nHost: {up_addr}\r\nConnection: close\r\n\r\n"
+        );
+        sock.write_all(req_str.as_bytes()).await.unwrap();
+        let (head, _body) = read_raw_http_head_and_body(&mut sock).await;
+        String::from_utf8_lossy(&head).into_owned()
+    });
+
+    let mut paused_sid2 = None;
+    for _ in 0..100 {
+        let paused = controller.context.breakpoints.list_paused();
+        if let Some(item) = paused.into_iter().find(|i| i.stage == BreakpointStage::Response) {
+            paused_sid2 = Some(item.session_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let sid2 = paused_sid2.expect("response should pause at Live Breakpoint");
+    assert!(controller.context.breakpoints.active_offloaded_keys().contains(&(sid2, true)));
+
+    controller.context.clear_sessions().await;
+
+    let head2 = tokio::time::timeout(Duration::from_secs(2), req2_task)
+        .await
+        .expect("cleared paused response must unwind immediately")
+        .unwrap();
+    assert!(head2.starts_with("HTTP/1.1 502"), "got: {head2}");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(store.len(), 0);
+    assert!(
+        store.get_async(sid2).await.is_none(),
+        "cleared paused response session must NOT be resurrected in TrafficStore"
+    );
+    assert!(controller.context.breakpoints.list_paused().is_empty());
+
+    store.flush_sqlite_async().await.unwrap();
+    let store_chk = Arc::clone(&store);
+    tokio::task::spawn_blocking(move || {
+        assert_eq!(
+            store_chk.load_breakpoint_offloaded_body(sid1, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            store_chk.load_breakpoint_offloaded_body(sid2, true).unwrap(),
+            None
+        );
+    })
+    .await
+    .unwrap();
+
+    controller.shutdown_sync();
+    up_task.abort();
+    let _ = up_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn make_conc_test_detail(
+    sid: u64,
+    status: u16,
+    host: &str,
+    path: String,
+    url: String,
+    body_size: usize,
+) -> crate::models::SessionDetail {
+    crate::models::SessionDetail {
+        summary: crate::models::SessionSummary {
+            id: sid,
+            status,
+            protocol: "HTTP/1.1".into(),
+            scheme: "http".into(),
+            method: "GET".into(),
+            host: host.to_string(),
+            path,
+            url,
+            content_type: "application/octet-stream".into(),
+            body_size,
+            duration_ms: 5,
+            timestamp: "2026-12-01T00:00:00Z".into(),
+            is_mocked: false,
+            matched_rule_id: None,
+            error: None,
+            process_name: None,
+            process_pid: None,
+            tls_bypassed: false,
+            headers_mutated: false,
+            breakpoint_paused: None,
+            breakpoint_modified: false,
+            comment: None,
+            marked_color: None,
+            client_ip: Some("127.0.0.1".into()),
+            remapped_to: None,
+            ttfb_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            tls_ms: None,
+            receive_ms: None,
+            request_size: None,
+            wire_body_size: None,
+            server_ip: None,
+            server_conn_reused: None,
+            ws_open: None,
+        },
+        request_headers: Vec::new(),
+        response_headers: Vec::new(),
+        request_body_base64: String::new(),
+        response_body_base64: String::new(),
+        request_body_text: None,
+        response_body_text: None,
+        tls_version: None,
+        client_addr: "127.0.0.1:1".into(),
+        websocket_frames: Vec::new(),
+        sse_events: Vec::new(),
+        body_offloaded: false,
+        request_body_offloaded: false,
+        timings: None,
+        transfer_stats: None,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conc02_proxy_requests_remain_responsive_during_sqlite_vacuum() {
+    let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = up_listener.local_addr().unwrap();
+    let up_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = up_listener.accept().await {
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"responsive"))))
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let (controller, _rules, _filters, store, tmp_dir) =
+        make_stage44_controller("conc02_vacuum_responsive");
+    store.set_retention_limit_async(Some(2)).await.unwrap();
+
+    let big_body = vec![b'V'; BODY_OFFLOAD_THRESHOLD_BYTES + 2048];
+    let host_str = up_addr.to_string();
+    let mut seed_ids = Vec::new();
+    for i in 0..10u64 {
+        let sid = store.allocate_id();
+        seed_ids.push(sid);
+        let detail = make_conc_test_detail(
+            sid,
+            200,
+            &host_str,
+            format!("/seed/{i}"),
+            format!("http://{up_addr}/seed/{i}"),
+            big_body.len(),
+        );
+        store
+            .insert_with_bodies_async(detail, None, Some(&big_body))
+            .await;
+    }
+    store.flush_sqlite_async().await.unwrap();
+
+    let status = controller.start("127.0.0.1".into(), 0).await.unwrap();
+    let vacuum_store = Arc::clone(&store);
+    let vacuum_task =
+        tokio::spawn(async move { vacuum_store.clear_sqlite_archive_async(false).await.unwrap() });
+
+    for i in 0..4 {
+        let mut sock = TcpStream::connect(("127.0.0.1", status.port)).await.unwrap();
+        sock.write_all(
+            format!("GET http://{up_addr}/live/{i} HTTP/1.1\r\nHost: {up_addr}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let (_head, body) = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_raw_http_head_and_body(&mut sock),
+        )
+        .await
+        .expect("proxy HTTP request must not block on SQLite VACUUM");
+        assert_eq!(body, b"responsive");
+    }
+
+    let after_stats = vacuum_task.await.unwrap();
+    assert!(
+        after_stats.archived_sessions <= 4,
+        "seeded archive (8 rows) must be purged even if concurrent live requests evict <= 4 new rows; got {}",
+        after_stats.archived_sessions
+    );
+    for evicted_seed_id in &seed_ids[..8] {
+        assert!(
+            store.get_async(*evicted_seed_id).await.is_none(),
+            "archived seed session #{evicted_seed_id} must be purged by VACUUM"
+        );
+    }
+
+    controller.shutdown_sync();
+    up_task.abort();
+    let _ = up_task.await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn conc04_exit_shutdown_fence_blocks_late_detached_writes() {
+    let (controller, _rules, _filters, store, tmp_dir) =
+        make_stage44_controller("conc04_exit_write_fence");
+    store.set_retention_limit_async(Some(2)).await.unwrap();
+
+    let mk_detail = |sid: u64, status: u16| {
+        make_conc_test_detail(
+            sid,
+            status,
+            "example.com",
+            format!("/s/{sid}"),
+            format!("http://example.com/s/{sid}"),
+            4,
+        )
+    };
+
+    for _ in 0..5 {
+        let sid = store.allocate_id();
+        store
+            .insert_with_bodies_async(mk_detail(sid, 200), None, None)
+            .await;
+    }
+    let in_flight_sid = store.allocate_id();
+    store
+        .insert_with_bodies_async(mk_detail(in_flight_sid, 0), None, None)
+        .await;
+    let late_guard = InFlightSessionGuard::new_composer(
+        Arc::clone(&controller.context),
+        in_flight_sid,
+        Instant::now(),
+    );
+
+    // Trigger exit flush + write-fence (clear_db_on_exit == false) without manual flush_sqlite
+    controller.shutdown_sync();
+    assert!(store.purge_on_exit_once(false));
+    assert!(!store.purge_on_exit_once(false));
+    assert!(store.is_shutting_down());
+
+    // Dropping an armed InFlightSessionGuard and calling insert_async after shutdown must be fenced
+    drop(late_guard);
+    let late_sid = store.allocate_id();
+    store
+        .insert_with_bodies_async(mk_detail(late_sid, 200), None, None)
+        .await;
+    controller.context.emit_storage_stats_changed();
+
+    let in_flight_after = store.get_in_ram(in_flight_sid);
+    assert!(
+        in_flight_after.is_some_and(|d| d.summary.status == 0),
+        "InFlightSessionGuard::drop must short-circuit once exit write-fence is engaged"
+    );
+    assert!(store.get_in_ram(late_sid).is_none());
+
+    let db_path = tmp_dir.join("sessions.sqlite");
+    drop(controller);
+    drop(store);
+
+    let reopened = TrafficStore::new(db_path).expect("reopen SQLite after exit flush");
+    assert_eq!(reopened.storage_stats_async(false).await.archived_sessions, 4);
+    assert!(reopened.get_async(late_sid).await.is_none());
+    drop(reopened);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

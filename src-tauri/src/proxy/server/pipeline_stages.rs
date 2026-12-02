@@ -54,7 +54,7 @@ pub(super) fn encode_inline_or_offload(raw: &[u8]) -> (String, Option<String>, b
     }
 }
 
-pub(super) fn record_completed_session(
+pub(super) async fn record_completed_session(
     ctx: &SharedProxyContext,
     mut detail: SessionDetail,
     raw_req_body: Option<&[u8]>,
@@ -72,7 +72,7 @@ pub(super) fn record_completed_session(
 
     if !evaluate_should_store_session(ctx, &detail.summary) {
         if existing.is_some() {
-            ctx.store.remove_many(&[detail.summary.id]);
+            ctx.store.remove_many_async(&[detail.summary.id]).await;
             let _ = ctx.removed_tx.send(vec![detail.summary.id]);
         }
         ctx.store.increment_dropped_sessions();
@@ -82,12 +82,13 @@ pub(super) fn record_completed_session(
 
     let summary = detail.summary.clone();
     ctx.store
-        .insert_with_bodies(detail, raw_req_body, raw_resp_body);
+        .insert_with_bodies_async(detail, raw_req_body, raw_resp_body)
+        .await;
     let _ = ctx.event_tx.send(summary);
     true
 }
 
-pub(super) fn record_completed_session_with_epoch(
+pub(super) async fn record_completed_session_with_epoch(
     ctx: &SharedProxyContext,
     mut detail: SessionDetail,
     raw_req_body: Option<&[u8]>,
@@ -105,7 +106,7 @@ pub(super) fn record_completed_session_with_epoch(
 
     if !evaluate_should_store_session(ctx, &detail.summary) {
         if existing.is_some() {
-            ctx.store.remove_many(&[detail.summary.id]);
+            ctx.store.remove_many_async(&[detail.summary.id]).await;
             let _ = ctx.removed_tx.send(vec![detail.summary.id]);
         }
         ctx.store.increment_dropped_sessions();
@@ -114,16 +115,17 @@ pub(super) fn record_completed_session_with_epoch(
     }
 
     let summary = detail.summary.clone();
-    let (recorded, epoch) =
-        ctx.store
-            .insert_with_bodies_and_epoch(detail, raw_req_body, raw_resp_body);
+    let (recorded, epoch) = ctx
+        .store
+        .insert_with_bodies_and_epoch_async(detail, raw_req_body, raw_resp_body)
+        .await;
     if recorded {
         let _ = ctx.event_tx.send(summary);
     }
     (recorded, epoch)
 }
 
-pub(super) fn record_completed_streaming_session(
+pub(super) async fn record_completed_streaming_session(
     ctx: &SharedProxyContext,
     mut detail: SessionDetail,
     raw_req_body: Option<&[u8]>,
@@ -142,7 +144,7 @@ pub(super) fn record_completed_streaming_session(
 
     if !evaluate_should_store_session(ctx, &detail.summary) {
         if existing.is_some() {
-            ctx.store.remove_many(&[detail.summary.id]);
+            ctx.store.remove_many_async(&[detail.summary.id]).await;
             let _ = ctx.removed_tx.send(vec![detail.summary.id]);
         }
         ctx.store.increment_dropped_sessions();
@@ -151,13 +153,17 @@ pub(super) fn record_completed_streaming_session(
     }
 
     let summary = detail.summary.clone();
-    if !ctx.store.insert_with_bodies_if_epoch(
-        detail,
-        raw_req_body,
-        None,
-        expected_clear_epoch,
-        require_existing,
-    ) {
+    if !ctx
+        .store
+        .insert_with_bodies_if_epoch_async(
+            detail,
+            raw_req_body,
+            None,
+            expected_clear_epoch,
+            require_existing,
+        )
+        .await
+    {
         return false;
     }
     let _ = ctx.event_tx.send(summary);
@@ -165,7 +171,7 @@ pub(super) fn record_completed_streaming_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_in_flight_session_with_remap(
+pub(super) async fn record_in_flight_session_with_remap(
     ctx: &SharedProxyContext,
     session_id: u64,
     timestamp: String,
@@ -232,7 +238,7 @@ pub(super) fn record_in_flight_session_with_remap(
 
     if !evaluate_should_store_session(ctx, &summary) {
         if existing.is_some() {
-            ctx.store.remove_many(&[session_id]);
+            ctx.store.remove_many_async(&[session_id]).await;
             let _ = ctx.removed_tx.send(vec![session_id]);
         }
         return false;
@@ -258,13 +264,15 @@ pub(super) fn record_in_flight_session_with_remap(
         transfer_stats: None,
     };
 
-    ctx.store.insert_with_bodies(detail, Some(capped_req), None);
+    ctx.store
+        .insert_with_bodies_async(detail, Some(capped_req), None)
+        .await;
     let _ = ctx.event_tx.send(summary);
     true
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_error_session_with_telemetry(
+pub(super) async fn record_error_session_with_telemetry(
     ctx: &SharedProxyContext,
     session_id: u64,
     protocol: String,
@@ -316,11 +324,12 @@ pub(super) fn record_error_session_with_telemetry(
         transfer_stats,
         err_msg,
         None,
-    );
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_error_session_with_telemetry_and_code(
+pub(super) async fn record_error_session_with_telemetry_and_code(
     ctx: &SharedProxyContext,
     session_id: u64,
     protocol: String,
@@ -410,7 +419,7 @@ pub(super) fn record_error_session_with_telemetry_and_code(
         transfer_stats,
     };
 
-    record_completed_session(ctx, detail, Some(capped_req), None);
+    record_completed_session(ctx, detail, Some(capped_req), None).await;
 }
 
 pub(super) fn make_breakpoint_guard(
@@ -435,7 +444,7 @@ pub(super) fn make_breakpoint_guard(
                 if evaluate_should_store_session(&ctx_for_drop, &updated_summary) {
                     let _ = ctx_for_drop.event_tx.send(updated_summary);
                 } else {
-                    ctx_for_drop.store.remove_many(&[sid]);
+                    ctx_for_drop.store.remove_many_nonblocking(&[sid]);
                     let _ = ctx_for_drop.removed_tx.send(vec![sid]);
                 }
             }
@@ -444,7 +453,7 @@ pub(super) fn make_breakpoint_guard(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_and_return_error(
+pub(super) async fn record_and_return_error(
     ctx: &SharedProxyContext,
     session_id: u64,
     scheme: &str,
@@ -482,10 +491,11 @@ pub(super) fn record_and_return_error(
         None,
         err_msg,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_and_return_error_with_opts(
+pub(super) async fn record_and_return_error_with_opts(
     ctx: &SharedProxyContext,
     session_id: u64,
     scheme: &str,
@@ -526,10 +536,11 @@ pub(super) fn record_and_return_error_with_opts(
         err_msg,
         None,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_and_return_error_with_opts_and_code(
+pub(super) async fn record_and_return_error_with_opts_and_code(
     ctx: &SharedProxyContext,
     session_id: u64,
     scheme: &str,
@@ -581,7 +592,8 @@ pub(super) fn record_and_return_error_with_opts_and_code(
         None,
         &err_msg,
         proxy_error_code,
-    );
+    )
+    .await;
     plain_response_with_proxy_error(status_code, &err_msg, proxy_error_code)
 }
 
@@ -944,7 +956,7 @@ pub(super) fn build_error_timings_and_stats(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_and_return_error_with_telemetry(
+pub(super) async fn record_and_return_error_with_telemetry(
     ctx: &SharedProxyContext,
     session_id: u64,
     scheme: &str,
@@ -989,10 +1001,11 @@ pub(super) fn record_and_return_error_with_telemetry(
         err_msg,
         None,
     )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record_and_return_error_with_telemetry_and_code(
+pub(super) async fn record_and_return_error_with_telemetry_and_code(
     ctx: &SharedProxyContext,
     session_id: u64,
     scheme: &str,
@@ -1046,7 +1059,8 @@ pub(super) fn record_and_return_error_with_telemetry_and_code(
         transfer_stats,
         &err_msg,
         proxy_error_code,
-    );
+    )
+    .await;
     plain_response_with_proxy_error(status_code, &err_msg, proxy_error_code)
 }
 
@@ -1570,6 +1584,13 @@ pub(super) struct RequestBreakpointStageInput {
     pub req_mutated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RequestBreakpointOutcome {
+    Continued,
+    Aborted,
+    CancelledByDelete,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_request_breakpoint_stage(
     ctx: &Arc<SharedProxyContext>,
@@ -1582,7 +1603,7 @@ pub(super) async fn run_request_breakpoint_stage(
     req_headers: &mut Vec<HeaderPair>,
     req_body: &mut Vec<u8>,
     bp_modified: &mut bool,
-) -> Result<(), ()> {
+) -> RequestBreakpointOutcome {
     let bp_id = format!("bp-req-{}", input.session_id);
     let capped_req = &req_body[..req_body.len().min(MAX_CAPTURED_BODY_BYTES)];
     let (store_req_b64, store_req_txt, _) = encode_inline_or_offload(capped_req);
@@ -1624,60 +1645,65 @@ pub(super) async fn run_request_breakpoint_stage(
         server_conn_reused: None,
         ws_open: None,
     };
-    ctx.store.insert_with_bodies(
-        SessionDetail {
-            summary: paused_summary.clone(),
-            request_headers: req_headers.clone(),
-            response_headers: Vec::new(),
-            request_body_base64: store_req_b64,
-            response_body_base64: String::new(),
-            request_body_text: store_req_txt,
-            response_body_text: None,
-            tls_version: input.tls_version,
-            client_addr: input.client_addr,
-            websocket_frames: Vec::new(),
-            sse_events: Vec::new(),
-            body_offloaded: false,
-            request_body_offloaded: false,
-            timings: None,
-            transfer_stats: None,
-        },
-        Some(capped_req),
-        None,
-    );
+    ctx.store
+        .insert_with_bodies_async(
+            SessionDetail {
+                summary: paused_summary.clone(),
+                request_headers: req_headers.clone(),
+                response_headers: Vec::new(),
+                request_body_base64: store_req_b64,
+                response_body_base64: String::new(),
+                request_body_text: store_req_txt,
+                response_body_text: None,
+                tls_version: input.tls_version,
+                client_addr: input.client_addr,
+                websocket_frames: Vec::new(),
+                sse_events: Vec::new(),
+                body_offloaded: false,
+                request_body_offloaded: false,
+                timings: None,
+                transfer_stats: None,
+            },
+            Some(capped_req),
+            None,
+        )
+        .await;
     let _ = ctx.event_tx.send(paused_summary);
 
-    let (bp_rx, timeout_secs) = ctx.breakpoints.park_with_bodies(
-        PausedBreakpointItem {
-            breakpoint_id: bp_id.clone(),
-            session_id: input.session_id,
-            stage: BreakpointStage::Request,
-            created_at: Utc::now().to_rfc3339(),
-            timeout_secs: 120,
-            scheme: scheme_str.clone(),
-            method: method_str.clone(),
-            url: full_url.clone(),
-            host: host_header.clone(),
-            path: path_and_query.clone(),
-            request_headers: req_headers.clone(),
-            request_body_base64: String::new(),
-            request_body_text: None,
-            request_body_offloaded: false,
-            request_body_size: capped_req.len(),
-            response_status: None,
-            response_headers: Vec::new(),
-            response_body_base64: String::new(),
-            response_body_text: None,
-            response_body_offloaded: false,
-            response_body_size: 0,
-            body_offloaded: false,
-            body_size: capped_req.len(),
-            process_name: input.process_name,
-            process_pid: input.process_pid,
-        },
-        Some(capped_req),
-        None,
-    );
+    let (bp_rx, timeout_secs) = ctx
+        .breakpoints
+        .park_with_bodies_async(
+            PausedBreakpointItem {
+                breakpoint_id: bp_id.clone(),
+                session_id: input.session_id,
+                stage: BreakpointStage::Request,
+                created_at: Utc::now().to_rfc3339(),
+                timeout_secs: 120,
+                scheme: scheme_str.clone(),
+                method: method_str.clone(),
+                url: full_url.clone(),
+                host: host_header.clone(),
+                path: path_and_query.clone(),
+                request_headers: req_headers.clone(),
+                request_body_base64: String::new(),
+                request_body_text: None,
+                request_body_offloaded: false,
+                request_body_size: capped_req.len(),
+                response_status: None,
+                response_headers: Vec::new(),
+                response_body_base64: String::new(),
+                response_body_text: None,
+                response_body_offloaded: false,
+                response_body_size: 0,
+                body_offloaded: false,
+                body_size: capped_req.len(),
+                process_name: input.process_name,
+                process_pid: input.process_pid,
+            },
+            Some(capped_req),
+            None,
+        )
+        .await;
     let mut bp_guard = make_breakpoint_guard(ctx, bp_id.clone(), input.session_id, input.start);
 
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), bp_rx).await;
@@ -1686,7 +1712,7 @@ pub(super) async fn run_request_breakpoint_stage(
     match wait_res {
         Ok(Ok(verdict)) => {
             if verdict.action == BreakpointAction::Abort {
-                return Err(());
+                return RequestBreakpointOutcome::Aborted;
             }
 
             apply_request_breakpoint_edits(
@@ -1715,11 +1741,14 @@ pub(super) async fn run_request_breakpoint_stage(
                 }
             }
         }
-        _ => {
+        Ok(Err(_)) => {
+            return RequestBreakpointOutcome::CancelledByDelete;
+        }
+        Err(_) => {
             ctx.breakpoints.remove_expired(&bp_id);
         }
     }
-    Ok(())
+    RequestBreakpointOutcome::Continued
 }
 
 pub(super) struct ResponseBreakpointStageInput {
@@ -1748,6 +1777,7 @@ pub(super) struct ResponseBreakpointStageInput {
 
 pub(super) struct ResponseBreakpointOutcome {
     pub aborted: bool,
+    pub cancelled_by_delete: bool,
     pub headers_changed: bool,
     pub body_changed: bool,
 }
@@ -1805,61 +1835,66 @@ pub(super) async fn run_response_breakpoint_stage(
             server_conn_reused: None,
             ws_open: None,
         };
-        ctx.store.insert_with_bodies(
-            SessionDetail {
-                summary: paused_summary.clone(),
-                request_headers: input.req_headers.clone(),
-                response_headers: resp_headers.clone(),
-                request_body_base64: store_req_b64,
-                response_body_base64: store_resp_b64,
-                request_body_text: store_req_txt,
-                response_body_text: store_resp_txt,
-                tls_version: input.tls_version,
-                client_addr: input.client_addr,
-                websocket_frames: Vec::new(),
-                sse_events: Vec::new(),
-                body_offloaded: false,
-                request_body_offloaded: false,
-                timings: None,
-                transfer_stats: None,
-            },
-            Some(capped_req),
-            Some(capped_resp),
-        );
+        ctx.store
+            .insert_with_bodies_async(
+                SessionDetail {
+                    summary: paused_summary.clone(),
+                    request_headers: input.req_headers.clone(),
+                    response_headers: resp_headers.clone(),
+                    request_body_base64: store_req_b64,
+                    response_body_base64: store_resp_b64,
+                    request_body_text: store_req_txt,
+                    response_body_text: store_resp_txt,
+                    tls_version: input.tls_version,
+                    client_addr: input.client_addr,
+                    websocket_frames: Vec::new(),
+                    sse_events: Vec::new(),
+                    body_offloaded: false,
+                    request_body_offloaded: false,
+                    timings: None,
+                    transfer_stats: None,
+                },
+                Some(capped_req),
+                Some(capped_resp),
+            )
+            .await;
         let _ = ctx.event_tx.send(paused_summary);
     }
 
-    let (bp_rx, timeout_secs) = ctx.breakpoints.park_with_bodies(
-        PausedBreakpointItem {
-            breakpoint_id: bp_id.clone(),
-            session_id: input.session_id,
-            stage: BreakpointStage::Response,
-            created_at: Utc::now().to_rfc3339(),
-            timeout_secs: 120,
-            scheme: input.scheme,
-            method: input.method,
-            url: input.url,
-            host: input.host,
-            path: input.path,
-            request_headers: input.req_headers,
-            request_body_base64: String::new(),
-            request_body_text: None,
-            request_body_offloaded: false,
-            request_body_size: capped_req.len(),
-            response_status: Some(*status),
-            response_headers: resp_headers.clone(),
-            response_body_base64: String::new(),
-            response_body_text: None,
-            response_body_offloaded: false,
-            response_body_size: capped_resp.len(),
-            body_offloaded: false,
-            body_size: capped_resp.len(),
-            process_name: input.process_name,
-            process_pid: input.process_pid,
-        },
-        Some(capped_req),
-        Some(capped_resp),
-    );
+    let (bp_rx, timeout_secs) = ctx
+        .breakpoints
+        .park_with_bodies_async(
+            PausedBreakpointItem {
+                breakpoint_id: bp_id.clone(),
+                session_id: input.session_id,
+                stage: BreakpointStage::Response,
+                created_at: Utc::now().to_rfc3339(),
+                timeout_secs: 120,
+                scheme: input.scheme,
+                method: input.method,
+                url: input.url,
+                host: input.host,
+                path: input.path,
+                request_headers: input.req_headers,
+                request_body_base64: String::new(),
+                request_body_text: None,
+                request_body_offloaded: false,
+                request_body_size: capped_req.len(),
+                response_status: Some(*status),
+                response_headers: resp_headers.clone(),
+                response_body_base64: String::new(),
+                response_body_text: None,
+                response_body_offloaded: false,
+                response_body_size: capped_resp.len(),
+                body_offloaded: false,
+                body_size: capped_resp.len(),
+                process_name: input.process_name,
+                process_pid: input.process_pid,
+            },
+            Some(capped_req),
+            Some(capped_resp),
+        )
+        .await;
     let mut bp_guard = make_breakpoint_guard(ctx, bp_id.clone(), input.session_id, input.start);
 
     let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), bp_rx).await;
@@ -1873,6 +1908,7 @@ pub(super) async fn run_response_breakpoint_stage(
             if verdict.action == BreakpointAction::Abort {
                 return ResponseBreakpointOutcome {
                     aborted: true,
+                    cancelled_by_delete: false,
                     headers_changed: false,
                     body_changed: false,
                 };
@@ -1908,13 +1944,22 @@ pub(super) async fn run_response_breakpoint_stage(
                 }
             }
         }
-        _ => {
+        Ok(Err(_)) => {
+            return ResponseBreakpointOutcome {
+                aborted: true,
+                cancelled_by_delete: true,
+                headers_changed: false,
+                body_changed: false,
+            };
+        }
+        Err(_) => {
             ctx.breakpoints.remove_expired(&bp_id);
         }
     }
 
     ResponseBreakpointOutcome {
         aborted: false,
+        cancelled_by_delete: false,
         headers_changed,
         body_changed,
     }

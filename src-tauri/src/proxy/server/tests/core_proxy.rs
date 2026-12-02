@@ -1209,11 +1209,12 @@ async fn two_phase_capture_emits_in_flight_and_updates_or_removes_on_response() 
 
     // Annotate while request is still in-flight
     store
-        .annotate_session(
+        .annotate_session_async(
             phase1.id,
             Some("waiting on upstream".into()),
             Some("amber".into()),
         )
+        .await
         .unwrap();
 
     // Allow upstream to respond

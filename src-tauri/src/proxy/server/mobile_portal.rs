@@ -117,7 +117,7 @@ pub(super) fn select_portal_asset(path: &str, query: &str, user_agent: &str) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn handle_builtin_portal_request(
+pub(super) async fn handle_builtin_portal_request(
     req: Request<Incoming>,
     session_id: u64,
     scheme_str: &str,
@@ -298,7 +298,7 @@ pub(super) fn handle_builtin_portal_request(
     };
 
     if !client_conn.is_capture_suppressed() {
-        ctx.store.insert(detail);
+        ctx.store.insert_async(detail).await;
         let _ = ctx.event_tx.send(summary);
     }
 

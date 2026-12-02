@@ -294,6 +294,7 @@ impl Drop for RemovedIdsReceiver {
 
 struct BreakpointSnapshotState {
     latest: Option<Vec<PausedBreakpointItem>>,
+    latest_seq: u64,
     sender_count: usize,
     receiver_dropped: bool,
 }
@@ -315,6 +316,7 @@ pub fn breakpoint_snapshot_channel() -> (BreakpointSnapshotSender, BreakpointSna
     let inner = Arc::new(BreakpointChannelInner {
         state: Mutex::new(BreakpointSnapshotState {
             latest: None,
+            latest_seq: 0,
             sender_count: 1,
             receiver_dropped: false,
         }),
@@ -329,6 +331,45 @@ pub fn breakpoint_snapshot_channel() -> (BreakpointSnapshotSender, BreakpointSna
 }
 
 impl BreakpointSnapshotSender {
+    pub fn emit_snapshot<F>(&self, build_snapshot: F) -> Option<u64>
+    where
+        F: FnOnce() -> Vec<PausedBreakpointItem>,
+    {
+        let seq = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.receiver_dropped {
+                return None;
+            }
+            let snapshot = build_snapshot();
+            state.latest_seq = state.latest_seq.saturating_add(1);
+            let seq = state.latest_seq;
+            state.latest = Some(snapshot);
+            seq
+        };
+        self.inner.notify.notify_one();
+        Some(seq)
+    }
+
+    pub fn send_with_seq(
+        &self,
+        seq: u64,
+        snapshot: Vec<PausedBreakpointItem>,
+    ) -> Result<bool, Vec<PausedBreakpointItem>> {
+        {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.receiver_dropped {
+                return Err(snapshot);
+            }
+            if seq <= state.latest_seq {
+                return Ok(false);
+            }
+            state.latest_seq = seq;
+            state.latest = Some(snapshot);
+        }
+        self.inner.notify.notify_one();
+        Ok(true)
+    }
+
     pub fn send(
         &self,
         snapshot: Vec<PausedBreakpointItem>,
@@ -338,10 +379,16 @@ impl BreakpointSnapshotSender {
             if state.receiver_dropped {
                 return Err(snapshot);
             }
+            state.latest_seq = state.latest_seq.saturating_add(1);
             state.latest = Some(snapshot);
         }
         self.inner.notify.notify_one();
         Ok(())
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest_seq
     }
 }
 
@@ -370,6 +417,11 @@ impl Drop for BreakpointSnapshotSender {
 }
 
 impl BreakpointSnapshotReceiver {
+    pub fn latest_seq(&self) -> u64 {
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.latest_seq
+    }
+
     pub fn is_closed(&self) -> bool {
         let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sender_count == 0
@@ -559,5 +611,34 @@ mod tests {
         assert!(ev_task.await.unwrap().is_none());
         assert!(rem_task.await.unwrap().is_none());
         assert!(bp_task.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn conc05_breakpoint_snapshot_emit_and_seq_rejects_stale_snapshots() {
+        let (tx, mut rx) = breakpoint_snapshot_channel();
+
+        let seq1 = tx.emit_snapshot(|| vec![make_bp_item("bp-1", 1)]).unwrap();
+        let seq2 = tx
+            .emit_snapshot(|| vec![make_bp_item("bp-1", 1), make_bp_item("bp-2", 2)])
+            .unwrap();
+        assert_eq!(seq1, 1);
+        assert_eq!(seq2, 2);
+        assert_eq!(tx.latest_seq(), 2);
+
+        // Stale older seq must be rejected without clobbering the newer snapshot
+        assert!(!tx
+            .send_with_seq(seq1, vec![make_bp_item("stale-only", 99)])
+            .unwrap());
+        assert_eq!(tx.latest_seq(), 2);
+
+        let latest = rx.recv().await.unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest[1].breakpoint_id, "bp-2");
+
+        // Strictly newer seq succeeds and supersedes
+        assert!(tx.send_with_seq(seq2 + 1, Vec::new()).unwrap());
+        assert_eq!(tx.latest_seq(), 3);
+        let empty = rx.recv().await.unwrap();
+        assert!(empty.is_empty());
     }
 }

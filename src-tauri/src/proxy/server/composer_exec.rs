@@ -18,7 +18,7 @@ impl Drop for ActiveComposerRequestGuard {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn record_composer_cancelled(
+async fn record_composer_cancelled(
     ctx: &super::SharedProxyContext,
     session_id: u64,
     protocol: String,
@@ -63,7 +63,8 @@ fn record_composer_cancelled(
         None,
         msg,
         Some(super::FLUXPROXY_ERR_COMPOSER_CANCELLED),
-    );
+    )
+    .await;
     ProxyError::Custom(msg.to_string())
 }
 
@@ -99,8 +100,8 @@ use super::pipeline_stages::{
     build_upstream_transfer_stats, compute_timings_summary, filter_outbound_request_headers,
     format_error_chain, prepare_remapped_upstream_target, run_request_breakpoint_stage,
     run_response_breakpoint_stage, AutoResponderMockInput, MockTimingStatsInput,
-    PythonMockSessionInput, RequestBreakpointStageInput, ResponseBreakpointStageInput,
-    UpstreamTransferStatsInput,
+    PythonMockSessionInput, RequestBreakpointOutcome, RequestBreakpointStageInput,
+    ResponseBreakpointStageInput, UpstreamTransferStatsInput,
 };
 
 fn validate_composer_url(raw_url: &str) -> Result<url::Url, ProxyError> {
@@ -239,7 +240,8 @@ impl ProxyEngineController {
                         req_mutated,
                         bp_modified,
                         None,
-                    ));
+                    )
+                    .await);
                 }
                 res = run_request_breakpoint_stage(
                     &self.context,
@@ -255,57 +257,66 @@ impl ProxyEngineController {
                 ) => res,
             };
             total_bp_pause_ms += elapsed_ms(bp_start);
-            if bp_res.is_err() {
-                let proto = if scheme == "https" {
-                    "HTTPS/2".to_string()
-                } else {
-                    "HTTP/1.1".to_string()
-                };
-                let msg = "Request aborted at Live Breakpoint";
-                let mut err_timings = SessionTimings {
-                    client_begin_request: Some(req_begin_at.clone()),
-                    got_request_headers: Some(req_begin_at.clone()),
-                    client_done_request: Some(req_begin_at),
-                    breakpoint_pause_ms: (total_bp_pause_ms > 0.0)
-                        .then(|| round_ms(total_bp_pause_ms)),
-                    ..Default::default()
-                };
-                compute_timings_summary(&mut err_timings, elapsed_ms(start));
-                let err_stats = SessionTransferStats {
-                    request_headers_bytes: Some(req_headers_bytes),
-                    request_body_bytes: Some(req_bytes.len()),
-                    request_wire_body_bytes: Some(req_bytes.len()),
-                    response_body_bytes: Some(msg.len()),
-                    response_wire_body_bytes: Some(msg.len()),
-                    ..Default::default()
-                };
-                record_error_session_with_telemetry(
-                    &self.context,
-                    session_id,
-                    proto,
-                    &scheme,
-                    &method_str,
-                    &host,
-                    &path,
-                    &full_url,
-                    req_headers,
-                    &req_bytes,
-                    start.elapsed().as_millis() as u64,
-                    timestamp,
-                    Some("flux-proxy (Composer)".into()),
-                    Some(self_pid),
-                    false,
-                    req_mutated,
-                    true,
-                    Some("127.0.0.1".into()),
-                    "Composer (Local)".into(),
-                    502,
-                    None,
-                    Some(err_timings),
-                    Some(err_stats),
-                    msg,
-                );
-                return Err(ProxyError::Custom(msg.into()));
+            match bp_res {
+                RequestBreakpointOutcome::Continued => {}
+                RequestBreakpointOutcome::CancelledByDelete => {
+                    return Err(ProxyError::Custom(
+                        "Session removed while paused at Live Breakpoint".into(),
+                    ));
+                }
+                RequestBreakpointOutcome::Aborted => {
+                    let proto = if scheme == "https" {
+                        "HTTPS/2".to_string()
+                    } else {
+                        "HTTP/1.1".to_string()
+                    };
+                    let msg = "Request aborted at Live Breakpoint";
+                    let mut err_timings = SessionTimings {
+                        client_begin_request: Some(req_begin_at.clone()),
+                        got_request_headers: Some(req_begin_at.clone()),
+                        client_done_request: Some(req_begin_at),
+                        breakpoint_pause_ms: (total_bp_pause_ms > 0.0)
+                            .then(|| round_ms(total_bp_pause_ms)),
+                        ..Default::default()
+                    };
+                    compute_timings_summary(&mut err_timings, elapsed_ms(start));
+                    let err_stats = SessionTransferStats {
+                        request_headers_bytes: Some(req_headers_bytes),
+                        request_body_bytes: Some(req_bytes.len()),
+                        request_wire_body_bytes: Some(req_bytes.len()),
+                        response_body_bytes: Some(msg.len()),
+                        response_wire_body_bytes: Some(msg.len()),
+                        ..Default::default()
+                    };
+                    record_error_session_with_telemetry(
+                        &self.context,
+                        session_id,
+                        proto,
+                        &scheme,
+                        &method_str,
+                        &host,
+                        &path,
+                        &full_url,
+                        req_headers,
+                        &req_bytes,
+                        start.elapsed().as_millis() as u64,
+                        timestamp,
+                        Some("flux-proxy (Composer)".into()),
+                        Some(self_pid),
+                        false,
+                        req_mutated,
+                        true,
+                        Some("127.0.0.1".into()),
+                        "Composer (Local)".into(),
+                        502,
+                        None,
+                        Some(err_timings),
+                        Some(err_stats),
+                        msg,
+                    )
+                    .await;
+                    return Err(ProxyError::Custom(msg.into()));
+                }
             }
             req_headers_bytes =
                 estimate_request_headers_bytes(&method_str, &path, "HTTP/1.1", &req_headers);
@@ -338,7 +349,8 @@ impl ProxyEngineController {
                         req_mutated,
                         bp_modified,
                         None,
-                    ));
+                    )
+                    .await);
                 }
                 res = self
                     .context
@@ -455,8 +467,9 @@ impl ProxyEngineController {
                         detail.clone(),
                         Some(capped_req),
                         Some(capped_mock),
-                    );
-                    let stored = self.context.store.get(session_id).unwrap_or(detail);
+                    )
+                    .await;
+                    let stored = self.context.store.get_async(session_id).await.unwrap_or(detail);
                     return Ok(stored);
                 }
             }
@@ -499,7 +512,8 @@ impl ProxyEngineController {
                             req_mutated,
                             bp_modified,
                             None,
-                        ));
+                        )
+                        .await);
                     }
                     _ = tokio::time::sleep(Duration::from_millis(rule.latency_ms)) => {}
                 }
@@ -568,8 +582,9 @@ impl ProxyEngineController {
                     detail.clone(),
                     Some(capped_req),
                     Some(capped_mock),
-                );
-                let stored = self.context.store.get(session_id).unwrap_or(detail);
+                )
+                .await;
+                let stored = self.context.store.get_async(session_id).await.unwrap_or(detail);
                 return Ok(stored);
             }
         }
@@ -607,7 +622,8 @@ impl ProxyEngineController {
                 None,
                 None,
                 &err_msg,
-            );
+            )
+            .await;
             return Err(ProxyError::Custom(err_msg));
         }
 
@@ -657,7 +673,8 @@ impl ProxyEngineController {
                         None,
                         None,
                         &err_msg,
-                    );
+                    )
+                    .await;
                     return Err(ProxyError::Custom(err_msg));
                 }
             }
@@ -693,7 +710,8 @@ impl ProxyEngineController {
             req_headers.clone(),
             &req_bytes,
             upstream_target.remapped_to.clone(),
-        );
+        )
+        .await;
         let mut in_flight_guard =
             super::InFlightSessionGuard::new_composer(Arc::clone(&self.context), session_id, start);
 
@@ -718,7 +736,8 @@ impl ProxyEngineController {
                     req_mutated,
                     bp_modified,
                     upstream_target.remapped_to.clone(),
-                ));
+                )
+                .await);
             }
             res = self.context.throttle.apply_latency() => res,
         };
@@ -750,7 +769,8 @@ impl ProxyEngineController {
                 None,
                 None,
                 &err_msg,
-            );
+            )
+            .await;
             return Err(ProxyError::Custom(err_msg));
         }
         if !req_bytes.is_empty() {
@@ -775,7 +795,8 @@ impl ProxyEngineController {
                         req_mutated,
                         bp_modified,
                         upstream_target.remapped_to.clone(),
-                    ));
+                    )
+                    .await);
                 }
                 res = self.context.throttle.throttle_bytes(req_bytes.len(), false) => res,
             };
@@ -807,7 +828,8 @@ impl ProxyEngineController {
                     None,
                     None,
                     &err_msg,
-                );
+                )
+                .await;
                 return Err(ProxyError::Custom(err_msg));
             }
         }
@@ -887,7 +909,8 @@ impl ProxyEngineController {
                     req_mutated,
                     bp_modified,
                     upstream_target.remapped_to.clone(),
-                ));
+                )
+                .await);
             }
             res = send_fut => res,
         };
@@ -930,7 +953,8 @@ impl ProxyEngineController {
                     None,
                     &msg,
                     Some(proxy_err_code),
-                );
+                )
+                .await;
                 return Err(ProxyError::Custom(msg));
             }
         };
@@ -1006,7 +1030,8 @@ impl ProxyEngineController {
                     req_mutated || resp_mutated,
                     bp_modified,
                     upstream_target.remapped_to.clone(),
-                ));
+                )
+                .await);
             }
             res = collect_response_body_limited(
                 upstream_resp_body,
@@ -1057,7 +1082,8 @@ impl ProxyEngineController {
                     None,
                     None,
                     &msg,
-                );
+                )
+                .await;
                 return Err(ProxyError::Custom(msg));
             }
         };
@@ -1116,7 +1142,8 @@ impl ProxyEngineController {
                         req_mutated || resp_mutated,
                         bp_modified,
                         upstream_target.remapped_to.clone(),
-                    ));
+                    )
+                    .await);
                 }
                 res = self.context.script_runner.run_on_response(
                     session_id,
@@ -1171,7 +1198,8 @@ impl ProxyEngineController {
                         req_mutated || resp_mutated,
                         bp_modified,
                         upstream_target.remapped_to.clone(),
-                    ));
+                    )
+                    .await);
                 }
                 res = run_response_breakpoint_stage(
                     &self.context,
@@ -1206,6 +1234,12 @@ impl ProxyEngineController {
                 ) => res,
             };
             total_bp_pause_ms += elapsed_ms(bp_resp_start);
+            if bp_outcome.cancelled_by_delete {
+                in_flight_guard.disarm();
+                return Err(ProxyError::Custom(
+                    "Session removed while paused at Live Breakpoint".into(),
+                ));
+            }
             if bp_outcome.aborted {
                 in_flight_guard.disarm();
                 let msg = "Response aborted at Live Breakpoint";
@@ -1234,7 +1268,8 @@ impl ProxyEngineController {
                     None,
                     None,
                     msg,
-                );
+                )
+                .await;
                 return Err(ProxyError::Custom(msg.into()));
             }
             if bp_outcome.headers_changed {
@@ -1385,8 +1420,9 @@ impl ProxyEngineController {
             detail.clone(),
             Some(capped_req),
             Some(capped_resp),
-        );
-        let stored = self.context.store.get(session_id).unwrap_or(detail);
+        )
+        .await;
+        let stored = self.context.store.get_async(session_id).await.unwrap_or(detail);
         Ok(stored)
     }
 }

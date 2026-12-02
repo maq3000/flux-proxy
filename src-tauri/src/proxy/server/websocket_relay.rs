@@ -632,7 +632,7 @@ struct WsHandshakeContext {
 }
 
 #[allow(clippy::result_large_err)]
-fn handle_ws_handshake_http_rejection(
+async fn handle_ws_handshake_http_rejection(
     ctx: &Arc<SharedProxyContext>,
     hs: WsHandshakeContext,
     http_resp: tokio_tungstenite::tungstenite::handshake::client::Response,
@@ -758,7 +758,7 @@ fn handle_ws_handshake_http_rejection(
     };
 
     if !hs.client_conn.is_capture_suppressed() {
-        record_completed_session(ctx, detail, None, None);
+        record_completed_session(ctx, detail, None, None).await;
     }
 
     let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
@@ -797,7 +797,7 @@ async fn recv_inject_or_pending(
     }
 }
 
-fn finish_ws_handshake_and_spawn<S>(
+async fn finish_ws_handshake_and_spawn<S>(
     req: Request<Incoming>,
     upstream_ws: WebSocketStream<S>,
     upstream_handshake_resp: tokio_tungstenite::tungstenite::handshake::client::Response,
@@ -935,7 +935,7 @@ where
     };
 
     if !hs.client_conn.is_capture_suppressed() {
-        record_completed_session(&ctx, initial_detail, None, None);
+        record_completed_session(&ctx, initial_detail, None, None).await;
     }
     let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
 
@@ -1366,7 +1366,8 @@ pub(super) async fn handle_websocket_intercept(
                 false,
                 req_mutated,
                 err,
-            );
+            )
+            .await;
         }
     };
 
@@ -1401,7 +1402,8 @@ pub(super) async fn handle_websocket_intercept(
                         "Forbidden: remote LAN clients cannot open WebSocket connections via HOSTS Remapping to loopback or unspecified host '{h}'"
                     ),
                     Some(FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET),
-                );
+                )
+                .await;
             }
             if !rule.preserve_host_header && !custom_ws_host {
                 let default_ws_port = if ws_scheme == "wss" { 443 } else { 80 };
@@ -1447,7 +1449,8 @@ pub(super) async fn handle_websocket_intercept(
             StatusCode::SERVICE_UNAVAILABLE,
             remapped_to,
             err.to_string(),
-        );
+        )
+        .await;
     }
 
     let active_upstream_proxy = ctx.upstream_proxy.resolve_for_target(
@@ -1523,7 +1526,8 @@ pub(super) async fn handle_websocket_intercept(
                 hs.remapped_to,
                 err_msg,
                 Some(FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET),
-            );
+            )
+            .await;
         }
         Err(WsTransportError::Gateway(err_msg)) => {
             return record_and_return_error(
@@ -1543,7 +1547,8 @@ pub(super) async fn handle_websocket_intercept(
                 false,
                 req_mutated,
                 err_msg,
-            );
+            )
+            .await;
         }
     };
 
@@ -1569,7 +1574,8 @@ pub(super) async fn handle_websocket_intercept(
                 "WebSocket upstream connect timed out after {}s",
                 connect_timeout.as_secs()
             ),
-        );
+        )
+        .await;
     }
 
     let (upstream_ws, upstream_handshake_resp) = match tokio::time::timeout(
@@ -1580,7 +1586,7 @@ pub(super) async fn handle_websocket_intercept(
     {
         Ok(Ok(pair)) => pair,
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(http_resp))) => {
-            return handle_ws_handshake_http_rejection(&ctx, hs, http_resp);
+            return handle_ws_handshake_http_rejection(&ctx, hs, http_resp).await;
         }
         Ok(Err(err)) => {
             let chain = format_error_chain(&err);
@@ -1601,7 +1607,8 @@ pub(super) async fn handle_websocket_intercept(
                 false,
                 req_mutated,
                 format!("WebSocket upstream connect failed: {chain}"),
-            );
+            )
+            .await;
         }
         Err(_) => {
             return record_and_return_error(
@@ -1624,7 +1631,8 @@ pub(super) async fn handle_websocket_intercept(
                     "WebSocket upstream connect timed out after {}s",
                     connect_timeout.as_secs()
                 ),
-            );
+            )
+            .await;
         }
     };
 
@@ -1636,6 +1644,7 @@ pub(super) async fn handle_websocket_intercept(
         hs,
         ctx,
     )
+    .await
 }
 
 /// Builds an upstream `http::Request<()>` via `IntoClientRequest` (which populates a fresh

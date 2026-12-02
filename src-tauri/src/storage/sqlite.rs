@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(test)]
-use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::models::{ProxyError, SessionDetail, SessionSummary};
 
@@ -14,6 +16,30 @@ pub const OFFLOAD_KIND_RESPONSE: i64 = 1;
 pub const OFFLOAD_KIND_BREAKPOINT_REQUEST: i64 = 2;
 pub const OFFLOAD_KIND_BREAKPOINT_RESPONSE: i64 = 3;
 const SQLITE_WRITER_QUEUE_CAPACITY: usize = 4096;
+
+enum SqliteReply<T> {
+    Async(oneshot::Sender<T>),
+    Sync(mpsc::SyncSender<T>),
+}
+
+impl<T> SqliteReply<T> {
+    fn send(self, value: T) {
+        match self {
+            Self::Async(tx) => {
+                let _ = tx.send(value);
+            }
+            Self::Sync(tx) => {
+                let _ = tx.send(value);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ArchivedCountState {
+    committed: usize,
+    pending_persist: usize,
+}
 
 fn populate_fallback_client_ip(detail: &mut SessionDetail) {
     if detail.summary.client_ip.is_none() {
@@ -51,97 +77,100 @@ enum SqliteCommand {
         kind: i64,
     },
     EnqueueDeleteOffloadedBodies(Vec<(u64, i64)>),
+    EnqueueDeleteMany(Vec<u64>),
     PersistBatch {
         sessions: Vec<SessionDetail>,
-        reply: mpsc::SyncSender<Result<usize, ProxyError>>,
+        reply: SqliteReply<Result<usize, ProxyError>>,
     },
     SyncIfArchived {
         item: Box<SessionDetail>,
-        reply: mpsc::SyncSender<Result<bool, ProxyError>>,
+        reply: SqliteReply<Result<bool, ProxyError>>,
     },
     UpdateAnnotations {
         id: u64,
         comment: Option<String>,
         marked_color: Option<String>,
-        reply: mpsc::SyncSender<Result<Option<SessionSummary>, ProxyError>>,
+        reply: SqliteReply<Result<Option<SessionSummary>, ProxyError>>,
     },
     LoadRecent {
         limit: usize,
-        reply: mpsc::SyncSender<Result<Vec<SessionDetail>, ProxyError>>,
+        reply: SqliteReply<Result<Vec<SessionDetail>, ProxyError>>,
     },
     LoadSessionById {
         id: u64,
-        reply: mpsc::SyncSender<Result<Option<SessionDetail>, ProxyError>>,
+        reply: SqliteReply<Result<Option<SessionDetail>, ProxyError>>,
     },
     LoadArchivedPageAfter {
         after_id: Option<u64>,
         limit: usize,
-        reply: mpsc::SyncSender<Result<Vec<SessionDetail>, ProxyError>>,
+        reply: SqliteReply<Result<Vec<SessionDetail>, ProxyError>>,
     },
     SaveOffloadedBody {
         session_id: u64,
         kind: i64,
         bytes: Vec<u8>,
-        reply: mpsc::SyncSender<Result<(), ProxyError>>,
+        reply: SqliteReply<Result<(), ProxyError>>,
     },
     LoadOffloadedBody {
         session_id: u64,
         kind: i64,
-        reply: mpsc::SyncSender<Result<Option<Vec<u8>>, ProxyError>>,
+        reply: SqliteReply<Result<Option<Vec<u8>>, ProxyError>>,
     },
     HasOffloadedBody {
         session_id: u64,
         kind: i64,
-        reply: mpsc::SyncSender<Result<bool, ProxyError>>,
+        reply: SqliteReply<Result<bool, ProxyError>>,
     },
     DeleteUnarchivedOffloadedBodies {
-        reply: mpsc::SyncSender<Result<usize, ProxyError>>,
+        reply: SqliteReply<Result<usize, ProxyError>>,
     },
     DatabaseSizeFallback {
-        reply: mpsc::SyncSender<u64>,
+        reply: SqliteReply<u64>,
     },
     DeleteMany {
         ids: Vec<u64>,
-        reply: mpsc::SyncSender<Result<usize, ProxyError>>,
+        reply: SqliteReply<Result<usize, ProxyError>>,
     },
     MaxPersistedSessionId {
-        reply: mpsc::SyncSender<Result<u64, ProxyError>>,
+        reply: SqliteReply<Result<u64, ProxyError>>,
     },
     PurgeAndVacuum {
-        preserved_offloaded_keys: Vec<(u64, bool)>,
-        include_breakpoints: bool,
-        reply: mpsc::SyncSender<Result<(), ProxyError>>,
+        preserved_offloaded_kinds: Vec<(u64, i64)>,
+        reset_startup_floor: bool,
+        reply: SqliteReply<Result<(), ProxyError>>,
     },
     CountSessions {
-        reply: mpsc::SyncSender<Result<usize, ProxyError>>,
+        reply: SqliteReply<Result<usize, ProxyError>>,
     },
     CountOffloadedBodies {
-        reply: mpsc::SyncSender<Result<usize, ProxyError>>,
+        reply: SqliteReply<Result<usize, ProxyError>>,
     },
     Flush {
-        reply: mpsc::SyncSender<Result<(), ProxyError>>,
+        reply: SqliteReply<Result<(), ProxyError>>,
+    },
+    Shutdown {
+        purge_and_vacuum: bool,
+        reply: SqliteReply<Result<(), ProxyError>>,
     },
     #[cfg(test)]
     RunWithConn {
         func: Box<dyn FnOnce(&mut Connection) + Send>,
-        reply: mpsc::SyncSender<()>,
+        reply: SqliteReply<()>,
     },
 }
 
 pub struct SqliteArchive {
-    tx: Option<mpsc::SyncSender<SqliteCommand>>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    cached_session_count: Arc<AtomicUsize>,
+    tx: RwLock<Option<tokio_mpsc::Sender<SqliteCommand>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    shutdown_fence: Arc<AtomicBool>,
+    archived_count: Arc<Mutex<ArchivedCountState>>,
     #[cfg(test)]
     test_metrics: Arc<SqliteTestMetrics>,
 }
 
 impl Drop for SqliteArchive {
     fn drop(&mut self) {
-        self.tx.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.flush_and_shutdown(false);
     }
 }
 
@@ -153,14 +182,17 @@ impl SqliteArchive {
             }
         }
         let conn = Connection::open(path)?;
-        Self::init_schema(&conn)?;
+        let startup_floor_id = Self::init_schema(&conn)?;
         let initial_count = Self::count_sessions_raw(&conn).unwrap_or(0);
-        let cached_session_count = Arc::new(AtomicUsize::new(initial_count));
+        let archived_count = Arc::new(Mutex::new(ArchivedCountState {
+            committed: initial_count,
+            pending_persist: 0,
+        }));
         #[cfg(test)]
         let test_metrics = Arc::new(SqliteTestMetrics::default());
 
-        let (tx, rx) = mpsc::sync_channel::<SqliteCommand>(SQLITE_WRITER_QUEUE_CAPACITY);
-        let count_clone = Arc::clone(&cached_session_count);
+        let (tx, rx) = tokio_mpsc::channel::<SqliteCommand>(SQLITE_WRITER_QUEUE_CAPACITY);
+        let count_clone = Arc::clone(&archived_count);
         #[cfg(test)]
         let metrics_clone = Arc::clone(&test_metrics);
 
@@ -171,6 +203,7 @@ impl SqliteArchive {
                     conn,
                     rx,
                     count_clone,
+                    startup_floor_id,
                     #[cfg(test)]
                     metrics_clone,
                 );
@@ -178,33 +211,236 @@ impl SqliteArchive {
             .map_err(|e| ProxyError::Custom(format!("Failed to spawn SQLite writer thread: {e}")))?;
 
         Ok(Self {
-            tx: Some(tx),
-            worker: Some(worker),
-            cached_session_count,
+            tx: RwLock::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
+            shutdown_fence: Arc::new(AtomicBool::new(false)),
+            archived_count,
             #[cfg(test)]
             test_metrics,
         })
     }
 
+    pub fn is_shut_down(&self) -> bool {
+        self.shutdown_fence.load(Ordering::Acquire)
+    }
+
     pub fn cached_session_count(&self) -> usize {
-        self.cached_session_count.load(Ordering::Acquire)
+        let guard = self.archived_count.lock().unwrap_or_else(|e| e.into_inner());
+        guard.committed.saturating_add(guard.pending_persist)
+    }
+
+    fn record_pending_persist(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let mut guard = self.archived_count.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_persist = guard.pending_persist.saturating_add(delta);
+    }
+
+    fn rollback_pending_persist(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let mut guard = self.archived_count.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending_persist = guard.pending_persist.saturating_sub(delta);
+    }
+
+    fn update_committed_count(archived_count: &Arc<Mutex<ArchivedCountState>>, committed: usize) {
+        let mut guard = archived_count.lock().unwrap_or_else(|e| e.into_inner());
+        guard.committed = committed;
+    }
+
+    fn clone_tx(&self) -> Result<tokio_mpsc::Sender<SqliteCommand>, ProxyError> {
+        if self.shutdown_fence.load(Ordering::Acquire) {
+            return Err(ProxyError::Custom("SQLite writer is shutting down".into()));
+        }
+        let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown_fence.load(Ordering::Acquire) {
+            return Err(ProxyError::Custom("SQLite writer is shutting down".into()));
+        }
+        guard
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| ProxyError::Custom("SQLite writer channel closed".into()))
+    }
+
+    fn try_send_under_fence(
+        &self,
+        cmd: SqliteCommand,
+        pending_persist_delta: usize,
+    ) -> Result<(), Result<SqliteCommand, ProxyError>> {
+        let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown_fence.load(Ordering::Acquire) {
+            return Err(Err(ProxyError::Custom("SQLite writer is shutting down".into())));
+        }
+        let Some(tx) = guard.as_ref() else {
+            return Err(Err(ProxyError::Custom("SQLite writer channel closed".into())));
+        };
+        self.record_pending_persist(pending_persist_delta);
+        match tx.try_send(cmd) {
+            Ok(()) => Ok(()),
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
+                self.rollback_pending_persist(pending_persist_delta);
+                Err(Err(ProxyError::Custom("SQLite writer thread terminated".into())))
+            }
+            Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
+                self.rollback_pending_persist(pending_persist_delta);
+                Err(Ok(returned))
+            }
+        }
+    }
+
+    fn send_with_fence_sync(
+        &self,
+        cmd: SqliteCommand,
+        pending_persist_delta: usize,
+    ) -> Result<(), ProxyError> {
+        let mut current = cmd;
+        loop {
+            match self.try_send_under_fence(current, pending_persist_delta) {
+                Ok(()) => return Ok(()),
+                Err(Err(err)) => return Err(err),
+                Err(Ok(returned)) => {
+                    current = returned;
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+            }
+        }
+    }
+
+    async fn send_with_fence_async(
+        &self,
+        cmd: SqliteCommand,
+        pending_persist_delta: usize,
+    ) -> Result<(), ProxyError> {
+        let current = match self.try_send_under_fence(cmd, pending_persist_delta) {
+            Ok(()) => return Ok(()),
+            Err(Err(err)) => return Err(err),
+            Err(Ok(returned)) => returned,
+        };
+
+        let tx = self.clone_tx()?;
+        let permit = tx
+            .reserve()
+            .await
+            .map_err(|_| ProxyError::Custom("SQLite writer thread terminated".into()))?;
+        let guard = self.tx.read().unwrap_or_else(|e| e.into_inner());
+        if self.shutdown_fence.load(Ordering::Acquire) || guard.is_none() {
+            drop(permit);
+            return Err(ProxyError::Custom("SQLite writer is shutting down".into()));
+        }
+        self.record_pending_persist(pending_persist_delta);
+        permit.send(current);
+        Ok(())
     }
 
     fn send_cmd(&self, cmd: SqliteCommand) -> Result<(), ProxyError> {
-        let tx = self
-            .tx
-            .as_ref()
-            .ok_or_else(|| ProxyError::Custom("SQLite writer channel closed".into()))?;
-        tx.send(cmd)
-            .map_err(|_| ProxyError::Custom("SQLite writer thread terminated".into()))
+        self.send_with_fence_sync(cmd, 0)
     }
 
-    fn call_sync<T>(&self, build: impl FnOnce(mpsc::SyncSender<T>) -> SqliteCommand) -> Result<T, ProxyError> {
+    async fn send_cmd_async(&self, cmd: SqliteCommand) -> Result<(), ProxyError> {
+        self.send_with_fence_async(cmd, 0).await
+    }
+
+    fn enqueue_nonblocking(&self, cmd: SqliteCommand) -> Result<(), ProxyError> {
+        let returned_cmd = match self.try_send_under_fence(cmd, 0) {
+            Ok(()) => return Ok(()),
+            Err(Err(err)) => return Err(err),
+            Err(Ok(returned)) => returned,
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let tx = self.clone_tx()?;
+            let fence = Arc::clone(&self.shutdown_fence);
+            handle.spawn(async move {
+                if let Ok(permit) = tx.reserve().await {
+                    if !fence.load(Ordering::Acquire) {
+                        permit.send(returned_cmd);
+                    }
+                }
+            });
+            return Ok(());
+        }
+
+        self.send_with_fence_sync(returned_cmd, 0)
+    }
+
+    fn submit_sync<T>(
+        &self,
+        build: impl FnOnce(SqliteReply<T>) -> SqliteCommand,
+    ) -> Result<mpsc::Receiver<T>, ProxyError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send_cmd(build(reply_tx))?;
+        self.send_cmd(build(SqliteReply::Sync(reply_tx)))?;
+        Ok(reply_rx)
+    }
+
+    fn call_sync<T>(
+        &self,
+        build: impl FnOnce(SqliteReply<T>) -> SqliteCommand,
+    ) -> Result<T, ProxyError> {
+        let reply_rx = self.submit_sync(build)?;
         reply_rx
             .recv()
             .map_err(|_| ProxyError::Custom("SQLite writer dropped reply channel".into()))
+    }
+
+    async fn submit_async<T>(
+        &self,
+        build: impl FnOnce(SqliteReply<T>) -> SqliteCommand,
+    ) -> Result<oneshot::Receiver<T>, ProxyError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_cmd_async(build(SqliteReply::Async(reply_tx)))
+            .await?;
+        Ok(reply_rx)
+    }
+
+    async fn call_async<T>(
+        &self,
+        build: impl FnOnce(SqliteReply<T>) -> SqliteCommand,
+    ) -> Result<T, ProxyError> {
+        let reply_rx = self.submit_async(build).await?;
+        reply_rx
+            .await
+            .map_err(|_| ProxyError::Custom("SQLite writer dropped reply channel".into()))
+    }
+
+    pub fn flush_and_shutdown(&self, purge_and_vacuum: bool) -> Result<(), ProxyError> {
+        let tx_opt = {
+            let mut tx_guard = self.tx.write().unwrap_or_else(|e| e.into_inner());
+            self.shutdown_fence.store(true, Ordering::SeqCst);
+            tx_guard.take()
+        };
+
+        let mut shutdown_res = Ok(());
+        if let Some(tx) = tx_opt {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            let mut cmd = SqliteCommand::Shutdown {
+                purge_and_vacuum,
+                reply: SqliteReply::Sync(reply_tx),
+            };
+            let sent = loop {
+                match tx.try_send(cmd) {
+                    Ok(()) => break true,
+                    Err(tokio_mpsc::error::TrySendError::Closed(_)) => break false,
+                    Err(tokio_mpsc::error::TrySendError::Full(returned)) => {
+                        cmd = returned;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            };
+            drop(tx);
+            if sent {
+                shutdown_res = reply_rx.recv().unwrap_or_else(|_| {
+                    Err(ProxyError::Custom("SQLite writer dropped shutdown reply".into()))
+                });
+            }
+        }
+
+        let mut worker_guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(worker) = worker_guard.take() {
+            let _ = worker.join();
+        }
+        shutdown_res
     }
 
     fn is_enqueued_write(cmd: &SqliteCommand) -> bool {
@@ -215,13 +451,15 @@ impl SqliteArchive {
                 | SqliteCommand::EnqueueSaveOffloadedBody { .. }
                 | SqliteCommand::EnqueueDeleteOffloadedBody { .. }
                 | SqliteCommand::EnqueueDeleteOffloadedBodies(_)
+                | SqliteCommand::EnqueueDeleteMany(_)
         )
     }
 
     fn writer_loop(
         mut conn: Connection,
-        rx: mpsc::Receiver<SqliteCommand>,
-        cached_session_count: Arc<AtomicUsize>,
+        mut rx: tokio_mpsc::Receiver<SqliteCommand>,
+        archived_count: Arc<Mutex<ArchivedCountState>>,
+        mut startup_floor_id: u64,
         #[cfg(test)] test_metrics: Arc<SqliteTestMetrics>,
     ) {
         #[cfg(test)]
@@ -229,7 +467,7 @@ impl SqliteArchive {
             *guard = Some(std::thread::current().id());
         }
 
-        while let Ok(first) = rx.recv() {
+        while let Some(first) = rx.blocking_recv() {
             if Self::is_enqueued_write(&first) {
                 let mut batch = Vec::with_capacity(32);
                 batch.push(first);
@@ -248,28 +486,32 @@ impl SqliteArchive {
                 Self::apply_enqueued_batch(
                     &mut conn,
                     batch,
-                    &cached_session_count,
+                    &archived_count,
                     #[cfg(test)]
                     &test_metrics,
                 );
 
                 if let Some(sync_cmd) = deferred_sync {
-                    Self::execute_sync_command(
+                    if Self::execute_sync_command(
                         &mut conn,
                         sync_cmd,
-                        &cached_session_count,
+                        &archived_count,
+                        &mut startup_floor_id,
                         #[cfg(test)]
                         &test_metrics,
-                    );
+                    ) {
+                        break;
+                    }
                 }
-            } else {
-                Self::execute_sync_command(
-                    &mut conn,
-                    first,
-                    &cached_session_count,
-                    #[cfg(test)]
-                    &test_metrics,
-                );
+            } else if Self::execute_sync_command(
+                &mut conn,
+                first,
+                &archived_count,
+                &mut startup_floor_id,
+                #[cfg(test)]
+                &test_metrics,
+            ) {
+                break;
             }
         }
     }
@@ -277,10 +519,17 @@ impl SqliteArchive {
     fn apply_enqueued_batch(
         conn: &mut Connection,
         batch: Vec<SqliteCommand>,
-        cached_session_count: &Arc<AtomicUsize>,
+        archived_count: &Arc<Mutex<ArchivedCountState>>,
         #[cfg(test)] test_metrics: &Arc<SqliteTestMetrics>,
     ) {
         let mut sessions_changed = false;
+        let mut batch_persist_len = 0usize;
+        for cmd in &batch {
+            if let SqliteCommand::EnqueuePersistBatch(sessions) = cmd {
+                batch_persist_len = batch_persist_len.saturating_add(sessions.len());
+            }
+        }
+
         let result: Result<(), ProxyError> = (|| {
             let tx = conn.transaction()?;
             for cmd in batch {
@@ -324,6 +573,12 @@ impl SqliteArchive {
                         #[cfg(test)]
                         test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
                     }
+                    SqliteCommand::EnqueueDeleteMany(ids) if !ids.is_empty() => {
+                        Self::delete_many_tx(&tx, &ids)?;
+                        #[cfg(test)]
+                        test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
+                        sessions_changed = true;
+                    }
                     _ => {}
                 }
             }
@@ -335,19 +590,25 @@ impl SqliteArchive {
             tracing::warn!("Background SQLite batch write failed: {err}");
             eprintln!("Background SQLite batch write failed: {err}");
         }
-        if sessions_changed {
-            if let Ok(count) = Self::count_sessions_raw(conn) {
-                cached_session_count.store(count, Ordering::Release);
-            }
+        let refreshed_count = if sessions_changed {
+            Self::count_sessions_raw(conn).ok()
+        } else {
+            None
+        };
+        let mut guard = archived_count.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(exact) = refreshed_count {
+            guard.committed = exact;
         }
+        guard.pending_persist = guard.pending_persist.saturating_sub(batch_persist_len);
     }
 
     fn execute_sync_command(
         conn: &mut Connection,
         cmd: SqliteCommand,
-        cached_session_count: &Arc<AtomicUsize>,
+        archived_count: &Arc<Mutex<ArchivedCountState>>,
+        startup_floor_id: &mut u64,
         #[cfg(test)] test_metrics: &Arc<SqliteTestMetrics>,
-    ) {
+    ) -> bool {
         match cmd {
             SqliteCommand::PersistBatch { sessions, reply } => {
                 let res = (|| -> Result<usize, ProxyError> {
@@ -362,10 +623,10 @@ impl SqliteArchive {
                         .total_writes
                         .fetch_add(sessions.len().max(1), Ordering::Relaxed);
                     if let Ok(total) = Self::count_sessions_raw(conn) {
-                        cached_session_count.store(total, Ordering::Release);
+                        Self::update_committed_count(archived_count, total);
                     }
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::SyncIfArchived { item, reply } => {
                 let res = Self::sync_session_if_archived_conn(conn, &item);
@@ -373,7 +634,7 @@ impl SqliteArchive {
                     #[cfg(test)]
                     test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::UpdateAnnotations {
                 id,
@@ -386,20 +647,20 @@ impl SqliteArchive {
                     #[cfg(test)]
                     test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::LoadRecent { limit, reply } => {
-                let _ = reply.send(Self::load_recent_conn(conn, limit));
+                reply.send(Self::load_recent_conn(conn, limit));
             }
             SqliteCommand::LoadSessionById { id, reply } => {
-                let _ = reply.send(Self::load_session_by_id_conn(conn, id));
+                reply.send(Self::load_session_by_id_conn(conn, id));
             }
             SqliteCommand::LoadArchivedPageAfter {
                 after_id,
                 limit,
                 reply,
             } => {
-                let _ = reply.send(Self::load_archived_page_after_conn(conn, after_id, limit));
+                reply.send(Self::load_archived_page_after_conn(conn, after_id, limit));
             }
             SqliteCommand::SaveOffloadedBody {
                 session_id,
@@ -419,21 +680,21 @@ impl SqliteArchive {
                         }
                     }
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::LoadOffloadedBody {
                 session_id,
                 kind,
                 reply,
             } => {
-                let _ = reply.send(Self::load_offloaded_body_conn(conn, session_id, kind));
+                reply.send(Self::load_offloaded_body_conn(conn, session_id, kind));
             }
             SqliteCommand::HasOffloadedBody {
                 session_id,
                 kind,
                 reply,
             } => {
-                let _ = reply.send(Self::has_offloaded_body_conn(conn, session_id, kind));
+                reply.send(Self::has_offloaded_body_conn(conn, session_id, kind));
             }
             SqliteCommand::DeleteUnarchivedOffloadedBodies { reply } => {
                 let res = Self::delete_unarchived_offloaded_bodies_conn(conn);
@@ -441,7 +702,7 @@ impl SqliteArchive {
                     #[cfg(test)]
                     test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::DatabaseSizeFallback { reply } => {
                 let page_count: i64 = conn
@@ -451,7 +712,7 @@ impl SqliteArchive {
                     .query_row("PRAGMA page_size", [], |r| r.get(0))
                     .unwrap_or(4096);
                 let bytes = (page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64);
-                let _ = reply.send(bytes);
+                reply.send(bytes);
             }
             SqliteCommand::DeleteMany { ids, reply } => {
                 let res = Self::delete_many_conn(conn, &ids);
@@ -459,54 +720,86 @@ impl SqliteArchive {
                     #[cfg(test)]
                     test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
                     if let Ok(total) = Self::count_sessions_raw(conn) {
-                        cached_session_count.store(total, Ordering::Release);
+                        Self::update_committed_count(archived_count, total);
                     }
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::MaxPersistedSessionId { reply } => {
-                let _ = reply.send(Self::max_persisted_session_id_conn(conn));
+                let res = Self::max_persisted_session_id_conn(conn)
+                    .map(|m| m.max(*startup_floor_id));
+                reply.send(res);
             }
             SqliteCommand::PurgeAndVacuum {
-                preserved_offloaded_keys,
-                include_breakpoints,
+                preserved_offloaded_kinds,
+                reset_startup_floor,
                 reply,
             } => {
-                let res = Self::purge_and_vacuum_conn(
-                    conn,
-                    &preserved_offloaded_keys,
-                    include_breakpoints,
-                );
+                let res = Self::purge_and_vacuum_conn(conn, &preserved_offloaded_kinds, || {
+                    Self::update_committed_count(archived_count, 0);
+                });
                 if res.is_ok() {
+                    if reset_startup_floor {
+                        *startup_floor_id = 0;
+                    }
                     #[cfg(test)]
                     test_metrics.total_writes.fetch_add(1, Ordering::Relaxed);
-                    cached_session_count.store(0, Ordering::Release);
+                    Self::update_committed_count(archived_count, 0);
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::CountSessions { reply } => {
                 let res = Self::count_sessions_raw(conn);
                 if let Ok(total) = res {
-                    cached_session_count.store(total, Ordering::Release);
+                    Self::update_committed_count(archived_count, total);
                 }
-                let _ = reply.send(res);
+                reply.send(res);
             }
             SqliteCommand::CountOffloadedBodies { reply } => {
-                let _ = reply.send(Self::count_offloaded_bodies_conn(conn));
+                reply.send(Self::count_offloaded_bodies_conn(conn));
             }
             SqliteCommand::Flush { reply } => {
-                let _ = reply.send(Ok(()));
+                reply.send(Ok(()));
+            }
+            SqliteCommand::Shutdown {
+                purge_and_vacuum,
+                reply,
+            } => {
+                let res = if purge_and_vacuum {
+                    let r = Self::purge_and_vacuum_conn(conn, &[], || {
+                        let mut guard = archived_count.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.committed = 0;
+                        guard.pending_persist = 0;
+                    });
+                    if r.is_ok() {
+                        *startup_floor_id = 0;
+                    }
+                    r
+                } else {
+                    let checkpoint_res = conn
+                        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                        .map_err(ProxyError::from);
+                    if let Ok(total) = Self::count_sessions_raw(conn) {
+                        let mut guard = archived_count.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.committed = total;
+                        guard.pending_persist = 0;
+                    }
+                    checkpoint_res
+                };
+                reply.send(res);
+                return true;
             }
             #[cfg(test)]
             SqliteCommand::RunWithConn { func, reply } => {
                 func(conn);
-                let _ = reply.send(());
+                reply.send(());
             }
             _ => {}
         }
+        false
     }
 
-    fn init_schema(conn: &Connection) -> Result<(), ProxyError> {
+    fn init_schema(conn: &Connection) -> Result<u64, ProxyError> {
         conn.execute_batch(
             "PRAGMA busy_timeout = 5000;
              PRAGMA journal_mode = WAL;
@@ -533,7 +826,15 @@ impl SqliteArchive {
         )?;
 
         Self::ensure_annotation_columns(conn)?;
-        Ok(())
+        let pre_cleanup_max_id = Self::max_persisted_session_id_conn(conn)?;
+        conn.execute(
+            "DELETE FROM offloaded_bodies WHERE is_response IN (?1, ?2)",
+            params![
+                OFFLOAD_KIND_BREAKPOINT_REQUEST,
+                OFFLOAD_KIND_BREAKPOINT_RESPONSE
+            ],
+        )?;
+        Ok(pre_cleanup_max_id)
     }
 
     /// Idempotent migration for pre-existing `sessions.sqlite` archives created before
@@ -589,7 +890,20 @@ impl SqliteArchive {
         if sessions.is_empty() {
             return Ok(());
         }
-        self.send_cmd(SqliteCommand::EnqueuePersistBatch(sessions))
+        let batch_len = sessions.len();
+        self.send_with_fence_sync(SqliteCommand::EnqueuePersistBatch(sessions), batch_len)
+    }
+
+    pub async fn enqueue_persist_batch_async(
+        &self,
+        sessions: Vec<SessionDetail>,
+    ) -> Result<(), ProxyError> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        let batch_len = sessions.len();
+        self.send_with_fence_async(SqliteCommand::EnqueuePersistBatch(sessions), batch_len)
+            .await
     }
 
     pub fn persist_batch(&self, sessions: &[SessionDetail]) -> Result<usize, ProxyError> {
@@ -626,7 +940,7 @@ impl SqliteArchive {
     }
 
     pub fn enqueue_sync_session_if_archived(&self, item: SessionDetail) -> Result<(), ProxyError> {
-        self.send_cmd(SqliteCommand::EnqueueSyncIfArchived(Box::new(item)))
+        self.enqueue_nonblocking(SqliteCommand::EnqueueSyncIfArchived(Box::new(item)))
     }
 
     /// Synchronizes updated user annotations (`comment` / `marked_color`) directly into SQLite
@@ -634,6 +948,15 @@ impl SqliteArchive {
     pub fn sync_session_if_archived(&self, item: &SessionDetail) -> Result<bool, ProxyError> {
         let owned = Box::new(item.clone());
         self.call_sync(|reply| SqliteCommand::SyncIfArchived { item: owned, reply })?
+    }
+
+    pub async fn sync_session_if_archived_async(
+        &self,
+        item: &SessionDetail,
+    ) -> Result<bool, ProxyError> {
+        let owned = Box::new(item.clone());
+        self.call_async(|reply| SqliteCommand::SyncIfArchived { item: owned, reply })
+            .await?
     }
 
     fn update_session_annotations_conn(
@@ -692,6 +1015,50 @@ impl SqliteArchive {
             marked_color,
             reply,
         })?
+    }
+
+    pub async fn update_session_annotations_async(
+        &self,
+        id: u64,
+        comment: Option<String>,
+        marked_color: Option<String>,
+    ) -> Result<Option<SessionSummary>, ProxyError> {
+        self.call_async(|reply| SqliteCommand::UpdateAnnotations {
+            id,
+            comment,
+            marked_color,
+            reply,
+        })
+        .await?
+    }
+
+    pub(crate) fn submit_update_session_annotations_sync(
+        &self,
+        id: u64,
+        comment: Option<String>,
+        marked_color: Option<String>,
+    ) -> Result<mpsc::Receiver<Result<Option<SessionSummary>, ProxyError>>, ProxyError> {
+        self.submit_sync(|reply| SqliteCommand::UpdateAnnotations {
+            id,
+            comment,
+            marked_color,
+            reply,
+        })
+    }
+
+    pub(crate) async fn submit_update_session_annotations_async(
+        &self,
+        id: u64,
+        comment: Option<String>,
+        marked_color: Option<String>,
+    ) -> Result<oneshot::Receiver<Result<Option<SessionSummary>, ProxyError>>, ProxyError> {
+        self.submit_async(|reply| SqliteCommand::UpdateAnnotations {
+            id,
+            comment,
+            marked_color,
+            reply,
+        })
+        .await
     }
 
     fn decode_archived_row(
@@ -778,6 +1145,14 @@ impl SqliteArchive {
         self.call_sync(|reply| SqliteCommand::LoadSessionById { id, reply })?
     }
 
+    pub async fn load_session_by_id_async(
+        &self,
+        id: u64,
+    ) -> Result<Option<SessionDetail>, ProxyError> {
+        self.call_async(|reply| SqliteCommand::LoadSessionById { id, reply })
+            .await?
+    }
+
     fn load_archived_page_after_conn(
         conn: &Connection,
         after_id: Option<u64>,
@@ -852,6 +1227,20 @@ impl SqliteArchive {
         })
     }
 
+    pub async fn enqueue_save_offloaded_body_by_kind_async(
+        &self,
+        session_id: u64,
+        kind: i64,
+        bytes: Vec<u8>,
+    ) -> Result<(), ProxyError> {
+        self.send_cmd_async(SqliteCommand::EnqueueSaveOffloadedBody {
+            session_id,
+            kind,
+            bytes,
+        })
+        .await
+    }
+
     pub fn save_offloaded_body_by_kind(
         &self,
         session_id: u64,
@@ -910,6 +1299,19 @@ impl SqliteArchive {
         })?
     }
 
+    pub async fn load_offloaded_body_by_kind_async(
+        &self,
+        session_id: u64,
+        kind: i64,
+    ) -> Result<Option<Vec<u8>>, ProxyError> {
+        self.call_async(|reply| SqliteCommand::LoadOffloadedBody {
+            session_id,
+            kind,
+            reply,
+        })
+        .await?
+    }
+
     pub fn load_offloaded_body(
         &self,
         session_id: u64,
@@ -921,6 +1323,19 @@ impl SqliteArchive {
             OFFLOAD_KIND_REQUEST
         };
         self.load_offloaded_body_by_kind(session_id, kind)
+    }
+
+    pub async fn load_offloaded_body_async(
+        &self,
+        session_id: u64,
+        is_response: bool,
+    ) -> Result<Option<Vec<u8>>, ProxyError> {
+        let kind = if is_response {
+            OFFLOAD_KIND_RESPONSE
+        } else {
+            OFFLOAD_KIND_REQUEST
+        };
+        self.load_offloaded_body_by_kind_async(session_id, kind).await
     }
 
     fn has_offloaded_body_conn(
@@ -949,6 +1364,24 @@ impl SqliteArchive {
             kind,
             reply,
         })?
+    }
+
+    pub async fn has_offloaded_body_async(
+        &self,
+        session_id: u64,
+        is_response: bool,
+    ) -> Result<bool, ProxyError> {
+        let kind = if is_response {
+            OFFLOAD_KIND_RESPONSE
+        } else {
+            OFFLOAD_KIND_REQUEST
+        };
+        self.call_async(|reply| SqliteCommand::HasOffloadedBody {
+            session_id,
+            kind,
+            reply,
+        })
+        .await?
     }
 
     fn delete_offloaded_body_conn(
@@ -986,7 +1419,7 @@ impl SqliteArchive {
         session_id: u64,
         kind: i64,
     ) -> Result<(), ProxyError> {
-        self.send_cmd(SqliteCommand::EnqueueDeleteOffloadedBody { session_id, kind })
+        self.enqueue_nonblocking(SqliteCommand::EnqueueDeleteOffloadedBody { session_id, kind })
     }
 
     pub fn enqueue_delete_offloaded_bodies_by_kind(
@@ -996,15 +1429,28 @@ impl SqliteArchive {
         if keys.is_empty() {
             return Ok(());
         }
-        self.send_cmd(SqliteCommand::EnqueueDeleteOffloadedBodies(keys))
+        self.enqueue_nonblocking(SqliteCommand::EnqueueDeleteOffloadedBodies(keys))
+    }
+
+    pub fn enqueue_delete_many_nonblocking(&self, ids: Vec<u64>) -> Result<(), ProxyError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.enqueue_nonblocking(SqliteCommand::EnqueueDeleteMany(ids))
     }
 
     fn delete_unarchived_offloaded_bodies_conn(conn: &Connection) -> Result<usize, ProxyError> {
         let removed = conn.execute(
             "DELETE FROM offloaded_bodies
-             WHERE is_response IN (0, 1)
-               AND session_id NOT IN (SELECT id FROM captured_sessions)",
-            [],
+             WHERE is_response IN (?1, ?2)
+                OR (is_response IN (?3, ?4)
+                    AND session_id NOT IN (SELECT id FROM captured_sessions))",
+            params![
+                OFFLOAD_KIND_BREAKPOINT_REQUEST,
+                OFFLOAD_KIND_BREAKPOINT_RESPONSE,
+                OFFLOAD_KIND_REQUEST,
+                OFFLOAD_KIND_RESPONSE
+            ],
         )?;
         Ok(removed)
     }
@@ -1013,7 +1459,20 @@ impl SqliteArchive {
         self.call_sync(|reply| SqliteCommand::DeleteUnarchivedOffloadedBodies { reply })?
     }
 
-    pub fn database_size_bytes(&self, db_path: &Path) -> u64 {
+    pub(crate) fn submit_delete_unarchived_offloaded_bodies_sync(
+        &self,
+    ) -> Result<mpsc::Receiver<Result<usize, ProxyError>>, ProxyError> {
+        self.submit_sync(|reply| SqliteCommand::DeleteUnarchivedOffloadedBodies { reply })
+    }
+
+    pub(crate) async fn submit_delete_unarchived_offloaded_bodies_async(
+        &self,
+    ) -> Result<oneshot::Receiver<Result<usize, ProxyError>>, ProxyError> {
+        self.submit_async(|reply| SqliteCommand::DeleteUnarchivedOffloadedBodies { reply })
+            .await
+    }
+
+    pub fn database_files_size_bytes(db_path: &Path) -> u64 {
         let mut total = 0u64;
         if let Ok(meta) = std::fs::metadata(db_path) {
             total = total.saturating_add(meta.len());
@@ -1026,11 +1485,40 @@ impl SqliteArchive {
                 total = total.saturating_add(meta.len());
             }
         }
-        if total > 0 {
+        total
+    }
+
+    pub fn database_size_bytes(&self, db_path: &Path) -> u64 {
+        let total = Self::database_files_size_bytes(db_path);
+        if total > 0 || self.is_shut_down() {
             return total;
         }
         self.call_sync(|reply| SqliteCommand::DatabaseSizeFallback { reply })
             .unwrap_or(0)
+    }
+
+    pub async fn database_size_fallback_async(&self) -> u64 {
+        if self.is_shut_down() {
+            return 0;
+        }
+        self.call_async(|reply| SqliteCommand::DatabaseSizeFallback { reply })
+            .await
+            .unwrap_or(0)
+    }
+
+    fn delete_many_tx(conn: &Connection, ids: &[u64]) -> Result<usize, ProxyError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut stmt = conn.prepare_cached("DELETE FROM captured_sessions WHERE id = ?1")?;
+        let mut body_stmt =
+            conn.prepare_cached("DELETE FROM offloaded_bodies WHERE session_id = ?1")?;
+        let mut removed = 0usize;
+        for &id in ids {
+            removed += stmt.execute(params![id as i64])?;
+            body_stmt.execute(params![id as i64])?;
+        }
+        Ok(removed)
     }
 
     fn delete_many_conn(conn: &mut Connection, ids: &[u64]) -> Result<usize, ProxyError> {
@@ -1038,18 +1526,7 @@ impl SqliteArchive {
             return Ok(0);
         }
         let tx = conn.transaction()?;
-        let mut removed = 0usize;
-        {
-            let mut stmt =
-                tx.prepare_cached("DELETE FROM captured_sessions WHERE id = ?1")?;
-            let mut body_stmt = tx.prepare_cached(
-                "DELETE FROM offloaded_bodies WHERE session_id = ?1 AND is_response IN (0, 1)",
-            )?;
-            for &id in ids {
-                removed += stmt.execute(params![id as i64])?;
-                body_stmt.execute(params![id as i64])?;
-            }
-        }
+        let removed = Self::delete_many_tx(&tx, ids)?;
         tx.commit()?;
         Ok(removed)
     }
@@ -1062,13 +1539,28 @@ impl SqliteArchive {
         self.call_sync(|reply| SqliteCommand::DeleteMany { ids: owned, reply })?
     }
 
+    pub(crate) fn submit_delete_many_sync(
+        &self,
+        ids: Vec<u64>,
+    ) -> Result<mpsc::Receiver<Result<usize, ProxyError>>, ProxyError> {
+        self.submit_sync(|reply| SqliteCommand::DeleteMany { ids, reply })
+    }
+
+    pub(crate) async fn submit_delete_many_async(
+        &self,
+        ids: Vec<u64>,
+    ) -> Result<oneshot::Receiver<Result<usize, ProxyError>>, ProxyError> {
+        self.submit_async(|reply| SqliteCommand::DeleteMany { ids, reply })
+            .await
+    }
+
     fn max_persisted_session_id_conn(conn: &Connection) -> Result<u64, ProxyError> {
         let max_id: i64 = conn.query_row(
             "SELECT COALESCE(MAX(m), 0)
              FROM (
                  SELECT MAX(id) AS m FROM captured_sessions
                  UNION ALL
-                 SELECT MAX(session_id) AS m FROM offloaded_bodies WHERE is_response IN (0, 1)
+                 SELECT MAX(session_id) AS m FROM offloaded_bodies
              )",
             [],
             |r| r.get(0),
@@ -1082,22 +1574,20 @@ impl SqliteArchive {
 
     pub fn purge_and_vacuum(&self) -> Result<(), ProxyError> {
         self.call_sync(|reply| SqliteCommand::PurgeAndVacuum {
-            preserved_offloaded_keys: Vec::new(),
-            include_breakpoints: true,
+            preserved_offloaded_kinds: Vec::new(),
+            reset_startup_floor: true,
             reply,
         })?
     }
 
     fn purge_and_vacuum_conn(
         conn: &mut Connection,
-        preserved_offloaded_keys: &[(u64, bool)],
-        include_breakpoints: bool,
+        preserved_offloaded_kinds: &[(u64, i64)],
+        on_rows_purged: impl FnOnce(),
     ) -> Result<(), ProxyError> {
         let tx = conn.transaction()?;
-        if include_breakpoints && preserved_offloaded_keys.is_empty() {
+        if preserved_offloaded_kinds.is_empty() {
             tx.execute("DELETE FROM offloaded_bodies;", [])?;
-        } else if preserved_offloaded_keys.is_empty() {
-            tx.execute("DELETE FROM offloaded_bodies WHERE is_response IN (0, 1);", [])?;
         } else {
             tx.execute_batch(
                 "CREATE TEMP TABLE IF NOT EXISTS _preserve_offloaded (
@@ -1112,39 +1602,24 @@ impl SqliteArchive {
                     "INSERT OR IGNORE INTO _preserve_offloaded (session_id, is_response)
                      VALUES (?1, ?2)",
                 )?;
-                for &(session_id, is_response) in preserved_offloaded_keys {
-                    stmt.execute(params![
-                        session_id as i64,
-                        if is_response { 1i64 } else { 0i64 }
-                    ])?;
+                for &(session_id, kind) in preserved_offloaded_kinds {
+                    stmt.execute(params![session_id as i64, kind])?;
                 }
             }
-            if include_breakpoints {
-                tx.execute(
-                    "DELETE FROM offloaded_bodies
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM _preserve_offloaded p
-                         WHERE p.session_id = offloaded_bodies.session_id
-                           AND p.is_response = offloaded_bodies.is_response
-                     );",
-                    [],
-                )?;
-            } else {
-                tx.execute(
-                    "DELETE FROM offloaded_bodies
-                     WHERE is_response IN (0, 1)
-                       AND NOT EXISTS (
-                         SELECT 1 FROM _preserve_offloaded p
-                         WHERE p.session_id = offloaded_bodies.session_id
-                           AND p.is_response = offloaded_bodies.is_response
-                     );",
-                    [],
-                )?;
-            }
+            tx.execute(
+                "DELETE FROM offloaded_bodies
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM _preserve_offloaded p
+                     WHERE p.session_id = offloaded_bodies.session_id
+                       AND p.is_response = offloaded_bodies.is_response
+                 );",
+                [],
+            )?;
             tx.execute("DROP TABLE _preserve_offloaded;", [])?;
         }
         tx.execute("DELETE FROM captured_sessions;", [])?;
         tx.commit()?;
+        on_rows_purged();
 
         conn.execute_batch(
             "PRAGMA wal_checkpoint(TRUNCATE);
@@ -1158,12 +1633,55 @@ impl SqliteArchive {
         &self,
         preserved_offloaded_keys: &[(u64, bool)],
     ) -> Result<(), ProxyError> {
-        let owned = preserved_offloaded_keys.to_vec();
+        let mapped: Vec<(u64, i64)> = preserved_offloaded_keys
+            .iter()
+            .map(|&(session_id, is_response)| {
+                (
+                    session_id,
+                    if is_response {
+                        OFFLOAD_KIND_RESPONSE
+                    } else {
+                        OFFLOAD_KIND_REQUEST
+                    },
+                )
+            })
+            .collect();
+        self.purge_and_vacuum_preserving_kinds(&mapped)
+    }
+
+    pub fn purge_and_vacuum_preserving_kinds(
+        &self,
+        preserved_offloaded_kinds: &[(u64, i64)],
+    ) -> Result<(), ProxyError> {
+        let owned = preserved_offloaded_kinds.to_vec();
         self.call_sync(|reply| SqliteCommand::PurgeAndVacuum {
-            preserved_offloaded_keys: owned,
-            include_breakpoints: false,
+            preserved_offloaded_kinds: owned,
+            reset_startup_floor: false,
             reply,
         })?
+    }
+
+    pub(crate) fn submit_purge_and_vacuum_preserving_kinds_sync(
+        &self,
+        preserved_offloaded_kinds: Vec<(u64, i64)>,
+    ) -> Result<mpsc::Receiver<Result<(), ProxyError>>, ProxyError> {
+        self.submit_sync(|reply| SqliteCommand::PurgeAndVacuum {
+            preserved_offloaded_kinds,
+            reset_startup_floor: false,
+            reply,
+        })
+    }
+
+    pub(crate) async fn submit_purge_and_vacuum_preserving_kinds_async(
+        &self,
+        preserved_offloaded_kinds: Vec<(u64, i64)>,
+    ) -> Result<oneshot::Receiver<Result<(), ProxyError>>, ProxyError> {
+        self.submit_async(|reply| SqliteCommand::PurgeAndVacuum {
+            preserved_offloaded_kinds,
+            reset_startup_floor: false,
+            reply,
+        })
+        .await
     }
 
     fn count_sessions_raw(conn: &Connection) -> Result<usize, ProxyError> {
@@ -1188,6 +1706,11 @@ impl SqliteArchive {
 
     pub fn flush(&self) -> Result<(), ProxyError> {
         self.call_sync(|reply| SqliteCommand::Flush { reply })?
+    }
+
+    pub async fn flush_async(&self) -> Result<(), ProxyError> {
+        self.call_async(|reply| SqliteCommand::Flush { reply })
+            .await?
     }
 
     #[cfg(test)]
@@ -1614,5 +2137,196 @@ mod tests {
 
         drop(archive);
         cleanup(&tmp_path);
+    }
+
+    fn sqlite_conc_temp_path(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "fluxproxy_{tag}_{}_{nanos}.sqlite",
+            std::process::id()
+        ))
+    }
+
+    fn cleanup_sqlite_conc_path(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let base = path.as_os_str();
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = base.to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(sidecar);
+        }
+    }
+
+    #[test]
+    fn conc05_init_schema_cleans_crash_breakpoint_blobs_and_preserves_max_id() {
+        let tmp_path = sqlite_conc_temp_path("conc05_init_cleanup");
+        cleanup_sqlite_conc_path(&tmp_path);
+
+        {
+            let archive = SqliteArchive::open(&tmp_path).expect("open initial archive");
+            archive
+                .persist_batch(&[sample_detail(10, None, None)])
+                .unwrap();
+            archive
+                .save_offloaded_body_by_kind(10, OFFLOAD_KIND_REQUEST, b"req-10")
+                .unwrap();
+            archive
+                .save_offloaded_body_by_kind(55, OFFLOAD_KIND_BREAKPOINT_REQUEST, b"crash-bp-req")
+                .unwrap();
+            archive
+                .save_offloaded_body_by_kind(99, OFFLOAD_KIND_BREAKPOINT_RESPONSE, b"crash-bp-resp")
+                .unwrap();
+            archive.flush().unwrap();
+            assert_eq!(archive.max_persisted_session_id().unwrap(), 99);
+        }
+
+        let reopened = SqliteArchive::open(&tmp_path).expect("reopen after simulated crash");
+        assert_eq!(
+            reopened
+                .load_offloaded_body_by_kind(55, OFFLOAD_KIND_BREAKPOINT_REQUEST)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened
+                .load_offloaded_body_by_kind(99, OFFLOAD_KIND_BREAKPOINT_RESPONSE)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            reopened
+                .load_offloaded_body_by_kind(10, OFFLOAD_KIND_REQUEST)
+                .unwrap()
+                .as_deref(),
+            Some(b"req-10".as_slice())
+        );
+        assert_eq!(
+            reopened.max_persisted_session_id().unwrap(),
+            99,
+            "pre-cleanup max session ID must remain protected against ID reuse"
+        );
+
+        drop(reopened);
+        cleanup_sqlite_conc_path(&tmp_path);
+    }
+
+    #[test]
+    fn conc05_delete_unarchived_delete_many_and_purge_preserving_remove_dangling_breakpoint_blobs() {
+        let tmp_path = sqlite_conc_temp_path("conc05_cleanup_queries");
+        cleanup_sqlite_conc_path(&tmp_path);
+
+        let archive = SqliteArchive::open(&tmp_path).expect("open sqlite archive");
+        archive
+            .persist_batch(&[
+                sample_detail(1, None, None),
+                sample_detail(5, None, None),
+            ])
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(1, OFFLOAD_KIND_REQUEST, b"req-1")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(1, OFFLOAD_KIND_BREAKPOINT_REQUEST, b"bp-req-1")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(2, OFFLOAD_KIND_BREAKPOINT_RESPONSE, b"bp-resp-2")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(3, OFFLOAD_KIND_BREAKPOINT_REQUEST, b"bp-req-3")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(4, OFFLOAD_KIND_REQUEST, b"unarchived-req-4")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(5, OFFLOAD_KIND_REQUEST, b"req-5")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(5, OFFLOAD_KIND_BREAKPOINT_REQUEST, b"dangling-bp-5")
+            .unwrap();
+
+        // delete_many removes all offloaded kinds (including 2/3) for target IDs
+        assert_eq!(archive.delete_many(&[1]).unwrap(), 1);
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(1, OFFLOAD_KIND_REQUEST)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(1, OFFLOAD_KIND_BREAKPOINT_REQUEST)
+                .unwrap(),
+            None
+        );
+
+        // delete_unarchived_offloaded_bodies purges all IN (2, 3) rows + orphan IN (0, 1) rows
+        archive.delete_unarchived_offloaded_bodies().unwrap();
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(2, OFFLOAD_KIND_BREAKPOINT_RESPONSE)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(3, OFFLOAD_KIND_BREAKPOINT_REQUEST)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(4, OFFLOAD_KIND_REQUEST)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(5, OFFLOAD_KIND_BREAKPOINT_REQUEST)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(5, OFFLOAD_KIND_REQUEST)
+                .unwrap()
+                .as_deref(),
+            Some(b"req-5".as_slice())
+        );
+
+        // purge_and_vacuum_preserving_kinds keeps explicitly active breakpoints while dropping orphans
+        archive
+            .save_offloaded_body_by_kind(7, OFFLOAD_KIND_BREAKPOINT_REQUEST, b"active-bp-7")
+            .unwrap();
+        archive
+            .save_offloaded_body_by_kind(8, OFFLOAD_KIND_BREAKPOINT_RESPONSE, b"orphan-bp-8")
+            .unwrap();
+        archive
+            .purge_and_vacuum_preserving_kinds(&[(7, OFFLOAD_KIND_BREAKPOINT_REQUEST)])
+            .unwrap();
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(7, OFFLOAD_KIND_BREAKPOINT_REQUEST)
+                .unwrap()
+                .as_deref(),
+            Some(b"active-bp-7".as_slice())
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(8, OFFLOAD_KIND_BREAKPOINT_RESPONSE)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            archive
+                .load_offloaded_body_by_kind(5, OFFLOAD_KIND_REQUEST)
+                .unwrap(),
+            None
+        );
+
+        drop(archive);
+        cleanup_sqlite_conc_path(&tmp_path);
     }
 }

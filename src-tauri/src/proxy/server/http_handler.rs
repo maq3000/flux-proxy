@@ -682,7 +682,8 @@ pub(super) async fn handle_intercepted_request(
             client_proc.as_ref(),
             &client_conn,
             &ctx,
-        );
+        )
+        .await;
     }
 
     // 0a. Bandwidth Throttling: Offline mode blocks outbound HTTP/HTTPS/WS traffic immediately
@@ -737,7 +738,8 @@ pub(super) async fn handle_intercepted_request(
             Some(err_timings),
             Some(err_stats),
             msg,
-        );
+        )
+        .await;
     }
 
     // 0b. Enforce TLS policy against inner Host / HTTP/2 :authority in ALL MITM modes (InterceptAll & TargetedOnly)
@@ -923,7 +925,7 @@ pub(super) async fn handle_intercepted_request(
                 timings: Some(err_timings),
                 transfer_stats: Some(err_stats),
             };
-            record_completed_session(&ctx, detail, None, Some(msg.as_bytes()));
+            record_completed_session(&ctx, detail, None, Some(msg.as_bytes())).await;
             return plain_response(StatusCode::PAYLOAD_TOO_LARGE, &msg);
         }
         Err(RequestBodyReadError::Transport(err)) => {
@@ -968,7 +970,8 @@ pub(super) async fn handle_intercepted_request(
                 Some(err_timings),
                 Some(err_stats),
                 msg,
-            );
+            )
+            .await;
         }
     };
     let client_done_req_instant = Instant::now();
@@ -1021,48 +1024,58 @@ pub(super) async fn handle_intercepted_request(
         )
         .await;
         total_bp_pause_ms += elapsed_ms(bp_start);
-        if bp_res.is_err() {
-            let msg = "Aborted at Live Breakpoint (Before Request)".to_string();
-            if client_conn.is_capture_suppressed() {
-                return plain_response(StatusCode::BAD_GATEWAY, &msg);
+        match bp_res {
+            RequestBreakpointOutcome::Continued => {}
+            RequestBreakpointOutcome::CancelledByDelete => {
+                return plain_response(
+                    StatusCode::BAD_GATEWAY,
+                    "Session removed while paused at Live Breakpoint",
+                );
             }
-            let (err_timings, err_stats) = build_error_timings_and_stats(
-                start,
-                start_utc,
-                &client_conn,
-                client_reused,
-                client_tls_ms,
-                client_read_ms,
-                &client_http_ver,
-                req_headers_bytes,
-                req_vec.len(),
-                msg.len(),
-                total_bp_pause_ms,
-                total_script_hook_ms,
-                None,
-            );
-            return record_and_return_error_with_telemetry(
-                &ctx,
-                session_id,
-                &scheme_str,
-                &method_str,
-                &host_header,
-                &path_and_query,
-                &full_url,
-                req_headers,
-                Bytes::from(req_vec),
-                start,
-                timestamp,
-                client_addr,
-                client_proc.as_ref(),
-                false,
-                true,
-                StatusCode::BAD_GATEWAY,
-                None,
-                Some(err_timings),
-                Some(err_stats),
-                msg,
-            );
+            RequestBreakpointOutcome::Aborted => {
+                let msg = "Aborted at Live Breakpoint (Before Request)".to_string();
+                if client_conn.is_capture_suppressed() {
+                    return plain_response(StatusCode::BAD_GATEWAY, &msg);
+                }
+                let (err_timings, err_stats) = build_error_timings_and_stats(
+                    start,
+                    start_utc,
+                    &client_conn,
+                    client_reused,
+                    client_tls_ms,
+                    client_read_ms,
+                    &client_http_ver,
+                    req_headers_bytes,
+                    req_vec.len(),
+                    msg.len(),
+                    total_bp_pause_ms,
+                    total_script_hook_ms,
+                    None,
+                );
+                return record_and_return_error_with_telemetry(
+                    &ctx,
+                    session_id,
+                    &scheme_str,
+                    &method_str,
+                    &host_header,
+                    &path_and_query,
+                    &full_url,
+                    req_headers,
+                    Bytes::from(req_vec),
+                    start,
+                    timestamp,
+                    client_addr,
+                    client_proc.as_ref(),
+                    false,
+                    true,
+                    StatusCode::BAD_GATEWAY,
+                    None,
+                    Some(err_timings),
+                    Some(err_stats),
+                    msg,
+                )
+                .await;
+            }
         }
         body_bytes = Bytes::from(req_vec);
         req_headers_bytes =
@@ -1177,7 +1190,8 @@ pub(super) async fn handle_intercepted_request(
                 let capped_req = &body_bytes[..body_bytes.len().min(MAX_CAPTURED_BODY_BYTES)];
                 let capped_mock = &mock_bytes[..mock_bytes.len().min(MAX_CAPTURED_BODY_BYTES)];
                 if !client_conn.is_capture_suppressed() {
-                    record_completed_session(&ctx, detail, Some(capped_req), Some(capped_mock));
+                    record_completed_session(&ctx, detail, Some(capped_req), Some(capped_mock))
+                        .await;
                 }
 
                 let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
@@ -1273,7 +1287,8 @@ pub(super) async fn handle_intercepted_request(
             let capped_req = &body_bytes[..body_bytes.len().min(MAX_CAPTURED_BODY_BYTES)];
             let capped_mock = &mock_bytes[..mock_bytes.len().min(MAX_CAPTURED_BODY_BYTES)];
             if !client_conn.is_capture_suppressed() {
-                record_completed_session(&ctx, mock_detail, Some(capped_req), Some(capped_mock));
+                record_completed_session(&ctx, mock_detail, Some(capped_req), Some(capped_mock))
+                    .await;
             }
 
             let strip_alt_svc = ctx.filters.is_strip_alt_svc_enabled();
@@ -1390,7 +1405,8 @@ pub(super) async fn handle_intercepted_request(
                     Some(err_timings),
                     Some(err_stats),
                     msg,
-                );
+                )
+                .await;
             }
         }
     } else {
@@ -1423,7 +1439,8 @@ pub(super) async fn handle_intercepted_request(
             req_headers.clone(),
             &body_bytes,
             upstream_target.remapped_to.clone(),
-        );
+        )
+        .await;
     }
     let mut in_flight_guard = super::InFlightSessionGuard::new_with_lifecycle(
         Arc::clone(&ctx),
@@ -1475,7 +1492,8 @@ pub(super) async fn handle_intercepted_request(
             Some(err_timings),
             Some(err_stats),
             msg,
-        );
+        )
+        .await;
     }
     if !body_bytes.is_empty() {
         if let Err(err) = ctx.throttle.throttle_bytes(body_bytes.len(), false).await {
@@ -1520,7 +1538,8 @@ pub(super) async fn handle_intercepted_request(
                 Some(err_timings),
                 Some(err_stats),
                 msg,
-            );
+            )
+            .await;
         }
     }
 
@@ -1600,7 +1619,8 @@ pub(super) async fn handle_intercepted_request(
                 Some(err_stats),
                 msg,
                 Some(proxy_err_code),
-            );
+            )
+            .await;
         }
     };
 
@@ -1792,7 +1812,7 @@ pub(super) async fn handle_intercepted_request(
 
         in_flight_guard.disarm();
         if !client_conn.is_capture_suppressed() {
-            record_completed_session(&ctx, initial_detail, Some(capped_req), None);
+            record_completed_session(&ctx, initial_detail, Some(capped_req), None).await;
         }
 
         let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Frame<Bytes>, ProxyBodyError>>(64);
@@ -2110,12 +2130,10 @@ pub(super) async fn handle_intercepted_request(
                     } else {
                         None
                     };
-                let _ = sse_ctx.store.finalize_sse_stream(
-                    session_id,
-                    end_ms,
-                    trailing_event,
-                    MAX_SSE_EVENTS,
-                );
+                let _ = sse_ctx
+                    .store
+                    .finalize_sse_stream_async(session_id, end_ms, trailing_event, MAX_SSE_EVENTS)
+                    .await;
                 let done_instant = Instant::now();
                 let done_at = timestamp_at_instant(start, start_utc, done_instant);
                 let download_ms = duration_ms_f64(
@@ -2227,7 +2245,8 @@ pub(super) async fn handle_intercepted_request(
             capture_text_preview,
             prefix_chunks: Vec::new(),
             upstream_resp_body,
-        });
+        })
+        .await;
     }
 
     // 4c. Standard Buffered Upstream Response (+ Seamless Stream Spill at >2 MiB for Chunked + Live Breakpoint After Response)
@@ -2293,7 +2312,8 @@ pub(super) async fn handle_intercepted_request(
                 capture_text_preview,
                 prefix_chunks: prefix,
                 upstream_resp_body: remaining,
-            });
+            })
+            .await;
         }
         Err(err) => {
             let (err_status, bytes_read, err_msg) = match err {
@@ -2354,7 +2374,8 @@ pub(super) async fn handle_intercepted_request(
                 Some(base_timings),
                 Some(base_stats),
                 err_msg,
-            );
+            )
+            .await;
         }
     };
 
@@ -2465,6 +2486,13 @@ pub(super) async fn handle_intercepted_request(
         )
         .await;
         total_bp_pause_ms += elapsed_ms(bp_resp_start);
+        if bp_outcome.cancelled_by_delete {
+            in_flight_guard.disarm();
+            return plain_response(
+                StatusCode::BAD_GATEWAY,
+                "Session removed while paused at Live Breakpoint",
+            );
+        }
         if bp_outcome.aborted {
             let msg = "Aborted at Live Breakpoint (After Response)".to_string();
             in_flight_guard.disarm();
@@ -2505,7 +2533,8 @@ pub(super) async fn handle_intercepted_request(
                 Some(base_timings),
                 Some(base_stats),
                 msg,
-            );
+            )
+            .await;
         }
         if bp_outcome.headers_changed {
             if let Some(ct_hdr) = resp_headers
@@ -2621,7 +2650,7 @@ pub(super) async fn handle_intercepted_request(
 
     in_flight_guard.disarm();
     if !client_conn.is_capture_suppressed() {
-        record_completed_session(&ctx, detail, Some(capped_req), Some(capped_resp));
+        record_completed_session(&ctx, detail, Some(capped_req), Some(capped_resp)).await;
     }
 
     let has_trailers = resp_trailers.as_ref().is_some_and(|t| !t.is_empty());
@@ -2747,7 +2776,9 @@ struct RawBodyStreamParams {
     upstream_resp_body: Incoming,
 }
 
-fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<ProxyBoxBody> {
+async fn build_and_spawn_raw_stream_response(
+    params: RawBodyStreamParams,
+) -> Response<ProxyBoxBody> {
     let RawBodyStreamParams {
         ctx,
         session_id,
@@ -2856,6 +2887,7 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
 
     let (initial_recorded, initial_clear_epoch) = if !client_conn.is_capture_suppressed() {
         record_completed_session_with_epoch(&ctx, initial_detail.clone(), Some(capped_req), None)
+            .await
     } else {
         (false, ctx.store.clear_epoch())
     };
@@ -3066,7 +3098,7 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
         if stream_ctx.store.clear_epoch() != initial_clear_epoch {
             return;
         }
-        let existing_detail = stream_ctx.store.get(session_id);
+        let existing_detail = stream_ctx.store.get_async(session_id).await;
         if initial_recorded && existing_detail.is_none() {
             return;
         }
@@ -3125,7 +3157,8 @@ fn build_and_spawn_raw_stream_response(params: RawBodyStreamParams) -> Response<
                 req_body_for_deferred_end.as_deref(),
                 initial_clear_epoch,
                 initial_recorded,
-            );
+            )
+            .await;
         }
     });
 

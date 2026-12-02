@@ -1443,16 +1443,17 @@ async fn bug01_clear_during_streaming_response_does_not_resurrect_session_with_m
         found.expect("Phase 1 streaming session (status=200) must be visible in store")
     };
 
-    let phase1_detail = store.get(session_id).expect("Phase 1 detail");
+    let phase1_detail = store.get_async(session_id).await.expect("Phase 1 detail");
     assert!(phase1_detail.request_body_offloaded);
     let loaded_req = store
-        .load_session_body(session_id, false)
+        .load_session_body_async(session_id, false)
+        .await
         .expect("offloaded request body readable before Clear");
     assert_eq!(loaded_req.body_size, heavy_req_len);
 
     // Trigger Clear mid-stream (deletes RAM entry and offloaded (id, 0) blob, bumps clear_epoch)
     let epoch_before = store.clear_epoch();
-    store.clear();
+    store.clear_async().await;
     assert_eq!(store.len(), 0);
     assert_eq!(store.clear_epoch(), epoch_before + 1);
 
@@ -1467,7 +1468,7 @@ async fn bug01_clear_during_streaming_response_does_not_resurrect_session_with_m
         0,
         "Phase 2 stream finalization must NOT resurrect a session cleared mid-stream"
     );
-    assert!(store.get(session_id).is_none());
+    assert!(store.get_async(session_id).await.is_none());
 
     // Defense-in-depth check on TrafficStore directly: missing (id, 0) blob clears `request_body_offloaded`
     let orphan_id = store.allocate_id();
@@ -1476,8 +1477,8 @@ async fn bug01_clear_during_streaming_response_does_not_resurrect_session_with_m
     orphan_detail.request_body_offloaded = true;
     orphan_detail.request_body_base64.clear();
     orphan_detail.request_body_text = None;
-    store.insert_with_bodies(orphan_detail, None, None);
-    let checked = store.get(orphan_id).expect("orphan detail inserted");
+    store.insert_with_bodies_async(orphan_detail, None, None).await;
+    let checked = store.get_async(orphan_id).await.expect("orphan detail inserted");
     assert!(
         !checked.request_body_offloaded,
         "request_body_offloaded must be cleared when offloaded blob (id, 0) does not exist"

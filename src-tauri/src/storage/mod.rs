@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use base64::Engine as _;
 use dashmap::DashMap;
+use tokio::sync::Mutex as TokioMutex;
 
 use crate::models::{
     HeaderPair, LoadedSessionBody, ProxyError, SessionDetail, SessionSummary, SseEventRecord,
@@ -57,6 +58,9 @@ pub struct SseChunkUpdate<'a> {
     pub max_events: usize,
 }
 
+type OffloadCandidates<'a> = (Option<Cow<'a, [u8]>>, Option<Cow<'a, [u8]>>);
+type EvictionBatch = (Vec<(u64, Arc<SessionDetail>)>, Vec<SessionDetail>);
+
 /// Dual-tier traffic store:
 /// 1. Lock-free in-memory `DashMap` Ring Buffer for sub-millisecond capture & inspection.
 /// 2. Embedded WAL-mode SQLite archive (`rusqlite`) for FIFO spill, heavy body offloading, and persistence.
@@ -65,23 +69,22 @@ pub struct TrafficStore {
     sessions: DashMap<u64, Arc<SessionDetail>>,
     sse_streams: DashMap<u64, LiveSseAccumulator>,
     ws_streams: DashMap<u64, LiveWsAccumulator>,
-    sqlite: SqliteArchive,
+    sqlite: Arc<SqliteArchive>,
     db_path: PathBuf,
     clear_db_on_exit_pref_path: PathBuf,
     clear_db_on_exit: AtomicBool,
     exit_purge_executed: AtomicBool,
+    shutdown_fence: AtomicBool,
     clear_pref_lock: Mutex<()>,
     session_retention_limit: RwLock<Option<usize>>,
     dropped_sessions_count: AtomicU64,
-    has_archived_sessions: AtomicBool,
     clear_epoch: AtomicU64,
-    eviction_lock: Mutex<()>,
+    eviction_lock: TokioMutex<()>,
 }
 
 impl TrafficStore {
     pub fn new(db_path: PathBuf) -> Result<Self, ProxyError> {
-        let sqlite = SqliteArchive::open(&db_path)?;
-        let initial_archived = sqlite.cached_session_count() > 0;
+        let sqlite = Arc::new(SqliteArchive::open(&db_path)?);
         let max_persisted_id = sqlite.max_persisted_session_id()?;
         let clear_db_on_exit_pref_path = Self::clear_db_on_exit_pref_path(&db_path);
         let initial_clear_on_exit =
@@ -96,13 +99,52 @@ impl TrafficStore {
             clear_db_on_exit_pref_path,
             clear_db_on_exit: AtomicBool::new(initial_clear_on_exit),
             exit_purge_executed: AtomicBool::new(false),
+            shutdown_fence: AtomicBool::new(false),
             clear_pref_lock: Mutex::new(()),
             session_retention_limit: RwLock::new(Some(DEFAULT_SESSION_RETENTION_LIMIT)),
             dropped_sessions_count: AtomicU64::new(0),
-            has_archived_sessions: AtomicBool::new(initial_archived),
             clear_epoch: AtomicU64::new(0),
-            eviction_lock: Mutex::new(()),
+            eviction_lock: TokioMutex::new(()),
         })
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown_fence.load(Ordering::Acquire) || self.sqlite.is_shut_down()
+    }
+
+    fn has_archived_sessions(&self) -> bool {
+        self.sqlite.cached_session_count() > 0
+    }
+
+    fn lock_eviction_sync(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            loop {
+                if let Ok(guard) = self.eviction_lock.try_lock() {
+                    return guard;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        }
+        self.eviction_lock.blocking_lock()
+    }
+
+    fn clear_ram_state_locked(&self) {
+        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
+        self.sessions.clear();
+        self.sse_streams.clear();
+        self.ws_streams.clear();
+    }
+
+    fn remove_from_ram_locked(&self, ids: &[u64]) -> usize {
+        let mut removed = 0usize;
+        for &id in ids {
+            self.sse_streams.remove(&id);
+            self.ws_streams.remove(&id);
+            if self.sessions.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn clear_db_on_exit_pref_path(db_path: &Path) -> PathBuf {
@@ -144,20 +186,29 @@ impl TrafficStore {
             .unwrap_or(Some(DEFAULT_SESSION_RETENTION_LIMIT))
     }
 
-    pub fn set_retention_limit(&self, limit: Option<usize>) -> Result<(), ProxyError> {
+    fn update_retention_limit_value(&self, limit: Option<usize>) -> Result<(), ProxyError> {
         if matches!(limit, Some(0)) {
             return Err(ProxyError::Custom(
                 "Лимит сессий должен быть больше 0 (или None — без ограничений)".into(),
             ));
         }
-        {
-            let mut guard = self
-                .session_retention_limit
-                .write()
-                .map_err(|_| ProxyError::Custom("Retention limit lock poisoned".into()))?;
-            *guard = limit;
-        }
+        let mut guard = self
+            .session_retention_limit
+            .write()
+            .map_err(|_| ProxyError::Custom("Retention limit lock poisoned".into()))?;
+        *guard = limit;
+        Ok(())
+    }
+
+    pub fn set_retention_limit(&self, limit: Option<usize>) -> Result<(), ProxyError> {
+        self.update_retention_limit_value(limit)?;
         self.enforce_retention_limit_exact();
+        Ok(())
+    }
+
+    pub async fn set_retention_limit_async(&self, limit: Option<usize>) -> Result<(), ProxyError> {
+        self.update_retention_limit_value(limit)?;
+        self.enforce_retention_limit_exact_async().await;
         Ok(())
     }
 
@@ -180,25 +231,114 @@ impl TrafficStore {
         }
     }
 
-    pub fn clear_sqlite_archive(&self, drop_non_matching: bool) -> Result<StorageStats, ProxyError> {
-        let _evict_guard = match self.eviction_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+    pub async fn storage_stats_async(&self, drop_non_matching: bool) -> StorageStats {
+        let db_path = self.db_path.clone();
+        let files_size = tokio::task::spawn_blocking(move || {
+            SqliteArchive::database_files_size_bytes(&db_path)
+        })
+        .await
+        .unwrap_or(0);
+        let sqlite_size_bytes = if files_size > 0 || self.is_shutting_down() {
+            files_size
+        } else {
+            self.sqlite.database_size_fallback_async().await
         };
-        let mut preserved_offloaded_keys = Vec::new();
+        StorageStats {
+            ram_sessions: self.sessions.len(),
+            archived_sessions: self.sqlite.cached_session_count(),
+            sqlite_size_bytes,
+            dropped_sessions_count: self.dropped_sessions_count(),
+            session_retention_limit: self.retention_limit(),
+            drop_non_matching,
+        }
+    }
+
+    fn collect_preserved_offloaded_kinds(&self, active_breakpoint_keys: &[(u64, bool)]) -> Vec<(u64, i64)> {
+        let mut preserved = Vec::new();
         for entry in self.sessions.iter() {
             let detail = entry.value();
+            let id = detail.summary.id;
             if detail.body_offloaded {
-                preserved_offloaded_keys.push((detail.summary.id, true));
+                preserved.push((id, OFFLOAD_KIND_RESPONSE));
             }
             if detail.request_body_offloaded {
-                preserved_offloaded_keys.push((detail.summary.id, false));
+                preserved.push((id, OFFLOAD_KIND_REQUEST));
+            }
+            if detail.summary.breakpoint_paused.is_some() {
+                preserved.push((id, OFFLOAD_KIND_BREAKPOINT_REQUEST));
+                preserved.push((id, OFFLOAD_KIND_BREAKPOINT_RESPONSE));
             }
         }
-        self.sqlite
-            .purge_and_vacuum_preserving(&preserved_offloaded_keys)?;
-        self.has_archived_sessions.store(false, Ordering::Release);
+        for &(id, is_resp) in active_breakpoint_keys {
+            preserved.push((
+                id,
+                if is_resp {
+                    OFFLOAD_KIND_BREAKPOINT_RESPONSE
+                } else {
+                    OFFLOAD_KIND_BREAKPOINT_REQUEST
+                },
+            ));
+        }
+        preserved
+    }
+
+    pub fn clear_sqlite_archive(&self, drop_non_matching: bool) -> Result<StorageStats, ProxyError> {
+        self.clear_sqlite_archive_with_active_breakpoints(drop_non_matching, &[])
+    }
+
+    pub fn clear_sqlite_archive_with_active_breakpoints(
+        &self,
+        drop_non_matching: bool,
+        active_breakpoint_keys: &[(u64, bool)],
+    ) -> Result<StorageStats, ProxyError> {
+        if self.is_shutting_down() {
+            return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+        }
+        let reply_rx = {
+            let _evict_guard = self.lock_eviction_sync();
+            if self.is_shutting_down() {
+                return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+            }
+            let preserved = self.collect_preserved_offloaded_kinds(active_breakpoint_keys);
+            self.sqlite
+                .submit_purge_and_vacuum_preserving_kinds_sync(preserved)?
+        };
+        reply_rx
+            .recv()
+            .map_err(|_| ProxyError::Custom("SQLite writer dropped reply channel".into()))??;
         Ok(self.storage_stats(drop_non_matching))
+    }
+
+    pub async fn clear_sqlite_archive_async(
+        &self,
+        drop_non_matching: bool,
+    ) -> Result<StorageStats, ProxyError> {
+        self.clear_sqlite_archive_with_active_breakpoints_async(drop_non_matching, &[])
+            .await
+    }
+
+    pub async fn clear_sqlite_archive_with_active_breakpoints_async(
+        &self,
+        drop_non_matching: bool,
+        active_breakpoint_keys: &[(u64, bool)],
+    ) -> Result<StorageStats, ProxyError> {
+        if self.is_shutting_down() {
+            return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+        }
+        let reply_rx = {
+            let _evict_guard = self.eviction_lock.lock().await;
+            if self.is_shutting_down() {
+                return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+            }
+            let preserved = self.collect_preserved_offloaded_kinds(active_breakpoint_keys);
+            self.sqlite
+                .submit_purge_and_vacuum_preserving_kinds_async(preserved)
+                .await?
+        };
+        reply_rx
+            .await
+            .map_err(|_| ProxyError::Custom("SQLite writer dropped reply channel".into()))??;
+        Ok(self.storage_stats_async(drop_non_matching).await)
     }
 
     pub fn clear_db_on_exit(&self) -> bool {
@@ -215,27 +355,56 @@ impl TrafficStore {
         Ok(enabled)
     }
 
-    /// Runs a full `purge_and_vacuum` at most once per `TrafficStore` lifecycle when `clear_db_on_exit` is enabled.
-    pub fn purge_on_exit_once(&self, _drop_non_matching: bool) -> bool {
-        if !self.clear_db_on_exit() {
-            return false;
+    /// Activates the write-fence, flushes all queued SQLite writes, optionally purges and vacuums
+    /// when `purge_and_vacuum` is true (otherwise runs a `wal_checkpoint(TRUNCATE)`), and stops
+    /// the dedicated SQLite writer thread deterministically.
+    pub fn flush_and_shutdown(&self, purge_and_vacuum: bool) -> Result<(), ProxyError> {
+        self.shutdown_fence.store(true, Ordering::SeqCst);
+        let _evict_guard = self.lock_eviction_sync();
+        if purge_and_vacuum {
+            self.clear_ram_state_locked();
         }
+        self.sqlite.flush_and_shutdown(purge_and_vacuum)
+    }
+
+    pub async fn flush_and_shutdown_async(&self, purge_and_vacuum: bool) -> Result<(), ProxyError> {
+        self.shutdown_fence.store(true, Ordering::SeqCst);
+        let _evict_guard = self.eviction_lock.lock().await;
+        if purge_and_vacuum {
+            self.clear_ram_state_locked();
+        }
+        let sqlite = Arc::clone(&self.sqlite);
+        tokio::task::spawn_blocking(move || sqlite.flush_and_shutdown(purge_and_vacuum))
+            .await
+            .map_err(|e| ProxyError::Custom(format!("SQLite shutdown join error: {e}")))?
+    }
+
+    /// Executes deterministic exit flush + write-fence at most once per `TrafficStore` lifecycle.
+    /// When `clear_db_on_exit` is enabled, purges and vacuums the SQLite archive; otherwise flushes
+    /// and checkpoints all pending queued writes before process exit.
+    pub fn purge_on_exit_once(&self, _drop_non_matching: bool) -> bool {
         if self
             .exit_purge_executed
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            let _evict_guard = match self.eviction_lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            match self.sqlite.purge_and_vacuum() {
+            let clear_on_exit = self.clear_db_on_exit();
+            match self.flush_and_shutdown(clear_on_exit) {
                 Ok(()) => {
-                    self.has_archived_sessions.store(false, Ordering::Release);
-                    tracing::info!("Cleared and vacuumed SQLite archive on application exit");
+                    if clear_on_exit {
+                        tracing::info!("Cleared and vacuumed SQLite archive on application exit");
+                    } else {
+                        tracing::info!(
+                            "Flushed and checkpointed SQLite archive on application exit"
+                        );
+                    }
                 }
                 Err(err) => {
-                    tracing::warn!("Failed to clear SQLite archive on application exit: {err}");
+                    if clear_on_exit {
+                        tracing::warn!("Failed to clear SQLite archive on application exit: {err}");
+                    } else {
+                        tracing::warn!("Failed to flush SQLite archive on application exit: {err}");
+                    }
                 }
             }
             return true;
@@ -245,6 +414,10 @@ impl TrafficStore {
 
     pub fn insert(&self, detail: SessionDetail) {
         self.insert_with_bodies(detail, None, None);
+    }
+
+    pub async fn insert_async(&self, detail: SessionDetail) {
+        self.insert_with_bodies_async(detail, None, None).await;
     }
 
     /// Inserts a session into the Ring Buffer, automatically offloading request/response payloads
@@ -260,6 +433,17 @@ impl TrafficStore {
             self.insert_with_bodies_inner(detail, raw_req_body, raw_resp_body, None, false, false);
     }
 
+    pub async fn insert_with_bodies_async(
+        &self,
+        detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+    ) {
+        let _ = self
+            .insert_with_bodies_inner_async(detail, raw_req_body, raw_resp_body, None, false, false)
+            .await;
+    }
+
     /// Inserts a session and returns `(recorded, clear_epoch)` captured atomically with the insert.
     pub fn insert_with_bodies_and_epoch(
         &self,
@@ -268,6 +452,16 @@ impl TrafficStore {
         raw_resp_body: Option<&[u8]>,
     ) -> (bool, u64) {
         self.insert_with_bodies_inner(detail, raw_req_body, raw_resp_body, None, false, true)
+    }
+
+    pub async fn insert_with_bodies_and_epoch_async(
+        &self,
+        detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+    ) -> (bool, u64) {
+        self.insert_with_bodies_inner_async(detail, raw_req_body, raw_resp_body, None, false, true)
+            .await
     }
 
     /// Inserts or updates a session only if `clear_epoch` still equals `expected_clear_epoch`
@@ -291,18 +485,32 @@ impl TrafficStore {
         .0
     }
 
-    fn insert_with_bodies_inner(
+    pub async fn insert_with_bodies_if_epoch_async(
         &self,
-        mut detail: SessionDetail,
+        detail: SessionDetail,
         raw_req_body: Option<&[u8]>,
         raw_resp_body: Option<&[u8]>,
-        expected_clear_epoch: Option<u64>,
+        expected_clear_epoch: u64,
         require_existing: bool,
-        force_lock: bool,
-    ) -> (bool, u64) {
-        let id = detail.summary.id;
+    ) -> bool {
+        self.insert_with_bodies_inner_async(
+            detail,
+            raw_req_body,
+            raw_resp_body,
+            Some(expected_clear_epoch),
+            require_existing,
+            true,
+        )
+        .await
+        .0
+    }
 
-        let resp_offload_bytes: Option<Cow<'_, [u8]>> = if let Some(resp_bytes) = raw_resp_body {
+    fn extract_offload_candidates<'a>(
+        detail: &SessionDetail,
+        raw_req_body: Option<&'a [u8]>,
+        raw_resp_body: Option<&'a [u8]>,
+    ) -> OffloadCandidates<'a> {
+        let resp_offload_bytes: Option<Cow<'a, [u8]>> = if let Some(resp_bytes) = raw_resp_body {
             if resp_bytes.len() > BODY_OFFLOAD_THRESHOLD_BYTES {
                 Some(Cow::Borrowed(resp_bytes))
             } else {
@@ -316,7 +524,7 @@ impl TrafficStore {
             .map(Cow::Owned)
         };
 
-        let req_offload_bytes: Option<Cow<'_, [u8]>> = if let Some(req_bytes) = raw_req_body {
+        let req_offload_bytes: Option<Cow<'a, [u8]>> = if let Some(req_bytes) = raw_req_body {
             if req_bytes.len() > BODY_OFFLOAD_THRESHOLD_BYTES {
                 Some(Cow::Borrowed(req_bytes))
             } else {
@@ -330,6 +538,117 @@ impl TrafficStore {
             .map(Cow::Owned)
         };
 
+        (req_offload_bytes, resp_offload_bytes)
+    }
+
+    fn already_offloaded_req_in_phase1(&self, id: u64) -> bool {
+        self.sessions
+            .get(&id)
+            .map(|existing| {
+                existing.request_body_offloaded
+                    && existing.summary.breakpoint_paused.as_deref() != Some("request")
+            })
+            .unwrap_or(false)
+    }
+
+    fn apply_offload_enqueue_outcomes(
+        detail: &mut SessionDetail,
+        resp_len_and_res: Option<(usize, Result<(), ProxyError>)>,
+        req_enqueue_res: Option<Result<(), ProxyError>>,
+        already_offloaded_req_in_phase1: bool,
+        has_req_offload_candidate: bool,
+        verified_req_offloaded_in_sqlite: Option<bool>,
+    ) {
+        let id = detail.summary.id;
+        if let Some((resp_len, res)) = resp_len_and_res {
+            match res {
+                Ok(()) => {
+                    detail.body_offloaded = true;
+                    detail.summary.body_size = detail.summary.body_size.max(resp_len);
+                    detail.response_body_base64 = String::new();
+                    detail.response_body_text = None;
+                }
+                Err(err) => {
+                    detail.body_offloaded = false;
+                    tracing::error!(
+                        "Failed to enqueue response body offload for session #{id}: {err}"
+                    );
+                    eprintln!(
+                        "Failed to enqueue response body offload for session #{id}: {err}"
+                    );
+                }
+            }
+        }
+
+        if already_offloaded_req_in_phase1
+            && (has_req_offload_candidate || detail.request_body_offloaded)
+        {
+            detail.request_body_offloaded = true;
+            detail.request_body_base64 = String::new();
+            detail.request_body_text = None;
+        } else if let Some(res) = req_enqueue_res {
+            match res {
+                Ok(()) => {
+                    detail.request_body_offloaded = true;
+                    detail.request_body_base64 = String::new();
+                    detail.request_body_text = None;
+                }
+                Err(err) => {
+                    detail.request_body_offloaded = false;
+                    tracing::error!(
+                        "Failed to enqueue request body offload for session #{id}: {err}"
+                    );
+                    eprintln!(
+                        "Failed to enqueue request body offload for session #{id}: {err}"
+                    );
+                }
+            }
+        } else if detail.request_body_offloaded {
+            if !verified_req_offloaded_in_sqlite.unwrap_or(false) {
+                detail.request_body_offloaded = false;
+            } else {
+                detail.request_body_base64 = String::new();
+                detail.request_body_text = None;
+            }
+        }
+    }
+
+    fn commit_session_to_ram(&self, id: u64, mut detail: SessionDetail) {
+        // Preserve user annotations (`comment` / `marked_color`) atomically under the DashMap shard lock
+        match self.sessions.entry(id) {
+            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                let existing = occupied.get();
+                if detail.summary.comment.is_none() && existing.summary.comment.is_some() {
+                    detail.summary.comment = existing.summary.comment.clone();
+                }
+                if detail.summary.marked_color.is_none() && existing.summary.marked_color.is_some() {
+                    detail.summary.marked_color = existing.summary.marked_color.clone();
+                }
+                occupied.insert(Arc::new(detail));
+            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(Arc::new(detail));
+            }
+        }
+    }
+
+    fn insert_with_bodies_inner(
+        &self,
+        mut detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+        expected_clear_epoch: Option<u64>,
+        require_existing: bool,
+        force_lock: bool,
+    ) -> (bool, u64) {
+        if self.is_shutting_down() {
+            return (false, self.clear_epoch());
+        }
+
+        let id = detail.summary.id;
+        let (req_offload_bytes, resp_offload_bytes) =
+            Self::extract_offload_candidates(&detail, raw_req_body, raw_resp_body);
+
         let needs_lock = force_lock
             || resp_offload_bytes.is_some()
             || req_offload_bytes.is_some()
@@ -337,128 +656,227 @@ impl TrafficStore {
             || expected_clear_epoch.is_some()
             || require_existing;
 
-        let recorded_epoch = {
-            let _offload_guard = if needs_lock {
-                Some(match self.eviction_lock.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                })
+        let mut archived_exists_checked = false;
+        let mut archived_exists_val = false;
+        let mut req_offload_checked = false;
+        let mut req_offload_exists_val = false;
+
+        let recorded_epoch = loop {
+            let offload_guard = if needs_lock {
+                Some(self.lock_eviction_sync())
             } else {
                 None
             };
 
             let current_epoch = self.clear_epoch.load(Ordering::Acquire);
-            if expected_clear_epoch.is_some_and(|exp| exp != current_epoch) {
+            if self.is_shutting_down()
+                || expected_clear_epoch.is_some_and(|exp| exp != current_epoch)
+            {
                 return (false, current_epoch);
             }
 
-            if require_existing {
-                let still_present = self.sessions.contains_key(&id)
-                    || (self.has_archived_sessions.load(Ordering::Acquire)
-                        && self.sqlite.load_session_by_id(id).ok().flatten().is_some());
-                if !still_present {
+            if require_existing && !self.sessions.contains_key(&id) {
+                if !self.has_archived_sessions() {
+                    return (false, current_epoch);
+                }
+                if !archived_exists_checked {
+                    drop(offload_guard);
+                    archived_exists_val =
+                        self.sqlite.load_session_by_id(id).ok().flatten().is_some();
+                    archived_exists_checked = true;
+                    continue;
+                }
+                if !archived_exists_val {
                     return (false, current_epoch);
                 }
             }
 
-            let already_offloaded_req_in_phase1 = self
-                .sessions
-                .get(&id)
-                .map(|existing| {
-                    existing.request_body_offloaded
-                        && existing.summary.breakpoint_paused.as_deref() != Some("request")
-                })
-                .unwrap_or(false);
+            let already_offloaded_req_in_phase1 = self.already_offloaded_req_in_phase1(id);
+            let need_sqlite_req_check = !already_offloaded_req_in_phase1
+                && req_offload_bytes.is_none()
+                && detail.request_body_offloaded;
+            if need_sqlite_req_check && !req_offload_checked {
+                drop(offload_guard);
+                req_offload_exists_val = self.sqlite.has_offloaded_body(id, false).unwrap_or(false);
+                req_offload_checked = true;
+                continue;
+            }
 
-            // Offload heavy response body (> 2 MiB) asynchronously to the SQLite writer thread.
-            // Note: re-offload even when `detail.body_offloaded` is already true (e.g. growing SSE streams).
-            if let Some(resp_cow) = resp_offload_bytes {
-                let resp_len = resp_cow.len();
-                match self.sqlite.enqueue_save_offloaded_body_by_kind(
+            let resp_len_and_res = resp_offload_bytes.map(|resp_cow| {
+                let len = resp_cow.len();
+                let res = self.sqlite.enqueue_save_offloaded_body_by_kind(
                     id,
                     OFFLOAD_KIND_RESPONSE,
                     resp_cow.into_owned(),
-                ) {
-                    Ok(()) => {
-                        detail.body_offloaded = true;
-                        detail.summary.body_size = detail.summary.body_size.max(resp_len);
-                        detail.response_body_base64 = String::new();
-                        detail.response_body_text = None;
-                    }
-                    Err(err) => {
-                        detail.body_offloaded = false;
-                        tracing::error!(
-                            "Failed to enqueue response body offload for session #{id}: {err}"
-                        );
-                        eprintln!(
-                            "Failed to enqueue response body offload for session #{id}: {err}"
-                        );
-                    }
-                }
-            }
+                );
+                (len, res)
+            });
 
-            // Offload heavy request body (> 2 MiB) asynchronously unless Phase 1 already wrote it.
-            if already_offloaded_req_in_phase1
-                && (req_offload_bytes.is_some() || detail.request_body_offloaded)
-            {
-                detail.request_body_offloaded = true;
-                detail.request_body_base64 = String::new();
-                detail.request_body_text = None;
-            } else if let Some(req_cow) = req_offload_bytes {
-                match self.sqlite.enqueue_save_offloaded_body_by_kind(
-                    id,
-                    OFFLOAD_KIND_REQUEST,
-                    req_cow.into_owned(),
-                ) {
-                    Ok(()) => {
-                        detail.request_body_offloaded = true;
-                        detail.request_body_base64 = String::new();
-                        detail.request_body_text = None;
-                    }
-                    Err(err) => {
-                        detail.request_body_offloaded = false;
-                        tracing::error!(
-                            "Failed to enqueue request body offload for session #{id}: {err}"
-                        );
-                        eprintln!(
-                            "Failed to enqueue request body offload for session #{id}: {err}"
-                        );
-                    }
-                }
-            } else if detail.request_body_offloaded {
-                if !self.sqlite.has_offloaded_body(id, false).unwrap_or(false) {
-                    detail.request_body_offloaded = false;
-                } else {
-                    detail.request_body_base64 = String::new();
-                    detail.request_body_text = None;
-                }
-            }
+            let has_req_offload_candidate = req_offload_bytes.is_some();
+            let req_enqueue_res = if already_offloaded_req_in_phase1 {
+                None
+            } else {
+                req_offload_bytes.map(|req_cow| {
+                    self.sqlite.enqueue_save_offloaded_body_by_kind(
+                        id,
+                        OFFLOAD_KIND_REQUEST,
+                        req_cow.into_owned(),
+                    )
+                })
+            };
 
-            // Preserve user annotations (`comment` / `marked_color`) atomically under the DashMap shard lock
-            match self.sessions.entry(id) {
-                dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
-                    let existing = occupied.get();
-                    if detail.summary.comment.is_none() && existing.summary.comment.is_some() {
-                        detail.summary.comment = existing.summary.comment.clone();
-                    }
-                    if detail.summary.marked_color.is_none()
-                        && existing.summary.marked_color.is_some()
-                    {
-                        detail.summary.marked_color = existing.summary.marked_color.clone();
-                    }
-                    occupied.insert(Arc::new(detail));
-                }
-                dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                    vacant.insert(Arc::new(detail));
-                }
-            }
-
-            current_epoch
+            Self::apply_offload_enqueue_outcomes(
+                &mut detail,
+                resp_len_and_res,
+                req_enqueue_res,
+                already_offloaded_req_in_phase1,
+                has_req_offload_candidate,
+                need_sqlite_req_check.then_some(req_offload_exists_val),
+            );
+            self.commit_session_to_ram(id, detail);
+            break current_epoch;
         };
 
         if let Some(limit) = self.retention_limit() {
             if self.sessions.len() > limit {
                 self.enforce_retention_limit();
+            }
+        }
+
+        (true, recorded_epoch)
+    }
+
+    async fn insert_with_bodies_inner_async(
+        &self,
+        mut detail: SessionDetail,
+        raw_req_body: Option<&[u8]>,
+        raw_resp_body: Option<&[u8]>,
+        expected_clear_epoch: Option<u64>,
+        require_existing: bool,
+        force_lock: bool,
+    ) -> (bool, u64) {
+        if self.is_shutting_down() {
+            return (false, self.clear_epoch());
+        }
+
+        let id = detail.summary.id;
+        let (req_offload_bytes, resp_offload_bytes) =
+            Self::extract_offload_candidates(&detail, raw_req_body, raw_resp_body);
+
+        let needs_lock = force_lock
+            || resp_offload_bytes.is_some()
+            || req_offload_bytes.is_some()
+            || detail.request_body_offloaded
+            || expected_clear_epoch.is_some()
+            || require_existing;
+
+        let mut archived_exists_checked = false;
+        let mut archived_exists_val = false;
+        let mut req_offload_checked = false;
+        let mut req_offload_exists_val = false;
+
+        let mut resp_owned = resp_offload_bytes.map(Cow::into_owned);
+        let mut req_owned = req_offload_bytes.map(Cow::into_owned);
+
+        let recorded_epoch = loop {
+            let offload_guard = if needs_lock {
+                Some(self.eviction_lock.lock().await)
+            } else {
+                None
+            };
+
+            let current_epoch = self.clear_epoch.load(Ordering::Acquire);
+            if self.is_shutting_down()
+                || expected_clear_epoch.is_some_and(|exp| exp != current_epoch)
+            {
+                return (false, current_epoch);
+            }
+
+            if require_existing && !self.sessions.contains_key(&id) {
+                if !self.has_archived_sessions() {
+                    return (false, current_epoch);
+                }
+                if !archived_exists_checked {
+                    drop(offload_guard);
+                    archived_exists_val = self
+                        .sqlite
+                        .load_session_by_id_async(id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
+                    archived_exists_checked = true;
+                    continue;
+                }
+                if !archived_exists_val {
+                    return (false, current_epoch);
+                }
+            }
+
+            let already_offloaded_req_in_phase1 = self.already_offloaded_req_in_phase1(id);
+            let need_sqlite_req_check = !already_offloaded_req_in_phase1
+                && req_owned.is_none()
+                && detail.request_body_offloaded;
+            if need_sqlite_req_check && !req_offload_checked {
+                drop(offload_guard);
+                req_offload_exists_val = self
+                    .sqlite
+                    .has_offloaded_body_async(id, false)
+                    .await
+                    .unwrap_or(false);
+                req_offload_checked = true;
+                continue;
+            }
+
+            let resp_len_and_res = match resp_owned.take() {
+                Some(bytes) => {
+                    let len = bytes.len();
+                    let res = self
+                        .sqlite
+                        .enqueue_save_offloaded_body_by_kind_async(
+                            id,
+                            OFFLOAD_KIND_RESPONSE,
+                            bytes,
+                        )
+                        .await;
+                    Some((len, res))
+                }
+                None => None,
+            };
+
+            let has_req_offload_candidate = req_owned.is_some();
+            let req_enqueue_res = if already_offloaded_req_in_phase1 {
+                None
+            } else {
+                match req_owned.take() {
+                    Some(bytes) => Some(
+                        self.sqlite
+                            .enqueue_save_offloaded_body_by_kind_async(
+                                id,
+                                OFFLOAD_KIND_REQUEST,
+                                bytes,
+                            )
+                            .await,
+                    ),
+                    None => None,
+                }
+            };
+
+            Self::apply_offload_enqueue_outcomes(
+                &mut detail,
+                resp_len_and_res,
+                req_enqueue_res,
+                already_offloaded_req_in_phase1,
+                has_req_offload_candidate,
+                need_sqlite_req_check.then_some(req_offload_exists_val),
+            );
+            self.commit_session_to_ram(id, detail);
+            break current_epoch;
+        };
+
+        if let Some(limit) = self.retention_limit() {
+            if self.sessions.len() > limit {
+                self.enforce_retention_limit_async().await;
             }
         }
 
@@ -473,23 +891,30 @@ impl TrafficStore {
         self.enforce_retention_limit_inner(false);
     }
 
-    fn enforce_retention_limit_inner(&self, allow_hysteresis: bool) {
-        let _guard = match self.eviction_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+    async fn enforce_retention_limit_async(&self) {
+        self.enforce_retention_limit_inner_async(true).await;
+    }
 
-        let Some(limit) = self.retention_limit() else {
-            return;
-        };
+    async fn enforce_retention_limit_exact_async(&self) {
+        self.enforce_retention_limit_inner_async(false).await;
+    }
+
+    fn prepare_eviction_batch(
+        &self,
+        allow_hysteresis: bool,
+    ) -> Option<EvictionBatch> {
+        if self.is_shutting_down() {
+            return None;
+        }
+        let limit = self.retention_limit()?;
         if self.sessions.len() <= limit {
-            return;
+            return None;
         }
 
         let mut keys: Vec<u64> = self.sessions.iter().map(|entry| *entry.key()).collect();
         let current_len = keys.len();
         if current_len <= limit {
-            return;
+            return None;
         }
 
         // Oldest sessions have the smallest monotonically-allocated `id` (strict FIFO).
@@ -523,22 +948,13 @@ impl TrafficStore {
         }
 
         if evicted_batch.is_empty() {
-            return;
+            None
+        } else {
+            Some((candidates, evicted_batch))
         }
+    }
 
-        // Enqueue evicted batch to the dedicated SQLite writer thread BEFORE removing from RAM.
-        // Because all subsequent SQLite reads go through the same FIFO queue, data remains strictly linearizable.
-        if let Err(err) = self.sqlite.enqueue_persist_batch(evicted_batch) {
-            tracing::error!(
-                "Failed to enqueue evicted sessions batch to SQLite writer (keeping entries in RAM): {err}"
-            );
-            eprintln!(
-                "Failed to enqueue evicted sessions batch to SQLite writer (keeping entries in RAM): {err}"
-            );
-            return;
-        }
-        self.has_archived_sessions.store(true, Ordering::Release);
-
+    fn commit_evicted_from_ram(&self, candidates: Vec<(u64, Arc<SessionDetail>)>) {
         for (old_id, snapshotted_arc) in candidates {
             let live_sse = self.sse_streams.remove(&old_id).map(|(_, v)| v);
             let live_ws = self.ws_streams.remove(&old_id).map(|(_, v)| v);
@@ -570,6 +986,99 @@ impl TrafficStore {
         }
     }
 
+    fn enforce_retention_limit_inner(&self, allow_hysteresis: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let _guard = self.lock_eviction_sync();
+        let Some((candidates, evicted_batch)) = self.prepare_eviction_batch(allow_hysteresis) else {
+            return;
+        };
+
+        // Enqueue evicted batch to the dedicated SQLite writer thread BEFORE removing from RAM.
+        // Because all subsequent SQLite reads go through the same FIFO queue, data remains strictly linearizable.
+        if let Err(err) = self.sqlite.enqueue_persist_batch(evicted_batch) {
+            tracing::error!(
+                "Failed to enqueue evicted sessions batch to SQLite writer (keeping entries in RAM): {err}"
+            );
+            eprintln!(
+                "Failed to enqueue evicted sessions batch to SQLite writer (keeping entries in RAM): {err}"
+            );
+            return;
+        }
+        self.commit_evicted_from_ram(candidates);
+    }
+
+    async fn enforce_retention_limit_inner_async(&self, allow_hysteresis: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let _guard = self.eviction_lock.lock().await;
+        let Some((candidates, evicted_batch)) = self.prepare_eviction_batch(allow_hysteresis) else {
+            return;
+        };
+
+        if let Err(err) = self.sqlite.enqueue_persist_batch_async(evicted_batch).await {
+            tracing::error!(
+                "Failed to enqueue evicted sessions batch to SQLite writer (keeping entries in RAM): {err}"
+            );
+            eprintln!(
+                "Failed to enqueue evicted sessions batch to SQLite writer (keeping entries in RAM): {err}"
+            );
+            return;
+        }
+        self.commit_evicted_from_ram(candidates);
+    }
+
+    fn finish_loaded_body_from_detail(
+        id: u64,
+        is_response: bool,
+        detail: SessionDetail,
+    ) -> LoadedSessionBody {
+        let (body_base64, body_text) = if is_response {
+            (detail.response_body_base64, detail.response_body_text)
+        } else {
+            (detail.request_body_base64, detail.request_body_text)
+        };
+        let decoded_len = if !body_base64.is_empty() {
+            base64::engine::general_purpose::STANDARD
+                .decode(body_base64.trim())
+                .map(|b| b.len())
+                .unwrap_or_else(|_| body_text.as_ref().map_or(0, |t| t.len()))
+        } else {
+            body_text.as_ref().map_or(0, |t| t.len())
+        };
+
+        LoadedSessionBody {
+            id,
+            is_response,
+            body_base64,
+            body_text,
+            body_size: if is_response && decoded_len == 0 {
+                detail.summary.body_size
+            } else {
+                decoded_len
+            },
+        }
+    }
+
+    fn encode_offloaded_loaded_body(
+        id: u64,
+        is_response: bool,
+        raw_bytes: &[u8],
+    ) -> LoadedSessionBody {
+        let body_size = raw_bytes.len();
+        let body_base64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+        let body_text = std::str::from_utf8(raw_bytes).ok().map(str::to_owned);
+        LoadedSessionBody {
+            id,
+            is_response,
+            body_base64,
+            body_text,
+            body_size,
+        }
+    }
+
     pub fn load_session_body(
         &self,
         id: u64,
@@ -589,44 +1098,77 @@ impl TrafficStore {
 
         if is_offloaded {
             if let Some(raw_bytes) = self.sqlite.load_offloaded_body(id, is_response)? {
-                let body_size = raw_bytes.len();
-                let body_base64 = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
-                let body_text = std::str::from_utf8(&raw_bytes).ok().map(str::to_owned);
-                return Ok(LoadedSessionBody {
+                return Ok(Self::encode_offloaded_loaded_body(
                     id,
                     is_response,
-                    body_base64,
-                    body_text,
-                    body_size,
-                });
+                    &raw_bytes,
+                ));
             }
         }
 
-        let (body_base64, body_text) = if is_response {
-            (detail.response_body_base64, detail.response_body_text)
-        } else {
-            (detail.request_body_base64, detail.request_body_text)
-        };
-        let decoded_len = if !body_base64.is_empty() {
-            base64::engine::general_purpose::STANDARD
-                .decode(body_base64.trim())
-                .map(|b| b.len())
-                .unwrap_or_else(|_| body_text.as_ref().map_or(0, |t| t.len()))
-        } else {
-            body_text.as_ref().map_or(0, |t| t.len())
+        Ok(Self::finish_loaded_body_from_detail(id, is_response, detail))
+    }
+
+    pub async fn load_session_body_async(
+        &self,
+        id: u64,
+        is_response: bool,
+    ) -> Result<LoadedSessionBody, ProxyError> {
+        let Some(detail) = self.get_from_ram_or_sqlite_async(id).await? else {
+            return Err(ProxyError::Custom(format!(
+                "Тело сессии #{id} не найдено ни в RAM, ни в SQLite"
+            )));
         };
 
-        Ok(LoadedSessionBody {
-            id,
-            is_response,
-            body_base64,
-            body_text,
-            body_size: if is_response && decoded_len == 0 {
-                detail.summary.body_size
-            } else {
-                decoded_len
-            },
+        let is_offloaded = if is_response {
+            detail.body_offloaded
+        } else {
+            detail.request_body_offloaded
+        };
+
+        if is_offloaded {
+            if let Some(raw_bytes) = self.sqlite.load_offloaded_body_async(id, is_response).await? {
+                return tokio::task::spawn_blocking(move || {
+                    Self::encode_offloaded_loaded_body(id, is_response, &raw_bytes)
+                })
+                .await
+                .map_err(|e| ProxyError::Custom(format!("Body decode task join error: {e}")));
+            }
+        }
+
+        tokio::task::spawn_blocking(move || {
+            Self::finish_loaded_body_from_detail(id, is_response, detail)
         })
+        .await
+        .map_err(|e| ProxyError::Custom(format!("Body decode task join error: {e}")))
+    }
+
+    fn normalize_annotation_fields(
+        comment: Option<String>,
+        marked_color: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        let clean_comment = comment
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        let clean_color = marked_color
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        (clean_comment, clean_color)
+    }
+
+    fn update_ram_annotation(
+        &self,
+        id: u64,
+        clean_comment: &Option<String>,
+        clean_color: &Option<String>,
+    ) -> Option<(SessionSummary, Option<SessionDetail>)> {
+        let mut entry = self.sessions.get_mut(&id)?;
+        let detail_mut = Arc::make_mut(entry.value_mut());
+        detail_mut.summary.comment = clean_comment.clone();
+        detail_mut.summary.marked_color = clean_color.clone();
+        let summary = detail_mut.summary.clone();
+        let snapshot = self.has_archived_sessions().then(|| detail_mut.clone());
+        Some((summary, snapshot))
     }
 
     pub fn annotate_session(
@@ -635,45 +1177,103 @@ impl TrafficStore {
         comment: Option<String>,
         marked_color: Option<String>,
     ) -> Result<Option<SessionSummary>, ProxyError> {
-        let clean_comment = comment
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty());
-        let clean_color = marked_color
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty());
+        if self.is_shutting_down() {
+            return Ok(None);
+        }
+        let (clean_comment, clean_color) = Self::normalize_annotation_fields(comment, marked_color);
 
-        if let Some(mut entry) = self.sessions.get_mut(&id) {
-            let detail_mut = Arc::make_mut(entry.value_mut());
-            detail_mut.summary.comment = clean_comment;
-            detail_mut.summary.marked_color = clean_color;
-            let snapshot = detail_mut.clone();
-            let summary = detail_mut.summary.clone();
-            drop(entry);
-
-            let _ = self.sqlite.sync_session_if_archived(&snapshot)?;
+        if let Some((summary, snapshot_opt)) =
+            self.update_ram_annotation(id, &clean_comment, &clean_color)
+        {
+            if let Some(snapshot) = snapshot_opt {
+                let _ = self.sqlite.sync_session_if_archived(&snapshot)?;
+            }
             return Ok(Some(summary));
         }
 
-        // Coordinate with eviction so an in-flight spill to `captured_sessions` cannot race.
-        let _guard = match self.eviction_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        // Coordinate with eviction so an in-flight spill to `captured_sessions` cannot race,
+        // then drop `eviction_lock` before awaiting the SQLite writer reply.
+        let pending = {
+            let _guard = self.lock_eviction_sync();
+            if self.is_shutting_down() {
+                return Ok(None);
+            }
+            if let Some((summary, snapshot_opt)) =
+                self.update_ram_annotation(id, &clean_comment, &clean_color)
+            {
+                Ok(Some((summary, snapshot_opt)))
+            } else {
+                Err(self.sqlite.submit_update_session_annotations_sync(
+                    id,
+                    clean_comment,
+                    clean_color,
+                )?)
+            }
         };
 
-        if let Some(mut entry) = self.sessions.get_mut(&id) {
-            let detail_mut = Arc::make_mut(entry.value_mut());
-            detail_mut.summary.comment = clean_comment;
-            detail_mut.summary.marked_color = clean_color;
-            let snapshot = detail_mut.clone();
-            let summary = detail_mut.summary.clone();
-            drop(entry);
+        match pending {
+            Ok(Some((summary, snapshot_opt))) => {
+                if let Some(snapshot) = snapshot_opt {
+                    let _ = self.sqlite.sync_session_if_archived(&snapshot)?;
+                }
+                Ok(Some(summary))
+            }
+            Ok(None) => Ok(None),
+            Err(reply_rx) => reply_rx
+                .recv()
+                .map_err(|_| ProxyError::Custom("SQLite writer dropped reply channel".into()))?,
+        }
+    }
 
-            let _ = self.sqlite.sync_session_if_archived(&snapshot)?;
+    pub async fn annotate_session_async(
+        &self,
+        id: u64,
+        comment: Option<String>,
+        marked_color: Option<String>,
+    ) -> Result<Option<SessionSummary>, ProxyError> {
+        if self.is_shutting_down() {
+            return Ok(None);
+        }
+        let (clean_comment, clean_color) = Self::normalize_annotation_fields(comment, marked_color);
+
+        if let Some((summary, snapshot_opt)) =
+            self.update_ram_annotation(id, &clean_comment, &clean_color)
+        {
+            if let Some(snapshot) = snapshot_opt {
+                let _ = self.sqlite.sync_session_if_archived_async(&snapshot).await?;
+            }
             return Ok(Some(summary));
         }
 
-        self.sqlite
-            .update_session_annotations(id, clean_comment, clean_color)
+        let pending = {
+            let _guard = self.eviction_lock.lock().await;
+            if self.is_shutting_down() {
+                return Ok(None);
+            }
+            if let Some((summary, snapshot_opt)) =
+                self.update_ram_annotation(id, &clean_comment, &clean_color)
+            {
+                Ok(Some((summary, snapshot_opt)))
+            } else {
+                Err(self
+                    .sqlite
+                    .submit_update_session_annotations_async(id, clean_comment, clean_color)
+                    .await?)
+            }
+        };
+
+        match pending {
+            Ok(Some((summary, snapshot_opt))) => {
+                if let Some(snapshot) = snapshot_opt {
+                    let _ = self.sqlite.sync_session_if_archived_async(&snapshot).await?;
+                }
+                Ok(Some(summary))
+            }
+            Ok(None) => Ok(None),
+            Err(reply_rx) => reply_rx
+                .await
+                .map_err(|_| ProxyError::Custom("SQLite writer dropped reply channel".into()))?,
+        }
     }
 
     pub fn update_annotations(
@@ -724,7 +1324,7 @@ impl TrafficStore {
         id: u64,
         update: SseChunkUpdate<'_>,
     ) -> Option<SessionSummary> {
-        if !self.sessions.contains_key(&id) {
+        if self.is_shutting_down() || !self.sessions.contains_key(&id) {
             return None;
         }
 
@@ -762,6 +1362,52 @@ impl TrafficStore {
         Some(detail_mut.summary.clone())
     }
 
+    fn take_live_sse_acc(
+        &self,
+        id: u64,
+        trailing_event: Option<SseEventRecord>,
+        max_events: usize,
+    ) -> Option<LiveSseAccumulator> {
+        if self.is_shutting_down() {
+            return None;
+        }
+        let mut live = self.sse_streams.remove(&id).map(|(_, v)| v);
+        if let Some(mut ev) = trailing_event {
+            let acc = live.get_or_insert_with(LiveSseAccumulator::default);
+            if acc.events.len() < max_events {
+                ev.index = acc.events.len() + 1;
+                acc.events.push(ev);
+            }
+        }
+        live
+    }
+
+    fn commit_finalized_sse_detail(
+        &self,
+        id: u64,
+        duration_ms: u64,
+        acc: LiveSseAccumulator,
+        offloaded: bool,
+        offload_failed: bool,
+    ) -> Option<SessionSummary> {
+        let mut entry = self.sessions.get_mut(&id)?;
+        let detail_mut = Arc::make_mut(entry.value_mut());
+        detail_mut.summary.body_size = detail_mut.summary.body_size.max(acc.total_bytes);
+        detail_mut.summary.duration_ms = duration_ms;
+        detail_mut.sse_events = acc.events;
+        if offloaded {
+            detail_mut.body_offloaded = true;
+            detail_mut.response_body_base64 = String::new();
+            detail_mut.response_body_text = None;
+        } else if !offload_failed || detail_mut.response_body_base64.is_empty() {
+            detail_mut.response_body_base64 =
+                base64::engine::general_purpose::STANDARD.encode(&acc.raw_bytes);
+            detail_mut.response_body_text =
+                Some(String::from_utf8_lossy(&acc.raw_bytes).into_owned());
+        }
+        Some(detail_mut.summary.clone())
+    }
+
     /// Finalizes an SSE stream: commits the accumulated raw body and parsed events into the session,
     /// performing Base64/UTF-8 encoding (or SQLite offload if > 2 MiB) a single time.
     pub fn finalize_sse_stream(
@@ -771,28 +1417,15 @@ impl TrafficStore {
         trailing_event: Option<SseEventRecord>,
         max_events: usize,
     ) -> Option<SessionSummary> {
-        let mut live = self.sse_streams.remove(&id).map(|(_, v)| v);
-        if let Some(mut ev) = trailing_event {
-            let acc = live.get_or_insert_with(LiveSseAccumulator::default);
-            if acc.events.len() < max_events {
-                ev.index = acc.events.len() + 1;
-                acc.events.push(ev);
-            }
-        }
-
-        let mut acc = live?;
-
+        let mut acc = self.take_live_sse_acc(id, trailing_event, max_events)?;
         let needs_offload = acc.raw_bytes.len() > BODY_OFFLOAD_THRESHOLD_BYTES;
         let _offload_guard = if needs_offload {
-            Some(match self.eviction_lock.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            })
+            Some(self.lock_eviction_sync())
         } else {
             None
         };
 
-        if needs_offload && !self.sessions.contains_key(&id) {
+        if self.is_shutting_down() || (needs_offload && !self.sessions.contains_key(&id)) {
             return None;
         }
 
@@ -816,22 +1449,53 @@ impl TrafficStore {
             false
         };
 
-        let mut entry = self.sessions.get_mut(&id)?;
-        let detail_mut = Arc::make_mut(entry.value_mut());
-        detail_mut.summary.body_size = detail_mut.summary.body_size.max(acc.total_bytes);
-        detail_mut.summary.duration_ms = duration_ms;
-        detail_mut.sse_events = acc.events;
-        if offloaded {
-            detail_mut.body_offloaded = true;
-            detail_mut.response_body_base64 = String::new();
-            detail_mut.response_body_text = None;
-        } else if !offload_failed || detail_mut.response_body_base64.is_empty() {
-            detail_mut.response_body_base64 =
-                base64::engine::general_purpose::STANDARD.encode(&acc.raw_bytes);
-            detail_mut.response_body_text =
-                Some(String::from_utf8_lossy(&acc.raw_bytes).into_owned());
+        self.commit_finalized_sse_detail(id, duration_ms, acc, offloaded, offload_failed)
+    }
+
+    pub async fn finalize_sse_stream_async(
+        &self,
+        id: u64,
+        duration_ms: u64,
+        trailing_event: Option<SseEventRecord>,
+        max_events: usize,
+    ) -> Option<SessionSummary> {
+        let mut acc = self.take_live_sse_acc(id, trailing_event, max_events)?;
+        let needs_offload = acc.raw_bytes.len() > BODY_OFFLOAD_THRESHOLD_BYTES;
+        let _offload_guard = if needs_offload {
+            Some(self.eviction_lock.lock().await)
+        } else {
+            None
+        };
+
+        if self.is_shutting_down() || (needs_offload && !self.sessions.contains_key(&id)) {
+            return None;
         }
-        Some(detail_mut.summary.clone())
+
+        let mut offload_failed = false;
+        let offloaded = if needs_offload {
+            match self
+                .sqlite
+                .enqueue_save_offloaded_body_by_kind_async(
+                    id,
+                    OFFLOAD_KIND_RESPONSE,
+                    std::mem::take(&mut acc.raw_bytes),
+                )
+                .await
+            {
+                Ok(()) => true,
+                Err(err) => {
+                    offload_failed = true;
+                    tracing::error!(
+                        "Failed to enqueue finalized SSE body offload for session #{id}: {err}"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        self.commit_finalized_sse_detail(id, duration_ms, acc, offloaded, offload_failed)
     }
 
     /// Atomically appends a WebSocket frame in $O(1)$ and returns `(updated_summary, assigned_index)`
@@ -843,7 +1507,7 @@ impl TrafficStore {
         total_bytes: usize,
         max_frames: usize,
     ) -> Option<(SessionSummary, Option<usize>)> {
-        if !self.sessions.contains_key(&id) {
+        if self.is_shutting_down() || !self.sessions.contains_key(&id) {
             return None;
         }
 
@@ -893,6 +1557,9 @@ impl TrafficStore {
         error_msg: &str,
         duration_ms: u64,
     ) -> Option<SessionSummary> {
+        if self.is_shutting_down() {
+            return None;
+        }
         let updated_summary = {
             let mut entry = self.sessions.get_mut(&id)?;
             let detail_mut = Arc::make_mut(entry.value_mut());
@@ -916,6 +1583,9 @@ impl TrafficStore {
         error_msg: &str,
         proxy_error_code: Option<&str>,
     ) -> Option<SessionSummary> {
+        if self.is_shutting_down() {
+            return None;
+        }
         let updated_summary = {
             let mut entry = self.sessions.get_mut(&id)?;
             if entry.summary.status != 0
@@ -952,6 +1622,9 @@ impl TrafficStore {
 
     /// Finalizes a WebSocket stream: materializes `websocket_frames` and JSON preview once on close.
     pub fn finalize_ws_stream(&self, id: u64) -> Option<SessionSummary> {
+        if self.is_shutting_down() {
+            return None;
+        }
         let (_, acc) = self.ws_streams.remove(&id)?;
         let mut entry = self.sessions.get_mut(&id)?;
         let detail_mut = Arc::make_mut(entry.value_mut());
@@ -966,6 +1639,9 @@ impl TrafficStore {
         total_bytes: usize,
         duration_ms: u64,
     ) -> Option<SessionSummary> {
+        if self.is_shutting_down() {
+            return None;
+        }
         let mut entry = self.sessions.get_mut(&id)?;
         let detail_mut = Arc::make_mut(entry.value_mut());
         detail_mut.summary.body_size = total_bytes;
@@ -980,11 +1656,14 @@ impl TrafficStore {
         id: u64,
         update_fn: impl FnOnce(&mut SessionDetail),
     ) -> Option<SessionSummary> {
+        if self.is_shutting_down() {
+            return None;
+        }
         let mut entry = self.sessions.get_mut(&id)?;
         let detail_mut = Arc::make_mut(entry.value_mut());
         update_fn(detail_mut);
         let summary_clone = detail_mut.summary.clone();
-        let sync_snapshot = if self.has_archived_sessions.load(Ordering::Acquire) {
+        let sync_snapshot = if self.has_archived_sessions() {
             Some(detail_mut.clone())
         } else {
             None
@@ -1005,6 +1684,9 @@ impl TrafficStore {
         client_send_ms: f64,
         overall_elapsed_ms: f64,
     ) -> Option<(SessionSummary, bool)> {
+        if self.is_shutting_down() {
+            return None;
+        }
         let mut entry = self.sessions.get_mut(&id)?;
         let detail_mut = Arc::make_mut(entry.value_mut());
         let timings = detail_mut.timings.get_or_insert_with(Default::default);
@@ -1041,7 +1723,7 @@ impl TrafficStore {
             .summary
             .apply_telemetry(timings_clone.as_ref(), stats_clone.as_ref());
         let summary_clone = detail_mut.summary.clone();
-        let sync_snapshot = if self.has_archived_sessions.load(Ordering::Acquire) {
+        let sync_snapshot = if self.has_archived_sessions() {
             Some(detail_mut.clone())
         } else {
             None
@@ -1065,11 +1747,38 @@ impl TrafficStore {
         if let Some(detail) = self.get_in_ram(id) {
             return Ok(Some(detail));
         }
+        if self.is_shutting_down() {
+            return Ok(None);
+        }
         self.sqlite.load_session_by_id(id)
+    }
+
+    async fn get_from_ram_or_sqlite_async(
+        &self,
+        id: u64,
+    ) -> Result<Option<SessionDetail>, ProxyError> {
+        if let Some(detail) = self.get_in_ram(id) {
+            return Ok(Some(detail));
+        }
+        if self.is_shutting_down() {
+            return Ok(None);
+        }
+        self.sqlite.load_session_by_id_async(id).await
     }
 
     pub fn get(&self, id: u64) -> Option<SessionDetail> {
         match self.get_from_ram_or_sqlite(id) {
+            Ok(opt) => opt,
+            Err(err) => {
+                tracing::warn!("Failed to load session #{id} from SQLite: {err}");
+                eprintln!("Failed to load session #{id} from SQLite: {err}");
+                None
+            }
+        }
+    }
+
+    pub async fn get_async(&self, id: u64) -> Option<SessionDetail> {
+        match self.get_from_ram_or_sqlite_async(id).await {
             Ok(opt) => opt,
             Err(err) => {
                 tracing::warn!("Failed to load session #{id} from SQLite: {err}");
@@ -1102,44 +1811,141 @@ impl TrafficStore {
     }
 
     pub fn clear(&self) {
-        let _guard = match self.eviction_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        if self.is_shutting_down() {
+            return;
+        }
+        let reply_rx = {
+            let _guard = self.lock_eviction_sync();
+            if self.is_shutting_down() {
+                return;
+            }
+            self.clear_ram_state_locked();
+            self.sqlite.submit_delete_unarchived_offloaded_bodies_sync()
         };
-        self.clear_epoch.fetch_add(1, Ordering::AcqRel);
-        self.sessions.clear();
-        self.sse_streams.clear();
-        self.ws_streams.clear();
-        if let Err(err) = self.sqlite.delete_unarchived_offloaded_bodies() {
-            tracing::error!("Failed to delete unarchived offloaded bodies on clear: {err}");
-            eprintln!("Failed to delete unarchived offloaded bodies on clear: {err}");
+        match reply_rx {
+            Ok(rx) => match rx.recv() {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::error!("Failed to delete unarchived offloaded bodies on clear: {err}");
+                    eprintln!("Failed to delete unarchived offloaded bodies on clear: {err}");
+                }
+                Err(err) => {
+                    tracing::error!("SQLite writer dropped clear reply channel: {err}");
+                }
+            },
+            Err(err) => {
+                tracing::error!("Failed to submit clear offloaded cleanup: {err}");
+            }
+        }
+    }
+
+    pub async fn clear_async(&self) {
+        if self.is_shutting_down() {
+            return;
+        }
+        let reply_rx = {
+            let _guard = self.eviction_lock.lock().await;
+            if self.is_shutting_down() {
+                return;
+            }
+            self.clear_ram_state_locked();
+            self.sqlite
+                .submit_delete_unarchived_offloaded_bodies_async()
+                .await
+        };
+        match reply_rx {
+            Ok(rx) => match rx.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::error!("Failed to delete unarchived offloaded bodies on clear: {err}");
+                    eprintln!("Failed to delete unarchived offloaded bodies on clear: {err}");
+                }
+                Err(err) => {
+                    tracing::error!("SQLite writer dropped clear reply channel: {err}");
+                }
+            },
+            Err(err) => {
+                tracing::error!("Failed to submit clear offloaded cleanup: {err}");
+            }
         }
     }
 
     pub fn remove_many(&self, ids: &[u64]) -> usize {
-        let _guard = match self.eviction_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let mut removed = 0usize;
-        for &id in ids {
-            self.sse_streams.remove(&id);
-            self.ws_streams.remove(&id);
-            if self.sessions.remove(&id).is_some() {
-                removed += 1;
-            }
+        if ids.is_empty() || self.is_shutting_down() {
+            return 0;
         }
-        if let Err(err) = self.sqlite.delete_many(ids) {
-            tracing::error!("Failed to delete sessions from SQLite: {err}");
-            eprintln!("Failed to delete sessions from SQLite: {err}");
-        } else {
-            self.has_archived_sessions
-                .store(self.sqlite.cached_session_count() > 0, Ordering::Release);
+        let (removed, reply_rx) = {
+            let _guard = self.lock_eviction_sync();
+            if self.is_shutting_down() {
+                return 0;
+            }
+            let removed = self.remove_from_ram_locked(ids);
+            let rx = self.sqlite.submit_delete_many_sync(ids.to_vec());
+            (removed, rx)
+        };
+        match reply_rx {
+            Ok(rx) => match rx.recv() {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::error!("Failed to delete sessions from SQLite: {err}");
+                    eprintln!("Failed to delete sessions from SQLite: {err}");
+                }
+                Err(err) => {
+                    tracing::error!("SQLite writer dropped delete_many reply channel: {err}");
+                }
+            },
+            Err(err) => {
+                tracing::error!("Failed to submit delete_many to SQLite: {err}");
+            }
         }
         removed
     }
 
+    pub async fn remove_many_async(&self, ids: &[u64]) -> usize {
+        if ids.is_empty() || self.is_shutting_down() {
+            return 0;
+        }
+        let (removed, reply_rx) = {
+            let _guard = self.eviction_lock.lock().await;
+            if self.is_shutting_down() {
+                return 0;
+            }
+            let removed = self.remove_from_ram_locked(ids);
+            let rx = self.sqlite.submit_delete_many_async(ids.to_vec()).await;
+            (removed, rx)
+        };
+        match reply_rx {
+            Ok(rx) => match rx.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::error!("Failed to delete sessions from SQLite: {err}");
+                    eprintln!("Failed to delete sessions from SQLite: {err}");
+                }
+                Err(err) => {
+                    tracing::error!("SQLite writer dropped delete_many reply channel: {err}");
+                }
+            },
+            Err(err) => {
+                tracing::error!("Failed to submit delete_many to SQLite: {err}");
+            }
+        }
+        removed
+    }
+
+    /// Non-blocking session removal safe to invoke inside synchronous `Drop` guards on Tokio workers.
+    pub fn remove_many_nonblocking(&self, ids: &[u64]) -> usize {
+        if ids.is_empty() || self.is_shutting_down() {
+            return 0;
+        }
+        let removed = self.remove_from_ram_locked(ids);
+        let _ = self.sqlite.enqueue_delete_many_nonblocking(ids.to_vec());
+        removed
+    }
+
     pub fn save_all_to_sqlite(&self) -> Result<usize, ProxyError> {
+        if self.is_shutting_down() {
+            return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+        }
         let mut all: Vec<SessionDetail> = self
             .sessions
             .iter()
@@ -1150,14 +1956,13 @@ impl TrafficStore {
             })
             .collect();
         all.sort_unstable_by_key(|d| d.summary.id);
-        let count = self.sqlite.persist_batch(&all)?;
-        if count > 0 {
-            self.has_archived_sessions.store(true, Ordering::Release);
-        }
-        Ok(count)
+        self.sqlite.persist_batch(&all)
     }
 
     pub fn load_from_sqlite(&self) -> Result<Vec<SessionSummary>, ProxyError> {
+        if self.is_shutting_down() {
+            return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+        }
         let fetch_cap = self.retention_limit().unwrap_or(DEFAULT_SESSION_RETENTION_LIMIT);
         let loaded = self.sqlite.load_recent(fetch_cap)?;
         let mut max_id = 1u64;
@@ -1230,7 +2035,8 @@ impl TrafficStore {
     /// all hydrated/sanitized payloads in memory at once.
     ///
     /// - When `session_ids` is non-empty: resolves each ID via RAM or SQLite.
-    /// - When `session_ids` is empty and `include_evicted_sqlite == false`: exports current RAM window only.
+    /// - When `session_ids` is empty and `include_evicted_sqlite == false`: snapshots current RAM IDs
+    ///   and resolves each ID via RAM with fallback to SQLite if evicted mid-export.
     /// - When `session_ids` is empty and `include_evicted_sqlite == true`: performs a sorted merge
     ///   between SQLite keyset cursor (`ORDER BY id ASC`) and RAM (preferring RAM for duplicate IDs).
     pub fn for_each_export_session<F>(
@@ -1259,7 +2065,7 @@ impl TrafficStore {
 
         if !include_evicted_sqlite {
             for id in ram_ids {
-                if let Some(detail) = self.get_in_ram(id) {
+                if let Some(detail) = self.get_from_ram_or_sqlite(id)? {
                     let hydrated = self.hydrate_detail(detail)?;
                     visitor(hydrated)?;
                 }
@@ -1348,6 +2154,9 @@ impl TrafficStore {
         is_response: bool,
         bytes: Vec<u8>,
     ) -> Result<(), ProxyError> {
+        if self.is_shutting_down() {
+            return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+        }
         let kind = if is_response {
             OFFLOAD_KIND_BREAKPOINT_RESPONSE
         } else {
@@ -1355,6 +2164,25 @@ impl TrafficStore {
         };
         self.sqlite
             .enqueue_save_offloaded_body_by_kind(session_id, kind, bytes)
+    }
+
+    pub async fn save_breakpoint_offloaded_body_async(
+        &self,
+        session_id: u64,
+        is_response: bool,
+        bytes: Vec<u8>,
+    ) -> Result<(), ProxyError> {
+        if self.is_shutting_down() {
+            return Err(ProxyError::Custom("TrafficStore is shutting down".into()));
+        }
+        let kind = if is_response {
+            OFFLOAD_KIND_BREAKPOINT_RESPONSE
+        } else {
+            OFFLOAD_KIND_BREAKPOINT_REQUEST
+        };
+        self.sqlite
+            .enqueue_save_offloaded_body_by_kind_async(session_id, kind, bytes)
+            .await
     }
 
     pub fn load_breakpoint_offloaded_body(
@@ -1371,6 +2199,9 @@ impl TrafficStore {
     }
 
     pub fn delete_breakpoint_offloaded_body(&self, session_id: u64, is_response: bool) {
+        if self.is_shutting_down() {
+            return;
+        }
         let kind = if is_response {
             OFFLOAD_KIND_BREAKPOINT_RESPONSE
         } else {
@@ -1382,7 +2213,7 @@ impl TrafficStore {
     }
 
     pub fn delete_breakpoint_offloaded_bodies(&self, keys: &[(u64, bool)]) {
-        if keys.is_empty() {
+        if keys.is_empty() || self.is_shutting_down() {
             return;
         }
         let mapped: Vec<(u64, i64)> = keys
@@ -1405,6 +2236,10 @@ impl TrafficStore {
 
     pub fn flush_sqlite(&self) -> Result<(), ProxyError> {
         self.sqlite.flush()
+    }
+
+    pub async fn flush_sqlite_async(&self) -> Result<(), ProxyError> {
+        self.sqlite.flush_async().await
     }
 
     #[cfg(test)]
@@ -1453,8 +2288,14 @@ impl TrafficStore {
     /// Allocates fresh sequential IDs for imported sessions, inserts them into the store
     /// (offloading > 2 MiB payloads automatically), and returns their `SessionSummary` list.
     pub fn import_sessions(&self, imported: Vec<SessionDetail>) -> Vec<SessionSummary> {
+        if self.is_shutting_down() {
+            return Vec::new();
+        }
         let mut summaries = Vec::with_capacity(imported.len());
         for mut detail in imported {
+            if self.is_shutting_down() {
+                break;
+            }
             let new_id = self.allocate_id();
             detail.summary.id = new_id;
             detail.body_offloaded = false;
@@ -1475,7 +2316,7 @@ impl TrafficStore {
         filters: &ProxyFilterEngine,
         event_tx: &crate::proxy::ipc_channels::SessionEventSender,
     ) -> usize {
-        if count == 0 {
+        if count == 0 || self.is_shutting_down() {
             return 0;
         }
         let target_count = count.min(100_000);
@@ -2034,13 +2875,17 @@ mod tests {
             TrafficStore::new(db_path.clone()).expect("reopen isolated TrafficStore");
         assert!(reloaded_store.clear_db_on_exit());
 
-        // purge_on_exit_once executes strictly once and reclaims all disk space including previous RAM offloads
+        // purge_on_exit_once executes strictly once, fences writes, and reclaims all disk space including previous RAM offloads
         assert!(reloaded_store.purge_on_exit_once(false));
         assert!(!reloaded_store.purge_on_exit_once(false));
-        assert_eq!(reloaded_store.sqlite.count_offloaded_bodies().unwrap(), 0);
+        assert!(reloaded_store.is_shutting_down());
         assert!(reloaded_store.storage_stats(false).sqlite_size_bytes < 256 * 1024);
 
         drop(reloaded_store);
+        let reopened = SqliteArchive::open(&db_path).expect("reopen sqlite after exit purge");
+        assert_eq!(reopened.count_sessions().unwrap(), 0);
+        assert_eq!(reopened.count_offloaded_bodies().unwrap(), 0);
+        drop(reopened);
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 
@@ -2615,6 +3460,194 @@ mod tests {
         let _ = std::fs::remove_file(&har_ram_path);
         let _ = std::fs::remove_file(&json_all_path);
         let _ = std::fs::remove_file(&saz_path);
+        drop(store);
+        cleanup_temp_db(&db_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conc02_concurrent_eviction_and_vacuum_do_not_block_tokio_runtime() {
+        let db_path = unique_temp_db("conc02_async_evict_vacuum");
+        cleanup_temp_db(&db_path);
+
+        let store = Arc::new(TrafficStore::new(db_path.clone()).expect("init TrafficStore"));
+        store
+            .set_retention_limit_async(Some(4))
+            .await
+            .expect("set retention limit async");
+
+        let large_body = vec![b'Z'; BODY_OFFLOAD_THRESHOLD_BYTES + 1024];
+
+        let tick_task = tokio::spawn(async {
+            for _ in 0..20 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+
+        let mut inserted_ids = Vec::new();
+        for _ in 0..16 {
+            let id = store.allocate_id();
+            inserted_ids.push(id);
+            let mut detail = make_session(id, &large_body);
+            detail.response_body_base64.clear();
+            detail.response_body_text = None;
+            store
+                .insert_with_bodies_async(detail, None, Some(&large_body))
+                .await;
+        }
+
+        let evicted_id = inserted_ids[0];
+        assert!(store.get_async(evicted_id).await.is_some());
+        let loaded = store
+            .load_session_body_async(evicted_id, true)
+            .await
+            .expect("load offloaded evicted body async");
+        assert_eq!(loaded.body_size, large_body.len());
+
+        let stats_after_vacuum = store
+            .clear_sqlite_archive_async(false)
+            .await
+            .expect("clear_sqlite_archive_async");
+        assert_eq!(stats_after_vacuum.archived_sessions, 0);
+        assert!(stats_after_vacuum.ram_sessions <= 4);
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), tick_task)
+            .await
+            .expect("Tokio heartbeat task must not starve during SQLite I/O or VACUUM")
+            .unwrap();
+
+        drop(store);
+        cleanup_temp_db(&db_path);
+    }
+
+    #[test]
+    fn conc04_purge_on_exit_once_flushes_and_fences_both_clear_false_and_true() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "fluxproxy_conc04_exit_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. clear_db_on_exit == false: flushes pending evicted writes, checkpoints WAL, and engages write-fence
+        let db_keep = temp_dir.join("keep.sqlite");
+        {
+            let store = TrafficStore::new(db_keep.clone()).expect("init store keep");
+            assert!(!store.clear_db_on_exit());
+            store.set_retention_limit(Some(2)).unwrap();
+            for _ in 0..6 {
+                let id = store.allocate_id();
+                store.insert(make_session(id, b"keep-payload"));
+            }
+
+            assert!(store.purge_on_exit_once(false));
+            assert!(!store.purge_on_exit_once(false));
+            assert!(store.is_shutting_down());
+
+            // Late writes after exit write-fence must be rejected cleanly
+            let late_id = store.allocate_id();
+            store.insert(make_session(late_id, b"late-dropped"));
+            assert!(!store.sessions.contains_key(&late_id));
+        }
+        {
+            let reopened = TrafficStore::new(db_keep.clone()).expect("reopen keep store");
+            assert_eq!(reopened.storage_stats(false).archived_sessions, 4);
+            for id in 1..=4 {
+                assert!(reopened.get(id).is_some(), "session {id} must be durable");
+            }
+            assert!(reopened.get(7).is_none());
+        }
+
+        // 2. clear_db_on_exit == true: purges DB, vacuums, and engages write-fence
+        let db_purge = temp_dir.join("purge.sqlite");
+        {
+            let store = TrafficStore::new(db_purge.clone()).expect("init store purge");
+            assert!(store.set_clear_db_on_exit(true).unwrap());
+            store.set_retention_limit(Some(2)).unwrap();
+            for _ in 0..5 {
+                let id = store.allocate_id();
+                store.insert(make_session(id, b"purge-payload"));
+            }
+
+            assert!(store.purge_on_exit_once(false));
+            assert!(!store.purge_on_exit_once(false));
+            assert!(store.is_shutting_down());
+
+            let late_id = store.allocate_id();
+            store.insert(make_session(late_id, b"late-after-purge"));
+            assert!(!store.sessions.contains_key(&late_id));
+        }
+        {
+            let reopened = TrafficStore::new(db_purge.clone()).expect("reopen purge store");
+            assert_eq!(reopened.storage_stats(false).archived_sessions, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn conc04_ram_only_export_falls_back_to_sqlite_when_evicted_mid_export() {
+        let db_path = unique_temp_db("conc04_ram_export_fallback");
+        cleanup_temp_db(&db_path);
+
+        let store = TrafficStore::new(db_path.clone()).expect("init TrafficStore");
+        store.set_retention_limit(Some(4)).unwrap();
+        for _ in 0..4 {
+            let id = store.allocate_id();
+            store.insert(make_session(id, b"ram-initial"));
+        }
+
+        let mut exported_ids = Vec::new();
+        store
+            .for_each_export_session(&[], false, |detail| {
+                exported_ids.push(detail.summary.id);
+                if detail.summary.id == 1 {
+                    // Simulate concurrent traffic evicting snapshotted RAM sessions 2 & 3 into SQLite mid-export
+                    for _ in 0..2 {
+                        let extra_id = store.allocate_id();
+                        store.insert(make_session(extra_id, b"evictor"));
+                    }
+                    assert!(
+                        !store.sessions.contains_key(&2),
+                        "session 2 should have been evicted from RAM during export"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(exported_ids, vec![1, 2, 3, 4]);
+
+        drop(store);
+        cleanup_temp_db(&db_path);
+    }
+
+    #[tokio::test]
+    async fn conc04_archived_sessions_stat_is_immediately_accurate_after_batch_eviction_and_clear() {
+        let db_path = unique_temp_db("conc04_stats_accuracy");
+        cleanup_temp_db(&db_path);
+
+        let store = TrafficStore::new(db_path.clone()).expect("init TrafficStore");
+        store.set_retention_limit_async(Some(3)).await.unwrap();
+
+        for _ in 0..8 {
+            let id = store.allocate_id();
+            store
+                .insert_with_bodies_async(make_session(id, b"body"), None, None)
+                .await;
+        }
+
+        // Without calling flush_sqlite(), pending_persist + committed must make archived_sessions exact immediately
+        let immediate_stats = store.storage_stats_async(false).await;
+        assert_eq!(immediate_stats.ram_sessions, 3);
+        assert_eq!(immediate_stats.archived_sessions, 5);
+
+        let cleared_stats = store.clear_sqlite_archive_async(false).await.unwrap();
+        assert_eq!(cleared_stats.archived_sessions, 0);
+        assert_eq!(store.storage_stats_async(false).await.archived_sessions, 0);
+
         drop(store);
         cleanup_temp_db(&db_path);
     }

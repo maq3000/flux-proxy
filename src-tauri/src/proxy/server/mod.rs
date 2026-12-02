@@ -355,7 +355,10 @@ impl InFlightSessionGuard {
 
 impl Drop for InFlightSessionGuard {
     fn drop(&mut self) {
-        if !self.armed || self.lifecycle.is_capture_suppressed() {
+        if !self.armed
+            || self.lifecycle.is_capture_suppressed()
+            || self.ctx.store.is_shutting_down()
+        {
             return;
         }
         let duration_ms = self.start.elapsed().as_millis() as u64;
@@ -369,7 +372,7 @@ impl Drop for InFlightSessionGuard {
             if evaluate_should_store_session(&self.ctx, &updated_summary) {
                 let _ = self.ctx.event_tx.send(updated_summary);
             } else {
-                self.ctx.store.remove_many(&[self.session_id]);
+                self.ctx.store.remove_many_nonblocking(&[self.session_id]);
                 let _ = self.ctx.removed_tx.send(vec![self.session_id]);
             }
         }
@@ -534,6 +537,18 @@ impl SharedProxyContext {
         }
     }
 
+    pub async fn clear_sessions(&self) {
+        self.breakpoints.cancel_all();
+        self.store.clear_async().await;
+    }
+
+    pub async fn delete_sessions(&self, ids: &[u64]) -> usize {
+        self.breakpoints.cancel_sessions(ids);
+        let removed = self.store.remove_many_async(ids).await;
+        self.breakpoints.cancel_sessions(ids);
+        removed
+    }
+
     pub fn current_storage_stats(&self) -> StorageStats {
         let drop_enabled = self.filters.is_drop_non_matching_enabled();
         self.store.storage_stats(drop_enabled)
@@ -541,14 +556,22 @@ impl SharedProxyContext {
 
     pub fn emit_storage_stats_changed(&self) {
         self.stats_dirty.store(false, Ordering::Relaxed);
+        if self.store.is_shutting_down() {
+            return;
+        }
         let Some(ref app) = self.app_handle else {
             return;
         };
         let app = app.clone();
         let store = self.store.clone();
         let filters = self.filters.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let stats = store.storage_stats(filters.is_drop_non_matching_enabled());
+        tauri::async_runtime::spawn(async move {
+            if store.is_shutting_down() {
+                return;
+            }
+            let stats = store
+                .storage_stats_async(filters.is_drop_non_matching_enabled())
+                .await;
             let _ = app.emit("proxy://storage-stats-changed", stats);
         });
     }
@@ -988,15 +1011,14 @@ impl ProxyEngineController {
                 tokio::select! {
                     _ = &mut stats_stop_rx => break,
                     _ = stats_ticker.tick() => {
+                        if stats_store.is_shutting_down() {
+                            break;
+                        }
                         if stats_dirty_bg.swap(false, Ordering::Relaxed) {
-                            let app = stats_app.clone();
-                            let store = stats_store.clone();
-                            let filters = stats_filters.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let stats = store.storage_stats(filters.is_drop_non_matching_enabled());
-                                let _ = app.emit("proxy://storage-stats-changed", stats);
-                            })
-                            .await;
+                            let stats = stats_store
+                                .storage_stats_async(stats_filters.is_drop_non_matching_enabled())
+                                .await;
+                            let _ = stats_app.emit("proxy://storage-stats-changed", stats);
                         }
                     }
                 }
