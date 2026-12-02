@@ -596,8 +596,13 @@ fn validate_cert_source_path(
     allowed_exts: &[&str],
     field_label: &str,
 ) -> Result<(PathBuf, String), ProxyError> {
-    let path = crate::commands::validate_user_file_path(raw_path, Some(allowed_exts), true, false)
-        .map_err(|e| ProxyError::Custom(format!("Некорректный путь ({field_label}): {e}")))?;
+    let path = crate::commands::validate_user_file_path(
+        raw_path,
+        Some(allowed_exts),
+        true,
+        crate::commands::DialogAccessMode::Read,
+    )
+    .map_err(|e| ProxyError::Custom(format!("Некорректный путь ({field_label}): {e}")))?;
     let metadata = fs::metadata(&path)?;
     if metadata.len() > MAX_CERT_FILE_BYTES {
         return Err(ProxyError::Custom(format!(
@@ -1223,6 +1228,13 @@ mod tests {
     use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
     use time::{Duration as TimeDuration, OffsetDateTime};
 
+    fn authorize_test_cert_path(path: &Path) {
+        crate::commands::register_authorized_read_path(
+            path,
+            crate::commands::DialogTokenSource::NativeDialog,
+        );
+    }
+
     fn unique_test_dir(prefix: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1344,14 +1356,17 @@ mod tests {
         let (der_broad, _, key_broad, _) = mint_self_signed_client_cert("broad", 60);
         let p12_broad = tmp.join("broad.p12");
         fs::write(&p12_broad, build_pkcs12_bytes(&der_broad, &key_broad, "pw1")).unwrap();
+        authorize_test_cert_path(&p12_broad);
 
         let (der_sub, _, key_sub, _) = mint_self_signed_client_cert("eu-sub", 60);
         let p12_sub = tmp.join("sub.p12");
         fs::write(&p12_sub, build_pkcs12_bytes(&der_sub, &key_sub, "pw2")).unwrap();
+        authorize_test_cert_path(&p12_sub);
 
         let (der_exact, _, key_exact, _) = mint_self_signed_client_cert("exact", 60);
         let p12_exact = tmp.join("exact.p12");
         fs::write(&p12_exact, build_pkcs12_bytes(&der_exact, &key_exact, "pw3")).unwrap();
+        authorize_test_cert_path(&p12_exact);
 
         let e_broad = store
             .add_certificate(AddClientCertificateRequest {
@@ -1435,6 +1450,7 @@ mod tests {
             mint_self_signed_client_cert("client.vault.test", 120);
         let source_p12 = import_dir.join("vault.pfx");
         fs::write(&source_p12, build_pkcs12_bytes(&cert_der, &key_der, secret_password)).unwrap();
+        authorize_test_cert_path(&source_p12);
 
         let store = ClientCertificateStore::init_or_load(&app_data).unwrap();
         let added = store
@@ -1666,8 +1682,10 @@ mod tests {
             mint_self_signed_client_cert("ram-only.corp.local", 90);
         let p12_path = import_dir.join("ram.p12");
         fs::write(&p12_path, build_pkcs12_bytes(&cert_der, &key_der, "ram-pw")).unwrap();
+        authorize_test_cert_path(&p12_path);
         let pem_path = import_dir.join("ram.pem");
         fs::write(&pem_path, format!("{cert_pem}{key_pem}")).unwrap();
+        authorize_test_cert_path(&pem_path);
 
         let store = ClientCertificateStore::init_or_load(&app_data).unwrap();
         let eph_p12 = store
@@ -1766,9 +1784,11 @@ mod tests {
             mint_self_signed_client_cert("dpapi.corp.local", 90);
         let source_p12 = import_dir.join("dpapi.p12");
         fs::write(&source_p12, build_pkcs12_bytes(&cert_der, &key_der, "pw")).unwrap();
+        authorize_test_cert_path(&source_p12);
         let source_pem = import_dir.join("dpapi.pem");
         let combined_plain_pem = format!("{cert_pem}{key_pem}");
         fs::write(&source_pem, &combined_plain_pem).unwrap();
+        authorize_test_cert_path(&source_pem);
 
         let store = ClientCertificateStore::init_or_load(&app_data).unwrap();
         let p12_entry = store
@@ -1845,6 +1865,7 @@ mod tests {
         let p12_bytes = build_pkcs12_bytes(&cert_der, &key_der, "p12-pass");
         let source_p12 = import_dir.join("corp.p12");
         fs::write(&source_p12, &p12_bytes).unwrap();
+        authorize_test_cert_path(&source_p12);
 
         let store = ClientCertificateStore::init_or_load(&app_data).unwrap();
         let entry = store
@@ -1923,6 +1944,102 @@ mod tests {
             .get_or_build_upstream_client("api.write-only.local", None, None, timeout_sec)
             .unwrap()
             .is_some());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sec03_add_certificate_requires_native_read_dialog_token() {
+        let tmp = unique_test_dir("sec03_dialog_gate");
+        let app_data = tmp.join("app_data");
+        let import_dir = tmp.join("imports");
+        fs::create_dir_all(&import_dir).unwrap();
+
+        let (cert_der, cert_pem, key_der, key_pem) =
+            mint_self_signed_client_cert("dialog-gated.corp.local", 90);
+
+        let p12_path = import_dir.join("gated.p12");
+        fs::write(&p12_path, build_pkcs12_bytes(&cert_der, &key_der, "pw")).unwrap();
+
+        let split_cert_path = import_dir.join("split-cert.pem");
+        let split_key_path = import_dir.join("split-key.key");
+        fs::write(&split_cert_path, &cert_pem).unwrap();
+        fs::write(&split_key_path, &key_pem).unwrap();
+
+        let store = ClientCertificateStore::init_or_load(&app_data).unwrap();
+
+        // 1. Unregistered cert_path must be rejected (no bypass of native dialog)
+        let unauth_err = store
+            .add_certificate(AddClientCertificateRequest {
+                domain_pattern: "api.gated.local".into(),
+                label: None,
+                cert_path: p12_path.display().to_string(),
+                key_path: None,
+                password: Some("pw".into()),
+                enabled: Some(true),
+                ephemeral: false,
+            })
+            .expect_err("unregistered cert_path must be rejected");
+        assert!(unauth_err.to_string().contains("запрещён"));
+
+        // 2. Write-only dialog token MUST NOT authorize reading a client cert
+        crate::commands::register_authorized_write_path(&p12_path);
+        let write_token_err = store
+            .add_certificate(AddClientCertificateRequest {
+                domain_pattern: "api.gated.local".into(),
+                label: None,
+                cert_path: p12_path.display().to_string(),
+                key_path: None,
+                password: Some("pw".into()),
+                enabled: Some(true),
+                ephemeral: false,
+            })
+            .expect_err("WRITE_PATHS token must not authorize add_certificate");
+        assert!(write_token_err.to_string().contains("запрещён"));
+
+        // 3. Split PEM: authorized cert_path with unauthorized key_path must still fail
+        authorize_test_cert_path(&split_cert_path);
+        let unauth_key_err = store
+            .add_certificate(AddClientCertificateRequest {
+                domain_pattern: "split.gated.local".into(),
+                label: None,
+                cert_path: split_cert_path.display().to_string(),
+                key_path: Some(split_key_path.display().to_string()),
+                password: None,
+                enabled: Some(true),
+                ephemeral: false,
+            })
+            .expect_err("unregistered key_path must be rejected");
+        assert!(unauth_key_err.to_string().contains("закрытого ключа"));
+
+        // 4. Authorizing both cert_path and key_path in READ_PATHS succeeds
+        authorize_test_cert_path(&split_key_path);
+        let added_split = store
+            .add_certificate(AddClientCertificateRequest {
+                domain_pattern: "split.gated.local".into(),
+                label: Some("Split PEM".into()),
+                cert_path: split_cert_path.display().to_string(),
+                key_path: Some(split_key_path.display().to_string()),
+                password: None,
+                enabled: Some(true),
+                ephemeral: false,
+            })
+            .expect("authorized split PEM must succeed");
+        assert_eq!(added_split.common_name, "dialog-gated.corp.local");
+
+        authorize_test_cert_path(&p12_path);
+        let added_p12 = store
+            .add_certificate(AddClientCertificateRequest {
+                domain_pattern: "api.gated.local".into(),
+                label: None,
+                cert_path: p12_path.display().to_string(),
+                key_path: None,
+                password: Some("pw".into()),
+                enabled: Some(true),
+                ephemeral: false,
+            })
+            .expect("authorized P12 must succeed");
+        assert_eq!(added_p12.common_name, "dialog-gated.corp.local");
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -2130,3 +2130,432 @@ async fn sec03_blocks_domain_fronting_and_h2_authority_coalescing_in_intercept_a
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn sec01_link_local_siit_blocklist_preserves_docker_and_lan_adapters() {
+    use std::net::IpAddr;
+
+    // 1. Forbidden IPs: loopback, unspecified, IPv4 link-local (169.254.0.0/16), IPv6 link-local (fe80::/10), SIIT
+    for blocked_ip in [
+        "127.0.0.1",
+        "127.42.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "0.0.0.0",
+        "::",
+        "::ffff:0.0.0.0",
+        "169.254.0.1",
+        "169.254.169.254",
+        "::ffff:169.254.169.254",
+        "fe80::1",
+        "febf::1234",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:0.0.0.0",
+        "::ffff:0:169.254.169.254",
+    ] {
+        let ip: IpAddr = blocked_ip.parse().unwrap();
+        assert!(
+            is_forbidden_remote_target_ip(ip),
+            "expected remote target IP to be forbidden: {blocked_ip}"
+        );
+    }
+
+    for blocked_host in [
+        "169.254.169.254",
+        "2852039166", // decimal IPv4 for 169.254.169.254
+        "[fe80::1]:80",
+        "[fe80::1%eth0]:8080",
+        "[::ffff:0:127.0.0.1]:443",
+        "::ffff:0:127.0.0.1",
+    ] {
+        assert!(
+            is_loopback_or_unspecified_host(blocked_host),
+            "expected host literal to be blocked for remote peers: {blocked_host}"
+        );
+    }
+
+    // 2. ADR-06: Docker bridges, Docker Desktop, normal host LAN adapters & external IPs MUST remain allowed
+    for allowed_ip in [
+        "172.17.0.1",
+        "172.17.0.2",
+        "172.18.0.5",
+        "172.31.255.10",
+        "192.168.1.50",
+        "192.168.65.2",
+        "10.0.0.5",
+        "10.8.0.1",
+        "fc00::1",
+        "fd00::1",
+        "93.184.216.34",
+        "2606:4700:4700::1111",
+    ] {
+        let ip: IpAddr = allowed_ip.parse().unwrap();
+        assert!(
+            !is_forbidden_remote_target_ip(ip),
+            "ADR-06 violation: Docker/LAN/public IP must remain allowed: {allowed_ip}"
+        );
+        assert!(
+            !is_loopback_or_unspecified_host(allowed_ip),
+            "ADR-06 violation: Docker/LAN/public host literal must remain allowed: {allowed_ip}"
+        );
+    }
+
+    // 3. SIIT ::ffff:0:127.0.0.1 must NOT be treated as a trusted local client peer
+    assert!(
+        !is_loopback_ip("::ffff:0:127.0.0.1".parse().unwrap()),
+        "SIIT address must not bypass peer_is_remote checks"
+    );
+}
+
+#[tokio::test]
+async fn sec01_adr08_upstream_proxy_bounded_dns_precheck_and_locality_gate() {
+    use crate::models::{UpstreamProxyConfig, UpstreamProxyProtocol};
+
+    let local_proxy = UpstreamProxyConfig {
+        enabled: true,
+        protocol: UpstreamProxyProtocol::Http,
+        host: "127.0.0.1".into(),
+        port: 8889,
+        username: None,
+        password: None,
+        has_password: false,
+        bypass_list: Vec::new(),
+    };
+    let local_v6_proxy = UpstreamProxyConfig {
+        host: "::1".into(),
+        ..local_proxy.clone()
+    };
+    let local_name_proxy = UpstreamProxyConfig {
+        host: "localhost".into(),
+        ..local_proxy.clone()
+    };
+    let remote_corp_proxy = UpstreamProxyConfig {
+        host: "10.0.0.5".into(),
+        ..local_proxy.clone()
+    };
+    let named_remote_proxy = UpstreamProxyConfig {
+        host: "corp-gw.internal".into(),
+        ..local_proxy.clone()
+    };
+    let named_local_proxy = UpstreamProxyConfig {
+        host: "local-gw.internal".into(),
+        ..local_proxy.clone()
+    };
+
+    let mock_resolver = |host: String, port: u16| async move {
+        match host.as_str() {
+            "localtest.me" => Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]),
+            "metadata.evil" => Ok(vec![SocketAddr::from(([169, 254, 169, 254], port))]),
+            "siit.evil" => Ok(vec![SocketAddr::new("::ffff:0:127.0.0.1".parse().unwrap(), port)]),
+            "docker-svc.local" => Ok(vec![SocketAddr::from(([172, 17, 0, 2], port))]),
+            "corp-gw.internal" => Ok(vec![SocketAddr::from(([10, 0, 0, 5], port))]),
+            "local-gw.internal" => Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]),
+            "slow-dns.invalid" => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(vec![SocketAddr::from(([93, 184, 216, 34], port))])
+            }
+            _ => Err("NXDOMAIN".to_string()),
+        }
+    };
+
+    let timeout = Duration::from_millis(50);
+
+    // 1. localtest.me / metadata / SIIT blocked on BOTH local and remote upstream proxies
+    for target in ["localtest.me", "metadata.evil", "siit.evil", "169.254.169.254", "fe80::1"] {
+        assert!(
+            validate_remote_target_for_upstream_proxy_with_resolver(
+                &remote_corp_proxy,
+                target,
+                443,
+                true,
+                timeout,
+                mock_resolver,
+            )
+            .await
+            .is_err(),
+            "forbidden target {target} must be blocked even on remote upstream proxy"
+        );
+        assert!(
+            validate_remote_target_for_upstream_proxy_with_resolver(
+                &local_proxy,
+                target,
+                443,
+                true,
+                timeout,
+                mock_resolver,
+            )
+            .await
+            .is_err(),
+            "forbidden target {target} must be blocked on local upstream proxy"
+        );
+    }
+
+    // 2. ADR-06: Docker bridge IP literal and hostname resolving to Docker bridge are allowed
+    assert!(validate_remote_target_for_upstream_proxy_with_resolver(
+        &local_proxy,
+        "172.17.0.2",
+        8080,
+        true,
+        timeout,
+        mock_resolver,
+    )
+    .await
+    .is_ok());
+    assert!(validate_remote_target_for_upstream_proxy_with_resolver(
+        &local_proxy,
+        "docker-svc.local",
+        8080,
+        true,
+        timeout,
+        mock_resolver,
+    )
+    .await
+    .is_ok());
+
+    // 3. ADR-08 Proxy-Locality Gate on NXDOMAIN / DNS timeout:
+    //    - non-loopback upstream proxy (10.0.0.5 or hostname -> 10.0.0.5) ALLOWS split-horizon corp hostnames
+    //    - loopback upstream proxy (127.0.0.1 / ::1 / localhost / hostname -> 127.0.0.1) FAILS CLOSED
+    for unresolved in ["intranet.corp.internal", "slow-dns.invalid"] {
+        assert!(
+            validate_remote_target_for_upstream_proxy_with_resolver(
+                &remote_corp_proxy,
+                unresolved,
+                443,
+                true,
+                timeout,
+                mock_resolver,
+            )
+            .await
+            .is_ok(),
+            "non-loopback proxy must allow split-horizon/timeout host '{unresolved}'"
+        );
+        assert!(
+            validate_remote_target_for_upstream_proxy_with_resolver(
+                &named_remote_proxy,
+                unresolved,
+                443,
+                true,
+                timeout,
+                mock_resolver,
+            )
+            .await
+            .is_ok(),
+            "named remote proxy must allow split-horizon host '{unresolved}'"
+        );
+        for local_cfg in [&local_proxy, &local_v6_proxy, &local_name_proxy, &named_local_proxy] {
+            assert!(
+                validate_remote_target_for_upstream_proxy_with_resolver(
+                    local_cfg,
+                    unresolved,
+                    443,
+                    true,
+                    timeout,
+                    mock_resolver,
+                )
+                .await
+                .is_err(),
+                "loopback upstream proxy ({}) must fail-closed on '{unresolved}'",
+                local_cfg.host
+            );
+        }
+    }
+
+    // 4. Local loopback peer (peer_is_remote == false) is never restricted
+    assert!(validate_remote_target_for_upstream_proxy_with_resolver(
+        &local_proxy,
+        "localtest.me",
+        80,
+        false,
+        timeout,
+        mock_resolver,
+    )
+    .await
+    .is_ok());
+}
+
+#[tokio::test]
+async fn sec01_upstream_proxy_chaining_blocks_remote_http_connect_and_ws_ssrf() {
+    use crate::models::{UpstreamProxyConfig, UpstreamProxyProtocol};
+
+    // Upstream proxy on 127.0.0.1 that counts how many TCP connections ever reach it
+    let upstream_proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_proxy_addr = upstream_proxy_listener.local_addr().unwrap();
+    let upstream_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream_hits_srv = Arc::clone(&upstream_hits);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = upstream_proxy_listener.accept().await {
+            upstream_hits_srv.fetch_add(1, Ordering::Relaxed);
+            drop(stream);
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "fluxproxy-test-sec01-upchain-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let ca = Arc::new(CertificateAuthority::init_or_load(&tmp_dir).unwrap());
+    let rules = Arc::new(RuleEngine::new());
+    let filters = Arc::new(ProxyFilterEngine::new());
+    let mut cfg = crate::proxy::filters::default_backend_config();
+    cfg.tls_intercept_mode = TlsInterceptMode::TargetedOnly;
+    filters.update_config(cfg);
+
+    let upstream_proxy = Arc::new(UpstreamProxyManager::new());
+    upstream_proxy
+        .set_config(UpstreamProxyConfig {
+            enabled: true,
+            protocol: UpstreamProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: upstream_proxy_addr.port(),
+            username: None,
+            password: None,
+            has_password: false,
+            bypass_list: Vec::new(), // deliberately empty to prove SSRF gate protects regardless of bypass_list
+        })
+        .unwrap();
+
+    let host_remap = Arc::new(HostRemapRegistry::new());
+    let store = Arc::new(TrafficStore::new(tmp_dir.join("sec01-upchain.sqlite")).unwrap());
+    let (event_tx, _event_rx) = session_event_channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+    let (removed_tx, _removed_rx) = removed_ids_channel(DEFAULT_REMOVED_CHANNEL_CAPACITY);
+
+    let remote_client = UpstreamHttpClient::build(
+        Some(Arc::clone(&host_remap)),
+        Some(Arc::clone(&upstream_proxy)),
+        None,
+        Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_UPSTREAM_TIMEOUT_SEC)),
+        true,
+    )
+    .unwrap();
+    let local_client = UpstreamHttpClient::build(
+        Some(Arc::clone(&host_remap)),
+        Some(Arc::clone(&upstream_proxy)),
+        None,
+        Arc::new(std::sync::atomic::AtomicU64::new(DEFAULT_UPSTREAM_TIMEOUT_SEC)),
+        false,
+    )
+    .unwrap();
+
+    let ctx = Arc::new(SharedProxyContext {
+        ca,
+        rules,
+        filters,
+        breakpoints: Arc::new(BreakpointEngine::new(None)),
+        host_remap,
+        upstream_proxy,
+        throttle: Arc::new(ThrottleEngine::new()),
+        store,
+        upstream_http_client: std::sync::RwLock::new(Arc::new(local_client)),
+        remote_upstream_http_client: std::sync::RwLock::new(Arc::new(remote_client)),
+        shared_http1_tls_config: shared_http1_tls_config().unwrap(),
+        client_certs: Arc::new(ClientCertificateStore::in_memory()),
+        script_runner: Arc::new(PythonScriptRunner::new(None)),
+        active_ws_channels: Arc::new(DashMap::new()),
+        event_tx,
+        removed_tx,
+        active_port: AtomicU16::new(0),
+        connect_timeout_sec: Arc::new(std::sync::atomic::AtomicU64::new(
+            DEFAULT_UPSTREAM_TIMEOUT_SEC,
+        )),
+        response_header_timeout_sec: Arc::new(std::sync::atomic::AtomicU64::new(
+            crate::models::DEFAULT_RESPONSE_HEADER_TIMEOUT_SEC,
+        )),
+        composer_timeout_sec: Arc::new(std::sync::atomic::AtomicU64::new(
+            crate::models::DEFAULT_COMPOSER_TIMEOUT_SEC,
+        )),
+        app_handle: None,
+        stats_dirty: Arc::new(AtomicBool::new(false)),
+    });
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_ctx = ctx.clone();
+    tokio::spawn(async move {
+        let remote_peer: SocketAddr = "192.168.1.50:55123".parse().unwrap();
+        while let Ok((tcp_stream, _)) = proxy_listener.accept().await {
+            let io = TokioIo::new(tcp_stream);
+            let c = proxy_ctx.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let inner_c = c.clone();
+                    async move {
+                        Ok::<_, Infallible>(
+                            handle_outer_proxy_request(
+                                req,
+                                remote_peer,
+                                None,
+                                ClientConnContext::new(),
+                                inner_c,
+                            )
+                            .await,
+                        )
+                    }
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection_with_upgrades(io, service)
+                    .await;
+            });
+        }
+    });
+
+    // 1. Plain HTTP via UpstreamHttpClient (remote LAN peer) to unresolved .invalid host -> 403 Forbidden
+    {
+        let mut sock = TcpStream::connect(proxy_addr).await.unwrap();
+        sock.write_all(
+            b"GET http://ssrf-probe.invalid/admin HTTP/1.1\r\nHost: ssrf-probe.invalid\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        let _ = sock.read_to_end(&mut buf).await;
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 403"), "HTTP expected 403, got: {resp}");
+        assert!(resp.to_ascii_lowercase().contains("forbidden-remote-target"));
+    }
+
+    // 2. CONNECT Passthrough via upstream proxy (remote LAN peer) to unresolved .invalid host -> 403 Forbidden
+    {
+        let mut sock = TcpStream::connect(proxy_addr).await.unwrap();
+        sock.write_all(
+            b"CONNECT ssrf-probe.invalid:443 HTTP/1.1\r\nHost: ssrf-probe.invalid:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 512];
+        let n = sock.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "CONNECT expected 403, got: {resp}"
+        );
+        assert!(resp.to_ascii_lowercase().contains("forbidden-remote-target"));
+    }
+
+    // 3. WebSocket via upstream proxy (remote LAN peer) to unresolved .invalid host -> 403 Forbidden
+    {
+        let mut sock = TcpStream::connect(proxy_addr).await.unwrap();
+        sock.write_all(
+            b"GET http://ssrf-probe.invalid/ws HTTP/1.1\r\n\
+              Host: ssrf-probe.invalid\r\n\
+              Connection: Upgrade\r\n\
+              Upgrade: websocket\r\n\
+              Sec-WebSocket-Version: 13\r\n\
+              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 512];
+        let n = sock.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(resp.starts_with("HTTP/1.1 403"), "WS expected 403, got: {resp}");
+        assert!(resp.to_ascii_lowercase().contains("forbidden-remote-target"));
+    }
+
+    // Upstream proxy on 127.0.0.1 must NEVER have received a single connection attempt
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

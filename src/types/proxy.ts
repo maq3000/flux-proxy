@@ -687,6 +687,9 @@ export const BUILTIN_REDACTED_AUTH_HEADERS: readonly string[] = [
   "Set-Cookie",
   "X-Api-Key",
   "X-Auth-Token",
+  "Sec-WebSocket-Protocol",
+  "X-CSRF-Token",
+  "X-Amz-Security-Token",
 ] as const;
 
 export const DEFAULT_MASK_JSON_KEYS: readonly string[] = [

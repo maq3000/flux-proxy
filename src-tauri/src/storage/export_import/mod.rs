@@ -1442,10 +1442,283 @@ mod tests {
         assert_eq!(sanitized.len(), 1);
         assert_eq!(sanitized[0].client_addr, "0.0.0.0:0");
         assert_eq!(sanitized[0].summary.client_ip.as_deref(), Some("0.0.0.0"));
+        assert_eq!(sanitized[0].summary.server_ip, None);
         let stats = sanitized[0].transfer_stats.as_ref().unwrap();
         assert_eq!(stats.client_conn_id, None);
-        assert_eq!(stats.server_ip.as_deref(), Some("93.184.216.34"));
+        assert_eq!(stats.server_ip, None);
+        assert_eq!(stats.server_addr, None);
+        assert_eq!(stats.server_http_version.as_deref(), Some("HTTP/2.0"));
+        assert_eq!(stats.server_tls_version.as_deref(), Some("TLSv1.3"));
         assert!(sanitized[0].timings.is_some());
+    }
+
+    #[test]
+    fn sec04_sanitization_completeness_metadata_headers_bodies_ws_sse_and_decoupled_tokens() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyLTQyIn0.sigxyz789";
+
+        // 1. anonymize_client_info cleans mTLS CN, via_proxy_addr, server_ip, comment, error
+        let mut meta_mitm = make_telemetried_sample(false);
+        meta_mitm.tls_version = Some("TLS 1.3 (MITM) · mTLS: corp-client-cn".into());
+        meta_mitm.summary.comment = Some("Internal debug note with secret".into());
+        meta_mitm.summary.error = Some("Failed connecting to 10.0.0.99:8443".into());
+        if let Some(ref mut st) = meta_mitm.transfer_stats {
+            st.server_mtls_cn = Some("corp-client-cn".into());
+            st.via_proxy_addr = Some("HTTP 10.10.0.5:8080".into());
+            st.server_ip = Some("via 10.10.0.5:8080".into());
+        }
+        meta_mitm.summary.server_ip = Some("via 10.10.0.5:8080".into());
+
+        let mut meta_composer = meta_mitm.clone();
+        meta_composer.tls_version = Some("TLS 1.3 (Composer · mTLS: composer-cn)".into());
+
+        let anon = sanitize_sessions(
+            &[meta_mitm, meta_composer],
+            &SanitizationOptions {
+                redact_auth_headers: false,
+                custom_redacted_headers: Vec::new(),
+                mask_json_keys: Vec::new(),
+                strip_query_params: Vec::new(),
+                anonymize_client_info: true,
+                replacement_text: "[REDACTED]".into(),
+            },
+        );
+        assert_eq!(anon[0].tls_version.as_deref(), Some("TLS 1.3 (MITM)"));
+        assert_eq!(anon[1].tls_version.as_deref(), Some("TLS 1.3 (Composer)"));
+        for s in &anon {
+            assert_eq!(s.summary.server_ip, None);
+            assert_eq!(s.summary.comment, None);
+            assert_eq!(s.summary.error, None);
+            let st = s.transfer_stats.as_ref().unwrap();
+            assert_eq!(st.server_mtls_cn, None);
+            assert_eq!(st.via_proxy_addr, None);
+            assert_eq!(st.server_ip, None);
+            assert_eq!(st.server_addr, None);
+        }
+
+        // 2. Builtin headers (Sec-WebSocket-Protocol, X-CSRF-Token, X-Amz-Security-Token) & custom header Bearer/JWT
+        let mut hdr_session = sample_sessions().remove(0);
+        hdr_session.request_headers = vec![
+            HeaderPair::new("Sec-WebSocket-Protocol", "bearer, super-ws-secret"),
+            HeaderPair::new("X-CSRF-Token", "csrf-secret-123"),
+            HeaderPair::new("X-Amz-Security-Token", "aws-sts-secret"),
+            HeaderPair::new("X-Custom-Debug", format!("user=alice Bearer inline-hdr-tok {jwt}")),
+        ];
+        hdr_session.response_headers = vec![
+            HeaderPair::new("X-CSRF-Token", "resp-csrf-456"),
+            HeaderPair::new("X-Trace-Context", format!("trace=1 jwt={jwt}")),
+        ];
+        let hdr_sanitized = sanitize_sessions(&[hdr_session], &SanitizationOptions::default());
+        assert_eq!(
+            find_header_value(&hdr_sanitized[0].request_headers, "sec-websocket-protocol").unwrap(),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            find_header_value(&hdr_sanitized[0].request_headers, "x-csrf-token").unwrap(),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            find_header_value(&hdr_sanitized[0].request_headers, "x-amz-security-token").unwrap(),
+            "[REDACTED]"
+        );
+        assert_eq!(
+            find_header_value(&hdr_sanitized[0].response_headers, "x-csrf-token").unwrap(),
+            "[REDACTED]"
+        );
+        let custom_req_hdr =
+            find_header_value(&hdr_sanitized[0].request_headers, "x-custom-debug").unwrap();
+        assert!(!custom_req_hdr.contains("inline-hdr-tok"));
+        assert!(!custom_req_hdr.contains(jwt));
+        assert!(custom_req_hdr.contains("Bearer [REDACTED]"));
+        let custom_resp_hdr =
+            find_header_value(&hdr_sanitized[0].response_headers, "x-trace-context").unwrap();
+        assert!(!custom_resp_hdr.contains(jwt));
+        assert!(custom_resp_hdr.contains("[REDACTED]"));
+
+        // 3. mask_keys on XML/SOAP, HTML, plain-text, NDJSON, and long (>512 chars) JSON WebSocket frames
+        let soap_body = "<soap:Envelope><soap:Header><wsse:UsernameToken api_key=\"soap-attr-key\"><wsse:Password>soap-pass-123</wsse:Password><wsse:Token><![CDATA[soap-cdata-tok]]></wsse:Token></wsse:UsernameToken></soap:Header></soap:Envelope>";
+        let html_body = "<html><head><meta name=\"token\" content=\"meta-tok-99\"></head><body><form><input type=\"password\" name=\"password\" value=\"html-pw-77\"></form></body></html>";
+        let ndjson_body = "{\"id\":1,\"password\":\"nd-pw-1\"}\n{\"id\":2,\"accessToken\":\"nd-tok-2\"}\n";
+        let plain_body = "env=prod\npassword=plain-pw-88\napi_key: \"plain-apikey-99\"\n";
+        let long_padding = "x".repeat(700);
+        let long_ws_json = format!(
+            "{{\"padding\":\"{long_padding}\",\"password\":\"ws-deep-secret-512plus\",\"note\":\"Bearer ws-deep-bearer\"}}"
+        );
+        assert!(long_ws_json.len() > 512);
+
+        let mut body_session = sample_sessions().remove(0);
+        body_session.request_headers = vec![HeaderPair::new("Content-Type", "application/soap+xml")];
+        body_session.request_body_text = Some(soap_body.into());
+        body_session.request_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(soap_body.as_bytes());
+        body_session.summary.content_type = "text/html".into();
+        body_session.response_headers = vec![HeaderPair::new("Content-Type", "text/html")];
+        body_session.response_body_text = Some(html_body.into());
+        body_session.response_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(html_body.as_bytes());
+
+        let mut ndjson_and_plain = sample_sessions().remove(0);
+        ndjson_and_plain.request_headers =
+            vec![HeaderPair::new("Content-Type", "application/x-ndjson")];
+        ndjson_and_plain.request_body_text = Some(ndjson_body.into());
+        ndjson_and_plain.request_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(ndjson_body.as_bytes());
+        ndjson_and_plain.summary.content_type = "text/plain".into();
+        ndjson_and_plain.response_headers = vec![HeaderPair::new("Content-Type", "text/plain")];
+        ndjson_and_plain.response_body_text = Some(plain_body.into());
+        ndjson_and_plain.response_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(plain_body.as_bytes());
+
+        let mut long_ws_session = sample_sessions().remove(1);
+        long_ws_session.summary.status = 101;
+        long_ws_session.summary.scheme = "wss".into();
+        long_ws_session.summary.protocol = "WSS".into();
+        long_ws_session.websocket_frames = vec![WebSocketFrameRecord {
+            index: 1,
+            direction: "outbound".into(),
+            opcode: "text".into(),
+            payload_preview: long_ws_json,
+            byte_length: 820,
+            timestamp: "2026-12-01T10:00:00Z".into(),
+            injected: false,
+        }];
+
+        let bodies_sanitized = sanitize_sessions(
+            &[body_session, ndjson_and_plain, long_ws_session],
+            &SanitizationOptions::default(),
+        );
+        let serialized_all = serialize_json_archive(&bodies_sanitized).unwrap();
+        for secret in [
+            "soap-attr-key",
+            "soap-pass-123",
+            "soap-cdata-tok",
+            "meta-tok-99",
+            "html-pw-77",
+            "nd-pw-1",
+            "nd-tok-2",
+            "plain-pw-88",
+            "plain-apikey-99",
+            "ws-deep-secret-512plus",
+            "ws-deep-bearer",
+        ] {
+            assert!(
+                !serialized_all.contains(secret),
+                "sanitized export leaked secret: {secret}"
+            );
+        }
+        assert!(bodies_sanitized[1]
+            .request_body_text
+            .as_deref()
+            .unwrap()
+            .lines()
+            .count()
+            == 2);
+
+        // 4. Decoupled redact_string_tokens vs mask_json_keys
+        let mut decoupled_session = sample_sessions().remove(0);
+        let decoupled_json = format!(
+            "{{\"password\":\"decoupled-pw\",\"authNote\":\"Bearer keep-or-redact {jwt}\"}}"
+        );
+        decoupled_session.request_headers = vec![
+            HeaderPair::new("Content-Type", "application/json"),
+            HeaderPair::new("X-Custom", format!("Bearer keep-hdr-token {jwt}")),
+        ];
+        decoupled_session.request_body_text = Some(decoupled_json.clone());
+        decoupled_session.request_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(decoupled_json.as_bytes());
+        decoupled_session.sse_events = vec![SseEventRecord {
+            index: 1,
+            id: None,
+            event: "message".into(),
+            data: format!("Bearer sse-tok-only password=sse-pw-only {jwt}"),
+            retry: None,
+            byte_length: 80,
+            offset_ms: 1,
+            timestamp: "2026-12-01T10:00:00Z".into(),
+        }];
+
+        let only_keys = sanitize_sessions(
+            &[decoupled_session.clone()],
+            &SanitizationOptions {
+                redact_auth_headers: false,
+                custom_redacted_headers: Vec::new(),
+                mask_json_keys: vec!["password".into()],
+                strip_query_params: Vec::new(),
+                anonymize_client_info: false,
+                replacement_text: "[REDACTED]".into(),
+            },
+        );
+        let only_keys_req = only_keys[0].request_body_text.as_deref().unwrap();
+        assert!(!only_keys_req.contains("decoupled-pw"));
+        assert!(
+            only_keys_req.contains("keep-or-redact"),
+            "with redact_auth_headers=false, mask_keys must NOT force string token redaction: {only_keys_req}"
+        );
+        assert!(only_keys_req.contains(jwt));
+        assert!(
+            find_header_value(&only_keys[0].request_headers, "x-custom")
+                .unwrap()
+                .contains("keep-hdr-token")
+        );
+        assert!(only_keys[0].sse_events[0].data.contains("sse-tok-only"));
+        assert!(!only_keys[0].sse_events[0].data.contains("sse-pw-only"));
+
+        let only_tokens = sanitize_sessions(
+            &[decoupled_session],
+            &SanitizationOptions {
+                redact_auth_headers: true,
+                custom_redacted_headers: Vec::new(),
+                mask_json_keys: Vec::new(),
+                strip_query_params: Vec::new(),
+                anonymize_client_info: false,
+                replacement_text: "[REDACTED]".into(),
+            },
+        );
+        let only_tokens_req = only_tokens[0].request_body_text.as_deref().unwrap();
+        assert!(only_tokens_req.contains("decoupled-pw"));
+        assert!(!only_tokens_req.contains("keep-or-redact"));
+        assert!(!only_tokens_req.contains(jwt));
+
+        // 5. SSE > 1024 events: no silent truncation of response_body_text/base64 at 1024
+        let mut sse_raw = String::new();
+        let mut sse_events_1024 = Vec::new();
+        for idx in 1..=1250usize {
+            let line = if idx == 5 || idx == 1245 {
+                format!("{{\"seq\":{idx},\"apiKey\":\"sse-secret-{idx}\"}}")
+            } else {
+                format!("{{\"seq\":{idx},\"ok\":true}}")
+            };
+            sse_raw.push_str(&format!("id: {idx}\ndata: {line}\n\n"));
+            if idx <= 1024 {
+                sse_events_1024.push(SseEventRecord {
+                    index: idx,
+                    id: Some(idx.to_string()),
+                    event: "message".into(),
+                    data: line,
+                    retry: None,
+                    byte_length: 30,
+                    offset_ms: idx as u64,
+                    timestamp: "2026-12-01T10:00:00Z".into(),
+                });
+            }
+        }
+        let mut sse_big = sample_sessions().remove(0);
+        sse_big.summary.content_type = "text/event-stream; charset=utf-8".into();
+        sse_big.response_headers =
+            vec![HeaderPair::new("Content-Type", "text/event-stream; charset=utf-8")];
+        sse_big.response_body_text = Some(sse_raw.clone());
+        sse_big.response_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(sse_raw.as_bytes());
+        sse_big.sse_events = sse_events_1024;
+
+        let sse_sanitized = sanitize_sessions(&[sse_big], &SanitizationOptions::default());
+        let out_sse_text = sse_sanitized[0].response_body_text.as_deref().unwrap();
+        assert!(!out_sse_text.contains("sse-secret-5"));
+        assert!(!out_sse_text.contains("sse-secret-1245"));
+        assert!(
+            out_sse_text.contains("id: 1250"),
+            "SSE response body must retain events past 1024"
+        );
+        assert!(out_sse_text.contains("\"seq\":1245"));
     }
 
     #[test]

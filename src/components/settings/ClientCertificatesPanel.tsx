@@ -12,6 +12,7 @@ import {
   Plus,
   ShieldCheck,
   Trash2,
+  X,
 } from "lucide-react";
 import { HelpTooltip } from "../ui/HelpTooltip";
 import { proxyBridge } from "../../lib/tauriBridge";
@@ -145,7 +146,7 @@ export const ClientCertificatesPanel: React.FC<
   ClientCertificatesPanelProps
 > = ({ onNotify, onActiveCountChange }) => {
   const domainInputRef = useRef<HTMLInputElement>(null);
-  const certPathInputRef = useRef<HTMLInputElement>(null);
+  const certBrowseButtonRef = useRef<HTMLButtonElement>(null);
 
   const formHeadingId = useId();
   const tableCaptionId = useId();
@@ -154,6 +155,7 @@ export const ClientCertificatesPanel: React.FC<
   const domainErrorId = useId();
   const labelInputId = useId();
   const certPathInputId = useId();
+  const certPathHintId = useId();
   const certPathErrorId = useId();
   const keyPathInputId = useId();
   const keyPathHintId = useId();
@@ -174,7 +176,6 @@ export const ClientCertificatesPanel: React.FC<
 
   const [label, setLabel] = useState("");
   const [certPath, setCertPath] = useState("");
-  const [certPathTouched, setCertPathTouched] = useState(false);
   const [certPathError, setCertPathError] = useState<string | null>(null);
 
   const [keyPath, setKeyPath] = useState("");
@@ -225,7 +226,10 @@ export const ClientCertificatesPanel: React.FC<
       });
       if (picked) {
         setCertPath(picked);
-        setCertPathError(null);
+        if (detectCertificateFormat(picked) !== "pem") {
+          setKeyPath("");
+        }
+        setCertPathError(validateCertFileInput(picked));
         setFeedback(null);
       }
     } catch (err) {
@@ -263,7 +267,6 @@ export const ClientCertificatesPanel: React.FC<
     const domErr = validateDomainMaskInput(domainPattern);
     const fileErr = validateCertFileInput(certPath);
     setDomainTouched(true);
-    setCertPathTouched(true);
     setDomainError(domErr);
     setCertPathError(fileErr);
 
@@ -272,7 +275,7 @@ export const ClientCertificatesPanel: React.FC<
       return;
     }
     if (fileErr) {
-      certPathInputRef.current?.focus();
+      certBrowseButtonRef.current?.focus();
       return;
     }
 
@@ -296,7 +299,6 @@ export const ClientCertificatesPanel: React.FC<
       setDomainError(null);
       setLabel("");
       setCertPath("");
-      setCertPathTouched(false);
       setCertPathError(null);
       setKeyPath("");
       setPassword("");
@@ -507,56 +509,64 @@ export const ClientCertificatesPanel: React.FC<
             </span>
           </div>
 
-          {/* Certificate File Path */}
+          {/* Certificate File Path (Native OS Dialog Only) */}
           <div className="flex flex-col gap-1">
-            <label
-              htmlFor={certPathInputId}
+            <span
+              id={certPathInputId}
               className="text-[11px] font-medium text-fg"
             >
               Файл сертификата (.p12, .pfx, .pem){" "}
               <span aria-hidden="true" className="text-rose-400">
                 *
               </span>
-            </label>
-            <div className="flex gap-1.5">
-              <input
-                ref={certPathInputRef}
-                id={certPathInputId}
-                name="certPath"
-                type="text"
-                required
-                autoCorrect="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                placeholder="C:\certs\client.p12 или /path/to/identity.pem"
-                value={certPath}
-                aria-invalid={certPathError ? "true" : "false"}
-                aria-describedby={certPathError ? certPathErrorId : undefined}
-                onChange={(e) => {
-                  setCertPath(e.target.value);
-                  if (certPathError) setCertPathError(null);
-                }}
-                onBlur={() => {
-                  if (certPathTouched || certPath.trim().length > 0) {
-                    setCertPathTouched(true);
-                    setCertPathError(validateCertFileInput(certPath));
-                  }
-                }}
-                className={`min-w-0 flex-1 rounded-md border bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+            </span>
+            <div className="flex items-center gap-1.5">
+              <div
+                data-testid="selected-cert-path"
+                aria-labelledby={certPathInputId}
+                title={certPath || undefined}
+                className={`min-w-0 flex-1 truncate rounded-md border bg-surface px-2.5 py-1.5 font-mono text-xs ${
                   certPathError
                     ? "border-rose-500/70 bg-rose-500/5"
                     : "border-strong"
-                }`}
-              />
+                } ${certPath ? "text-fg" : "text-subtle"}`}
+              >
+                {certPath || "Файл не выбран — выберите через системный диалог ОС"}
+              </div>
               <button
+                ref={certBrowseButtonRef}
                 type="button"
+                aria-invalid={certPathError ? "true" : "false"}
+                aria-describedby={
+                  certPathError
+                    ? `${certPathHintId} ${certPathErrorId}`
+                    : certPathHintId
+                }
                 onClick={() => void handleBrowseCertFile()}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-fg hover:bg-hover"
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-fg hover:bg-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
               >
                 <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
                 <span>Обзор…</span>
               </button>
+              {certPath && (
+                <button
+                  type="button"
+                  aria-label="Очистить выбранный файл сертификата"
+                  title="Очистить выбор"
+                  onClick={() => {
+                    setCertPath("");
+                    setKeyPath("");
+                    setCertPathError(null);
+                  }}
+                  className="inline-flex shrink-0 items-center justify-center rounded-md border border-strong bg-surface p-1.5 text-muted hover:bg-hover hover:text-fg"
+                >
+                  <X aria-hidden="true" className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
+            <span id={certPathHintId} className="text-[10px] text-subtle">
+              Выбор сертификата выполняется только через системный диалог ОС.
+            </span>
             {certPathError && (
               <span
                 id={certPathErrorId}
@@ -568,41 +578,50 @@ export const ClientCertificatesPanel: React.FC<
             )}
           </div>
 
-          {/* Password for PKCS#12 OR Key File for PEM */}
+          {/* Password for PKCS#12 OR Key File for PEM (Native OS Dialog Only) */}
           {isPemSelected ? (
             <div className="flex flex-col gap-1">
-              <label
-                htmlFor={keyPathInputId}
+              <span
+                id={keyPathInputId}
                 className="text-[11px] font-medium text-fg"
               >
                 Файл закрытого ключа (.key / .pem, если отдельно)
-              </label>
-              <div className="flex gap-1.5">
-                <input
-                  id={keyPathInputId}
-                  name="keyPath"
-                  type="text"
-                  autoCorrect="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  placeholder="Оставьте пустым, если ключ внутри .pem"
-                  value={keyPath}
-                  aria-describedby={keyPathHintId}
-                  onChange={(e) => setKeyPath(e.target.value)}
-                  className="min-w-0 flex-1 rounded-md border border-strong bg-surface px-2.5 py-1.5 font-mono text-xs text-fg placeholder:text-subtle focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-                />
+              </span>
+              <div className="flex items-center gap-1.5">
+                <div
+                  data-testid="selected-key-path"
+                  aria-labelledby={keyPathInputId}
+                  title={keyPath || undefined}
+                  className={`min-w-0 flex-1 truncate rounded-md border border-strong bg-surface px-2.5 py-1.5 font-mono text-xs ${
+                    keyPath ? "text-fg" : "text-subtle"
+                  }`}
+                >
+                  {keyPath || "Ключ внутри .pem (необязательно)"}
+                </div>
                 <button
                   type="button"
+                  aria-describedby={keyPathHintId}
                   onClick={() => void handleBrowseKeyFile()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-fg hover:bg-hover"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-strong bg-surface px-2.5 py-1.5 text-[11px] font-medium text-fg hover:bg-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-accent"
                 >
                   <FolderOpen aria-hidden="true" className="h-3.5 w-3.5" />
                   <span>Ключ…</span>
                 </button>
+                {keyPath && (
+                  <button
+                    type="button"
+                    aria-label="Очистить выбранный файл ключа"
+                    title="Очистить ключ"
+                    onClick={() => setKeyPath("")}
+                    className="inline-flex shrink-0 items-center justify-center rounded-md border border-strong bg-surface p-1.5 text-muted hover:bg-hover hover:text-fg"
+                  >
+                    <X aria-hidden="true" className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
               <span id={keyPathHintId} className="text-[10px] text-subtle">
-                Поддерживаются незашифрованные ключи PKCS#8, PKCS#1 RSA и SEC1
-                EC.
+                Выбор отдельного ключа через системный диалог ОС (незашифрованные
+                PKCS#8, PKCS#1 RSA и SEC1 EC).
               </span>
             </div>
           ) : (

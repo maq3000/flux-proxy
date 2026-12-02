@@ -1055,6 +1055,30 @@ function sanitizeUrlComponentReplacementPreview(replacement: string): string {
     .replace(/\+/g, "%2B");
 }
 
+function redactBearerAndJwtPreview(text: string, replacement: string): string | null {
+  if (!text) return null;
+  const afterBearer = text.replace(
+    /\bBearer\s+[A-Za-z0-9\-._~+/]+=*/gi,
+    `Bearer ${replacement}`
+  );
+  const afterJwt = afterBearer.replace(
+    /\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g,
+    replacement
+  );
+  return afterJwt !== text ? afterJwt : null;
+}
+
+function stripMtlsCnFromTlsVersionPreview(raw: string): string {
+  const lower = raw.toLowerCase();
+  const markerIdx = lower.indexOf("· mtls:");
+  const fallbackIdx = markerIdx >= 0 ? markerIdx : lower.indexOf("mtls:");
+  if (fallbackIdx < 0) return raw;
+  const prefix = raw.slice(0, fallbackIdx).replace(/[\s·,]+$/, "");
+  const openCount = (prefix.match(/\(/g) ?? []).length;
+  const closeCount = (prefix.match(/\)/g) ?? []).length;
+  return openCount > closeCount ? `${prefix})` : prefix;
+}
+
 function redactHeadersPreview(
   headers: HeaderPair[],
   redactAuthHeaders: boolean,
@@ -1068,6 +1092,12 @@ function redactHeadersPreview(
     const isCustom = customHeadersLower.has(lowerName);
     if (isBuiltin || isCustom) {
       return { ...h, value: replacement };
+    }
+    if (redactAuthHeaders) {
+      const redacted = redactBearerAndJwtPreview(h.value, replacement);
+      if (redacted !== null) {
+        return { ...h, value: redacted };
+      }
     }
     return { ...h };
   });
@@ -1406,8 +1436,19 @@ export function sanitizeSessionsInPreview(
       detail.summary.clientIp = "0.0.0.0";
       detail.summary.processName = "redacted-process";
       detail.summary.processPid = null;
+      if (detail.tlsVersion) {
+        const cleanedTls = stripMtlsCnFromTlsVersionPreview(detail.tlsVersion);
+        detail.tlsVersion = cleanedTls || null;
+      }
+      detail.summary.serverIp = null;
+      detail.summary.comment = null;
+      detail.summary.error = null;
       if (detail.transferStats) {
         detail.transferStats.clientConnId = null;
+        detail.transferStats.serverMtlsCn = null;
+        detail.transferStats.viaProxyAddr = null;
+        detail.transferStats.serverIp = null;
+        detail.transferStats.serverAddr = null;
       }
     }
 

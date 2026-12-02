@@ -15,6 +15,9 @@ pub(super) const BUILTIN_REDACTED_AUTH_HEADERS: &[&str] = &[
     "set-cookie",
     "x-api-key",
     "x-auth-token",
+    "sec-websocket-protocol",
+    "x-csrf-token",
+    "x-amz-security-token",
 ];
 
 pub(super) fn normalize_sensitive_key(raw: &str) -> String {
@@ -94,6 +97,7 @@ pub(super) fn redact_headers_in_place(
     headers: &mut [HeaderPair],
     redact_auth_headers: bool,
     custom_headers_lower: &[String],
+    redact_string_tokens: bool,
     replacement: &str,
 ) {
     for h in headers.iter_mut() {
@@ -106,6 +110,11 @@ pub(super) fn redact_headers_in_place(
         if is_builtin || is_custom {
             h.value = replacement.to_string();
             h.raw_bytes_b64 = None;
+        } else if redact_string_tokens {
+            if let Some(redacted) = redact_bearer_and_jwt_in_text(&h.value, replacement) {
+                h.value = redacted;
+                h.raw_bytes_b64 = None;
+            }
         }
     }
 }
@@ -161,25 +170,499 @@ pub(super) fn mask_sensitive_json_value(
     }
 }
 
-pub(super) fn sanitize_json_text(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum JsonSanitizeOutcome {
+    NotJson,
+    Unchanged,
+    Modified(String),
+}
+
+pub(super) fn sanitize_json_text_outcome(
     text: &str,
     mask_keys_normalized: &[String],
     replacement: &str,
     redact_string_tokens: bool,
-) -> Option<String> {
-    let mut parsed: serde_json::Value = serde_json::from_str(text).ok()?;
+) -> JsonSanitizeOutcome {
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text) else {
+        return JsonSanitizeOutcome::NotJson;
+    };
     if !mask_sensitive_json_value(
         &mut parsed,
         mask_keys_normalized,
         replacement,
         redact_string_tokens,
     ) {
-        return None;
+        return JsonSanitizeOutcome::Unchanged;
     }
-    if text.contains('\n') {
+    let serialized = if text.contains('\n') {
         serde_json::to_string_pretty(&parsed).ok()
     } else {
         serde_json::to_string(&parsed).ok()
+    };
+    match serialized {
+        Some(s) => JsonSanitizeOutcome::Modified(s),
+        None => JsonSanitizeOutcome::Unchanged,
+    }
+}
+
+pub(super) fn sanitize_ndjson_text_outcome(
+    text: &str,
+    is_ndjson_ct: bool,
+    mask_keys_normalized: &[String],
+    replacement: &str,
+    redact_string_tokens: bool,
+) -> JsonSanitizeOutcome {
+    if !text.contains('\n') && !is_ndjson_ct {
+        return JsonSanitizeOutcome::NotJson;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut non_empty_lines = 0usize;
+    let mut any_modified = false;
+
+    for segment in text.split_inclusive('\n') {
+        let (line_no_lf, has_lf) = match segment.strip_suffix('\n') {
+            Some(s) => (s, true),
+            None => (segment, false),
+        };
+        let (line_clean, has_cr) = match line_no_lf.strip_suffix('\r') {
+            Some(s) => (s, true),
+            None => (line_no_lf, false),
+        };
+        let trimmed_line = line_clean.trim();
+        if trimmed_line.is_empty() {
+            out.push_str(segment);
+            continue;
+        }
+        non_empty_lines += 1;
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed_line) else {
+            return JsonSanitizeOutcome::NotJson;
+        };
+        if mask_sensitive_json_value(
+            &mut val,
+            mask_keys_normalized,
+            replacement,
+            redact_string_tokens,
+        ) {
+            if let Ok(compact) = serde_json::to_string(&val) {
+                out.push_str(&compact);
+                if has_cr {
+                    out.push('\r');
+                }
+                if has_lf {
+                    out.push('\n');
+                }
+                any_modified = true;
+                continue;
+            }
+        }
+        out.push_str(segment);
+    }
+
+    let min_lines = if is_ndjson_ct { 1 } else { 2 };
+    if non_empty_lines < min_lines {
+        return JsonSanitizeOutcome::NotJson;
+    }
+    if any_modified {
+        JsonSanitizeOutcome::Modified(out)
+    } else {
+        JsonSanitizeOutcome::Unchanged
+    }
+}
+
+fn xml_local_name(raw_name: &str) -> &str {
+    raw_name
+        .trim()
+        .rsplit_once(':')
+        .map_or(raw_name.trim(), |(_, local)| local)
+}
+
+fn parse_xml_tag_attributes(tag_inner: &str) -> (String, Vec<(String, usize, usize, String)>) {
+    let bytes = tag_inner.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let name_start = i;
+    while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'/' && bytes[i] != b'>' {
+        i += 1;
+    }
+    let tag_name = tag_inner[name_start..i].to_string();
+    let mut attrs = Vec::new();
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len || bytes[i] == b'>' {
+            break;
+        }
+        let attr_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = &tag_inner[attr_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'=' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let val_start = i;
+                while i < len && bytes[i] != quote {
+                    i += 1;
+                }
+                let val_end = i;
+                if i < len && bytes[i] == quote {
+                    i += 1;
+                }
+                attrs.push((
+                    attr_name.to_string(),
+                    val_start,
+                    val_end,
+                    tag_inner[val_start..val_end].to_string(),
+                ));
+            } else {
+                let val_start = i;
+                while i < len
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'/'
+                    && bytes[i] != b'>'
+                {
+                    i += 1;
+                }
+                let val_end = i;
+                attrs.push((
+                    attr_name.to_string(),
+                    val_start,
+                    val_end,
+                    tag_inner[val_start..val_end].to_string(),
+                ));
+            }
+        }
+    }
+
+    (tag_name, attrs)
+}
+
+fn find_tag_closing_gt(text: &str, start_after_lt: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start_after_lt;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn match_closing_xml_tag(rest: &str, expected_tag_name: &str) -> Option<usize> {
+    let after_open = rest.strip_prefix("</")?;
+    let expected_local = xml_local_name(expected_tag_name);
+    let gt_rel = after_open.find('>')?;
+    let close_name = after_open[..gt_rel].trim();
+    if close_name.eq_ignore_ascii_case(expected_tag_name)
+        || xml_local_name(close_name).eq_ignore_ascii_case(expected_local)
+    {
+        Some(2 + gt_rel + 1)
+    } else {
+        None
+    }
+}
+
+pub(super) fn sanitize_xml_html_text(
+    text: &str,
+    mask_keys_normalized: &[String],
+    replacement: &str,
+    redact_string_tokens: bool,
+) -> Option<String> {
+    if text.trim().is_empty() || (mask_keys_normalized.is_empty() && !redact_string_tokens) {
+        return None;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut modified = false;
+    let mut cursor = 0usize;
+    let password_key_enabled = mask_keys_normalized.iter().any(|k| k == "password");
+
+    while cursor < text.len() {
+        let Some(rel_lt) = text[cursor..].find('<') else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+        let lt_pos = cursor + rel_lt;
+        out.push_str(&text[cursor..lt_pos]);
+        let rest = &text[lt_pos..];
+
+        if rest.starts_with("<!--") {
+            let end = rest.find("-->").map_or(text.len(), |p| lt_pos + p + 3);
+            out.push_str(&text[lt_pos..end]);
+            cursor = end;
+            continue;
+        }
+        if rest.starts_with("<![CDATA[") {
+            let end = rest.find("]]>").map_or(text.len(), |p| lt_pos + p + 3);
+            out.push_str(&text[lt_pos..end]);
+            cursor = end;
+            continue;
+        }
+
+        let Some(gt_pos) = find_tag_closing_gt(text, lt_pos + 1) else {
+            out.push_str(&text[lt_pos..]);
+            break;
+        };
+        let tag_inner = &text[lt_pos + 1..gt_pos];
+        let trimmed_inner = tag_inner.trim();
+        if trimmed_inner.starts_with('/')
+            || trimmed_inner.starts_with('?')
+            || trimmed_inner.starts_with('!')
+        {
+            out.push_str(&text[lt_pos..=gt_pos]);
+            cursor = gt_pos + 1;
+            continue;
+        }
+
+        let is_self_closing = trimmed_inner.ends_with('/');
+        let (tag_name, attrs) = parse_xml_tag_attributes(tag_inner);
+        let tag_local = xml_local_name(&tag_name).to_ascii_lowercase();
+
+        let mut replace_ranges: Vec<(usize, usize)> = Vec::new();
+        if !mask_keys_normalized.is_empty() {
+            for (attr_name, vs, ve, _) in &attrs {
+                let norm_attr = normalize_sensitive_key(xml_local_name(attr_name));
+                if mask_keys_normalized.iter().any(|mk| mk == &norm_attr) {
+                    replace_ranges.push((*vs, *ve));
+                }
+            }
+            if tag_local == "input" {
+                let is_sensitive_input = attrs.iter().any(|(name, _, _, val)| {
+                    (name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("id"))
+                        && mask_keys_normalized
+                            .iter()
+                            .any(|mk| mk == &normalize_sensitive_key(val))
+                }) || (password_key_enabled
+                    && attrs.iter().any(|(name, _, _, val)| {
+                        name.eq_ignore_ascii_case("type") && val.trim().eq_ignore_ascii_case("password")
+                    }));
+                if is_sensitive_input {
+                    for (attr_name, vs, ve, _) in &attrs {
+                        if attr_name.eq_ignore_ascii_case("value") {
+                            replace_ranges.push((*vs, *ve));
+                        }
+                    }
+                }
+            } else if tag_local == "meta" {
+                let is_sensitive_meta = attrs.iter().any(|(name, _, _, val)| {
+                    (name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("property"))
+                        && mask_keys_normalized
+                            .iter()
+                            .any(|mk| mk == &normalize_sensitive_key(val))
+                });
+                if is_sensitive_meta {
+                    for (attr_name, vs, ve, _) in &attrs {
+                        if attr_name.eq_ignore_ascii_case("content") {
+                            replace_ranges.push((*vs, *ve));
+                        }
+                    }
+                }
+            }
+        }
+
+        replace_ranges.sort_unstable_by_key(|r| r.0);
+        replace_ranges.dedup();
+        out.push('<');
+        if replace_ranges.is_empty() {
+            out.push_str(tag_inner);
+        } else {
+            let mut inner_cursor = 0usize;
+            for (vs, ve) in replace_ranges {
+                if vs >= inner_cursor && ve <= tag_inner.len() {
+                    out.push_str(&tag_inner[inner_cursor..vs]);
+                    if &tag_inner[vs..ve] != replacement {
+                        modified = true;
+                    }
+                    out.push_str(replacement);
+                    inner_cursor = ve;
+                }
+            }
+            out.push_str(&tag_inner[inner_cursor..]);
+        }
+        out.push('>');
+        cursor = gt_pos + 1;
+
+        if !is_self_closing
+            && !tag_name.is_empty()
+            && mask_keys_normalized
+                .iter()
+                .any(|mk| mk == &normalize_sensitive_key(&tag_local))
+        {
+            let body_rest = &text[cursor..];
+            let cdata_ws_len = body_rest.len() - body_rest.trim_start().len();
+            if let Some(after_ws) = body_rest[cdata_ws_len..].strip_prefix("<![CDATA[") {
+                if let Some(cdata_end) = after_ws.find("]]>") {
+                    let after_cdata = &after_ws[cdata_end + 3..];
+                    let ws_len = after_cdata.len() - after_cdata.trim_start().len();
+                    if let Some(close_len) =
+                        match_closing_xml_tag(&after_cdata[ws_len..], &tag_name)
+                    {
+                        let inner_cdata = &after_ws[..cdata_end];
+                        if inner_cdata != replacement {
+                            modified = true;
+                        }
+                        out.push_str(&body_rest[..cdata_ws_len]);
+                        out.push_str("<![CDATA[");
+                        out.push_str(replacement);
+                        out.push_str("]]>");
+                        out.push_str(&after_cdata[..ws_len + close_len]);
+                        cursor += cdata_ws_len + "<![CDATA[".len() + cdata_end + 3 + ws_len + close_len;
+                        continue;
+                    }
+                }
+            }
+
+            if let Some(next_lt_rel) = body_rest.find('<') {
+                if let Some(close_len) =
+                    match_closing_xml_tag(&body_rest[next_lt_rel..], &tag_name)
+                {
+                    let inner_val = &body_rest[..next_lt_rel];
+                    if !inner_val.trim().is_empty() {
+                        if inner_val != replacement {
+                            modified = true;
+                        }
+                        out.push_str(replacement);
+                        out.push_str(&body_rest[next_lt_rel..next_lt_rel + close_len]);
+                        cursor += next_lt_rel + close_len;
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    if redact_string_tokens {
+        if let Some(token_redacted) = redact_bearer_and_jwt_in_text(&out, replacement) {
+            return Some(token_redacted);
+        }
+    }
+
+    if modified {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn plaintext_kv_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?m)(^|[\s,;(&{\[])(?:(["'])([A-Za-z0-9_.\-]{1,64})(["'])|([A-Za-z0-9_.\-]{1,64}))(\s*[:=]\s*)(?:"([^"\r\n]*)"|'([^'\r\n]*)'|([^\s,;)}\]&\r\n]+))"#,
+        )
+        .expect("valid plaintext kv regex")
+    })
+}
+
+pub(super) fn sanitize_plaintext_key_values(
+    text: &str,
+    mask_keys_normalized: &[String],
+    replacement: &str,
+    redact_string_tokens: bool,
+) -> Option<String> {
+    if text.trim().is_empty() || (mask_keys_normalized.is_empty() && !redact_string_tokens) {
+        return None;
+    }
+
+    let mut kv_modified = false;
+    let after_kv = if mask_keys_normalized.is_empty() {
+        text.to_string()
+    } else {
+        plaintext_kv_regex()
+            .replace_all(text, |caps: &regex::Captures<'_>| {
+                let full_match = caps.get(0).map_or("", |m| m.as_str());
+                let lead = caps.get(1).map_or("", |m| m.as_str());
+                let key_str = if let (Some(q1), Some(k), Some(q2)) =
+                    (caps.get(2), caps.get(3), caps.get(4))
+                {
+                    if q1.as_str() != q2.as_str() {
+                        return full_match.to_string();
+                    }
+                    k.as_str()
+                } else if let Some(k) = caps.get(5) {
+                    k.as_str()
+                } else {
+                    return full_match.to_string();
+                };
+
+                let norm_key = normalize_sensitive_key(key_str);
+                if !mask_keys_normalized.iter().any(|mk| mk == &norm_key) {
+                    return full_match.to_string();
+                }
+
+                let sep = caps.get(6).map_or("=", |m| m.as_str());
+                let key_rendered = if let Some(q1) = caps.get(2) {
+                    format!("{}{}{}", q1.as_str(), key_str, q1.as_str())
+                } else {
+                    key_str.to_string()
+                };
+                let val_rendered = if let Some(v) = caps.get(7) {
+                    if v.as_str() == replacement {
+                        return full_match.to_string();
+                    }
+                    format!("\"{replacement}\"")
+                } else if let Some(v) = caps.get(8) {
+                    if v.as_str() == replacement {
+                        return full_match.to_string();
+                    }
+                    format!("'{replacement}'")
+                } else if let Some(v) = caps.get(9) {
+                    if v.as_str() == replacement {
+                        return full_match.to_string();
+                    }
+                    replacement.to_string()
+                } else {
+                    return full_match.to_string();
+                };
+
+                kv_modified = true;
+                format!("{lead}{key_rendered}{sep}{val_rendered}")
+            })
+            .into_owned()
+    };
+
+    if redact_string_tokens {
+        if let Some(after_tok) = redact_bearer_and_jwt_in_text(&after_kv, replacement) {
+            return Some(after_tok);
+        }
+    }
+
+    if kv_modified {
+        Some(after_kv)
+    } else {
+        None
     }
 }
 
@@ -523,23 +1006,67 @@ fn sanitize_body_payload_with_depth(
         ct_lower.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('[');
 
     if is_json_hint {
-        if let Some(updated) = sanitize_json_text(
+        match sanitize_json_text_outcome(
             text,
             mask_keys_normalized,
             replacement,
             redact_string_tokens,
         ) {
-            return Some(updated);
+            JsonSanitizeOutcome::Modified(updated) => return Some(updated),
+            JsonSanitizeOutcome::Unchanged => return None,
+            JsonSanitizeOutcome::NotJson => {}
+        }
+
+        let is_ndjson_ct = ct_lower.contains("ndjson") || ct_lower.contains("jsonl");
+        match sanitize_ndjson_text_outcome(
+            text,
+            is_ndjson_ct,
+            mask_keys_normalized,
+            replacement,
+            redact_string_tokens,
+        ) {
+            JsonSanitizeOutcome::Modified(updated) => return Some(updated),
+            JsonSanitizeOutcome::Unchanged => return None,
+            JsonSanitizeOutcome::NotJson => {}
         }
     }
 
     let is_form_hint = ct_lower.contains("application/x-www-form-urlencoded")
         || is_likely_urlencoded_form(text);
-    if is_form_hint && !mask_keys_normalized.is_empty() {
-        return sanitize_urlencoded_text(text, mask_keys_normalized, replacement);
+    if is_form_hint {
+        let after_form = if !mask_keys_normalized.is_empty() {
+            sanitize_urlencoded_text(text, mask_keys_normalized, replacement)
+        } else {
+            None
+        };
+        if redact_string_tokens {
+            let candidate = after_form.as_deref().unwrap_or(text);
+            if let Some(after_tok) = redact_bearer_and_jwt_in_text(candidate, replacement) {
+                return Some(after_tok);
+            }
+        }
+        return after_form;
     }
 
-    None
+    let is_xml_or_html = ct_lower.contains("xml")
+        || ct_lower.contains("html")
+        || ct_lower.contains("soap")
+        || trimmed.starts_with('<');
+    if is_xml_or_html {
+        return sanitize_xml_html_text(
+            text,
+            mask_keys_normalized,
+            replacement,
+            redact_string_tokens,
+        );
+    }
+
+    sanitize_plaintext_key_values(
+        text,
+        mask_keys_normalized,
+        replacement,
+        redact_string_tokens,
+    )
 }
 
 pub(super) fn sanitize_body_payload(
@@ -598,27 +1125,41 @@ pub(super) fn sanitize_single_ws_record(
         return None;
     }
     if let Some((prefix, json_part)) = split_socketio_prefix(record) {
-        if let Some(sanitized_json) = sanitize_json_text(
+        match sanitize_json_text_outcome(
             json_part,
             mask_keys_normalized,
             replacement,
             redact_tokens,
         ) {
-            return Some(format!("{prefix}{sanitized_json}"));
+            JsonSanitizeOutcome::Modified(sanitized_json) => {
+                return Some(format!("{prefix}{sanitized_json}"));
+            }
+            JsonSanitizeOutcome::Unchanged => return None,
+            JsonSanitizeOutcome::NotJson => {
+                if let Some(sanitized_fallback) = sanitize_body_payload(
+                    json_part,
+                    None,
+                    mask_keys_normalized,
+                    replacement,
+                    redact_tokens,
+                ) {
+                    return Some(format!("{prefix}{sanitized_fallback}"));
+                }
+                return None;
+            }
         }
     }
-    if let Some(sanitized_json) = sanitize_json_text(
-        record,
-        mask_keys_normalized,
-        replacement,
-        redact_tokens,
-    ) {
-        return Some(sanitized_json);
+    match sanitize_json_text_outcome(record, mask_keys_normalized, replacement, redact_tokens) {
+        JsonSanitizeOutcome::Modified(sanitized_json) => Some(sanitized_json),
+        JsonSanitizeOutcome::Unchanged => None,
+        JsonSanitizeOutcome::NotJson => sanitize_body_payload(
+            record,
+            None,
+            mask_keys_normalized,
+            replacement,
+            redact_tokens,
+        ),
     }
-    if redact_tokens {
-        return redact_bearer_and_jwt_in_text(record, replacement);
-    }
-    None
 }
 
 pub(super) fn sanitize_ws_frame_payload(
@@ -655,6 +1196,201 @@ pub(super) fn sanitize_ws_frame_payload(
     }
 
     sanitize_single_ws_record(payload, mask_keys_normalized, replacement, redact_tokens)
+}
+
+fn sanitize_sse_event_data(
+    data: &str,
+    mask_keys_normalized: &[String],
+    replacement: &str,
+    redact_string_tokens: bool,
+) -> Option<String> {
+    if data.is_empty() || (mask_keys_normalized.is_empty() && !redact_string_tokens) {
+        return None;
+    }
+    let trimmed = data.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        match sanitize_json_text_outcome(data, mask_keys_normalized, replacement, redact_string_tokens) {
+            JsonSanitizeOutcome::Modified(updated) => return Some(updated),
+            JsonSanitizeOutcome::Unchanged => return None,
+            JsonSanitizeOutcome::NotJson => {}
+        }
+    }
+    sanitize_body_payload(
+        data,
+        None,
+        mask_keys_normalized,
+        replacement,
+        redact_string_tokens,
+    )
+}
+
+fn find_sse_block_delimiter(slice: &[u8]) -> Option<(usize, usize)> {
+    for i in 0..slice.len() {
+        if i + 3 < slice.len() && &slice[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, 4));
+        }
+        if i + 1 < slice.len() && &slice[i..i + 2] == b"\n\n" {
+            return Some((i, 2));
+        }
+    }
+    None
+}
+
+fn sanitize_single_raw_sse_block(
+    block: &str,
+    mask_keys_normalized: &[String],
+    replacement: &str,
+    redact_string_tokens: bool,
+) -> Option<String> {
+    if block.trim().is_empty() {
+        return None;
+    }
+    let eol = if block.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut non_data_lines: Vec<String> = Vec::new();
+    let mut data_parts: Vec<String> = Vec::new();
+    let mut meta_modified = false;
+
+    for raw_line in block.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some(after_colon) = line.strip_prefix("data:") {
+            let val = after_colon.strip_prefix(' ').unwrap_or(after_colon);
+            data_parts.push(val.to_string());
+        } else if redact_string_tokens {
+            if let Some(redacted_line) = redact_bearer_and_jwt_in_text(line, replacement) {
+                non_data_lines.push(redacted_line);
+                meta_modified = true;
+            } else {
+                non_data_lines.push(line.to_string());
+            }
+        } else {
+            non_data_lines.push(line.to_string());
+        }
+    }
+
+    let joined_data = data_parts.join("\n");
+    let sanitized_data = if !data_parts.is_empty() {
+        sanitize_sse_event_data(
+            &joined_data,
+            mask_keys_normalized,
+            replacement,
+            redact_string_tokens,
+        )
+    } else {
+        None
+    };
+
+    if !meta_modified && sanitized_data.is_none() {
+        return None;
+    }
+
+    let final_data = sanitized_data.unwrap_or(joined_data);
+    let mut rebuilt = String::with_capacity(block.len());
+    for (idx, line) in non_data_lines.iter().enumerate() {
+        if idx > 0 {
+            rebuilt.push_str(eol);
+        }
+        rebuilt.push_str(line);
+    }
+    if !data_parts.is_empty() {
+        if final_data.is_empty() {
+            if !rebuilt.is_empty() {
+                rebuilt.push_str(eol);
+            }
+            rebuilt.push_str("data:");
+        } else {
+            for data_line in final_data.split('\n') {
+                if !rebuilt.is_empty() {
+                    rebuilt.push_str(eol);
+                }
+                rebuilt.push_str("data: ");
+                rebuilt.push_str(data_line);
+            }
+        }
+    }
+    Some(rebuilt)
+}
+
+pub(super) fn sanitize_raw_sse_body(
+    raw_sse: &str,
+    mask_keys_normalized: &[String],
+    replacement: &str,
+    redact_string_tokens: bool,
+) -> Option<String> {
+    if raw_sse.is_empty() || (mask_keys_normalized.is_empty() && !redact_string_tokens) {
+        return None;
+    }
+
+    let bytes = raw_sse.as_bytes();
+    let mut cursor = 0usize;
+    let mut out = String::with_capacity(raw_sse.len());
+    let mut modified = false;
+
+    while cursor < bytes.len() {
+        let slice = &bytes[cursor..];
+        if let Some((rel_end, delim_len)) = find_sse_block_delimiter(slice) {
+            let block = &raw_sse[cursor..cursor + rel_end];
+            let delim = &raw_sse[cursor + rel_end..cursor + rel_end + delim_len];
+            if let Some(updated_block) = sanitize_single_raw_sse_block(
+                block,
+                mask_keys_normalized,
+                replacement,
+                redact_string_tokens,
+            ) {
+                out.push_str(&updated_block);
+                modified = true;
+            } else {
+                out.push_str(block);
+            }
+            out.push_str(delim);
+            cursor += rel_end + delim_len;
+        } else {
+            let tail = &raw_sse[cursor..];
+            if let Some(updated_tail) = sanitize_single_raw_sse_block(
+                tail,
+                mask_keys_normalized,
+                replacement,
+                redact_string_tokens,
+            ) {
+                out.push_str(&updated_tail);
+                modified = true;
+            } else {
+                out.push_str(tail);
+            }
+            break;
+        }
+    }
+
+    if modified {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub(super) fn strip_mtls_cn_from_tls_version(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(pos) = lower.find("· mtls:") {
+        let prefix = raw[..pos].trim_end();
+        let open_parens = prefix.matches('(').count();
+        let close_parens = prefix.matches(')').count();
+        if open_parens > close_parens {
+            format!("{prefix})")
+        } else {
+            prefix.to_string()
+        }
+    } else if let Some(pos) = lower.find("mtls:") {
+        let prefix =
+            raw[..pos].trim_end_matches(|c: char| c.is_whitespace() || c == '·' || c == ',');
+        let open_parens = prefix.matches('(').count();
+        let close_parens = prefix.matches(')').count();
+        if open_parens > close_parens {
+            format!("{prefix})")
+        } else {
+            prefix.to_string()
+        }
+    } else {
+        raw.to_string()
+    }
 }
 
 pub(super) fn rebuild_sse_response_body(events: &[SseEventRecord]) -> String {
@@ -824,7 +1560,7 @@ impl CompiledSanitizationOptions {
         let custom_headers_lower = normalize_sanitization_tokens(&opts.custom_redacted_headers);
         let mask_keys_normalized = normalize_sanitization_keys(&opts.mask_json_keys);
         let strip_params_normalized = normalize_sanitization_keys(&opts.strip_query_params);
-        let redact_string_tokens = opts.redact_auth_headers || !mask_keys_normalized.is_empty();
+        let redact_string_tokens = opts.redact_auth_headers;
         Self {
             replacement,
             redact_auth_headers: opts.redact_auth_headers,
@@ -868,24 +1604,29 @@ impl CompiledSanitizationOptions {
         let mut detail = orig.clone();
         let replacement = self.replacement.as_str();
 
-        // 1. Redact sensitive request & response headers
-        if self.redact_auth_headers || !self.custom_headers_lower.is_empty() {
+        // 1. Redact sensitive request & response headers (including custom headers & embedded Bearer/JWT)
+        if self.redact_auth_headers
+            || !self.custom_headers_lower.is_empty()
+            || self.redact_string_tokens
+        {
             redact_headers_in_place(
                 &mut detail.request_headers,
                 self.redact_auth_headers,
                 &self.custom_headers_lower,
+                self.redact_string_tokens,
                 replacement,
             );
             redact_headers_in_place(
                 &mut detail.response_headers,
                 self.redact_auth_headers,
                 &self.custom_headers_lower,
+                self.redact_string_tokens,
                 replacement,
             );
         }
 
         // 2. Mask sensitive keys & embedded tokens in request/response bodies, SSE events, and WS frames
-        if self.redact_string_tokens {
+        if self.redact_string_tokens || !self.mask_keys_normalized.is_empty() {
             let req_bytes = decode_detail_body_bytes(&detail, false);
             let req_ct =
                 find_header_value(&detail.request_headers, "content-type").map(str::to_string);
@@ -910,7 +1651,34 @@ impl CompiledSanitizationOptions {
             } else {
                 find_header_value(&detail.response_headers, "content-type").map(str::to_string)
             };
-            if let Some(sanitized_resp) = self.sanitize_body_bytes(&resp_bytes, resp_ct.as_deref())
+            let is_sse_response = resp_ct
+                .as_deref()
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+            if is_sse_response {
+                if !resp_bytes.is_empty() {
+                    if let Ok(raw_sse_str) = std::str::from_utf8(&resp_bytes) {
+                        if let Some(sanitized_sse) = sanitize_raw_sse_body(
+                            raw_sse_str,
+                            &self.mask_keys_normalized,
+                            replacement,
+                            self.redact_string_tokens,
+                        ) {
+                            let new_len = sanitized_sse.len();
+                            detail.response_body_base64 =
+                                base64::engine::general_purpose::STANDARD
+                                    .encode(sanitized_sse.as_bytes());
+                            detail.response_body_text = Some(sanitized_sse);
+                            detail.summary.body_size = new_len;
+                            if let Some(ref mut stats) = detail.transfer_stats {
+                                stats.response_body_bytes = Some(new_len);
+                            }
+                            update_content_length_header(&mut detail.response_headers, new_len);
+                        }
+                    }
+                }
+            } else if let Some(sanitized_resp) =
+                self.sanitize_body_bytes(&resp_bytes, resp_ct.as_deref())
             {
                 let new_len = sanitized_resp.len();
                 detail.response_body_base64 =
@@ -926,24 +1694,19 @@ impl CompiledSanitizationOptions {
 
             let mut sse_modified = false;
             for ev in detail.sse_events.iter_mut() {
-                let sanitized_ev = sanitize_json_text(
+                if let Some(sanitized_data) = sanitize_sse_event_data(
                     &ev.data,
                     &self.mask_keys_normalized,
                     replacement,
                     self.redact_string_tokens,
-                )
-                .or_else(|| redact_bearer_and_jwt_in_text(&ev.data, replacement));
-                if let Some(sanitized_data) = sanitized_ev {
+                ) {
                     ev.byte_length = sanitized_data.len();
                     ev.data = sanitized_data;
                     sse_modified = true;
                 }
             }
 
-            let is_sse_response = resp_ct
-                .as_deref()
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-            if !detail.sse_events.is_empty() && (sse_modified || is_sse_response) {
+            if resp_bytes.is_empty() && !detail.sse_events.is_empty() && sse_modified {
                 let rebuilt_sse = rebuild_sse_response_body(&detail.sse_events);
                 let new_len = rebuilt_sse.len();
                 detail.response_body_base64 =
@@ -1019,14 +1782,26 @@ impl CompiledSanitizationOptions {
             }
         }
 
-        // 4. Anonymize client address, IP, and local process info
+        // 4. Anonymize client address, IP, process info, mTLS CN, proxy/server IPs, comment, and error
         if self.anonymize_client_info {
             detail.client_addr = "0.0.0.0:0".to_string();
             detail.summary.client_ip = Some("0.0.0.0".to_string());
             detail.summary.process_name = Some("redacted-process".to_string());
             detail.summary.process_pid = None;
+            detail.tls_version = detail
+                .tls_version
+                .as_deref()
+                .map(strip_mtls_cn_from_tls_version)
+                .filter(|s| !s.is_empty());
+            detail.summary.server_ip = None;
+            detail.summary.comment = None;
+            detail.summary.error = None;
             if let Some(ref mut stats) = detail.transfer_stats {
                 stats.client_conn_id = None;
+                stats.server_mtls_cn = None;
+                stats.via_proxy_addr = None;
+                stats.server_ip = None;
+                stats.server_addr = None;
             }
         }
 

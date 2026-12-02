@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -544,7 +545,7 @@ pub async fn pick_save_file_dialog(
             }
         }
         Ok(dialog.save_file().map(|p| {
-            register_authorized_dialog_path(&p);
+            register_authorized_write_path(&p);
             p.to_string_lossy().into_owned()
         }))
     })
@@ -571,7 +572,7 @@ pub async fn pick_open_file_dialog(
             }
         }
         Ok(dialog.pick_file().map(|p| {
-            register_authorized_dialog_path(&p);
+            register_authorized_read_path(&p, DialogTokenSource::NativeDialog);
             p.to_string_lossy().into_owned()
         }))
     })
@@ -581,47 +582,256 @@ pub async fn pick_open_file_dialog(
 
 pub const MAX_SETTINGS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_AUTHORIZED_DIALOG_PATHS: usize = 128;
+pub const WRITE_DIALOG_TOKEN_TTL: Duration = Duration::from_secs(300);
 pub const ALLOWED_TEXT_EXPORT_EXTENSIONS: &[&str] = &["txt", "md", "json", "yaml", "yml"];
 
-struct AuthorizedDialogPathRegistry {
-    max_entries: usize,
-    paths: VecDeque<String>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialogAccessMode {
+    None,
+    Read,
+    Write,
 }
 
-impl AuthorizedDialogPathRegistry {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DialogTokenSource {
+    NativeDialog,
+    DragDrop,
+}
+
+#[derive(Debug, Clone)]
+struct ReadDialogEntry {
+    key: String,
+    from_native_dialog: bool,
+}
+
+struct AuthorizedReadPathRegistry {
+    max_entries: usize,
+    entries: VecDeque<ReadDialogEntry>,
+}
+
+impl AuthorizedReadPathRegistry {
     fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
-            paths: VecDeque::with_capacity(max_entries.min(256)),
+            entries: VecDeque::with_capacity(max_entries.min(256)),
         }
     }
 
-    fn register(&mut self, key: String) {
+    fn register(&mut self, key: String, source: DialogTokenSource) {
         if key.is_empty() {
             return;
         }
-        if let Some(pos) = self.paths.iter().position(|existing| existing == &key) {
-            self.paths.remove(pos);
+        let mut from_native_dialog = source == DialogTokenSource::NativeDialog;
+        if let Some(pos) = self.entries.iter().position(|existing| existing.key == key) {
+            if let Some(prev) = self.entries.remove(pos) {
+                from_native_dialog = from_native_dialog || prev.from_native_dialog;
+            }
         }
-        while self.paths.len() >= self.max_entries {
-            self.paths.pop_front();
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
         }
-        self.paths.push_back(key);
+        self.entries.push_back(ReadDialogEntry {
+            key,
+            from_native_dialog,
+        });
     }
 
-    fn contains(&self, key: &str) -> bool {
-        !key.is_empty() && self.paths.iter().any(|existing| existing == key)
+    fn is_authorized(&self, key: &str, require_native_dialog: bool) -> bool {
+        !key.is_empty()
+            && self
+                .entries
+                .iter()
+                .any(|existing| existing.key == key && (!require_native_dialog || existing.from_native_dialog))
     }
 }
 
-static AUTHORIZED_DIALOG_PATHS: OnceLock<StdMutex<AuthorizedDialogPathRegistry>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct WriteDialogEntry {
+    key: String,
+    expires_at: Instant,
+    from_native_dialog: bool,
+}
 
-fn authorized_dialog_registry() -> &'static StdMutex<AuthorizedDialogPathRegistry> {
-    AUTHORIZED_DIALOG_PATHS
-        .get_or_init(|| StdMutex::new(AuthorizedDialogPathRegistry::new(MAX_AUTHORIZED_DIALOG_PATHS)))
+struct AuthorizedWritePathRegistry {
+    max_entries: usize,
+    entries: VecDeque<WriteDialogEntry>,
+}
+
+impl AuthorizedWritePathRegistry {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            entries: VecDeque::with_capacity(max_entries.min(256)),
+        }
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries.retain(|entry| entry.expires_at > now);
+    }
+
+    fn register_with_ttl(
+        &mut self,
+        key: String,
+        from_native_dialog: bool,
+        now: Instant,
+        ttl: Duration,
+    ) {
+        if key.is_empty() || ttl.is_zero() {
+            return;
+        }
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|existing| existing.key == key) {
+            self.entries.remove(pos);
+        }
+        while self.entries.len() >= self.max_entries {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(WriteDialogEntry {
+            key,
+            expires_at: now + ttl,
+            from_native_dialog,
+        });
+    }
+
+    fn contains_valid_at(
+        &mut self,
+        key: &str,
+        require_native_dialog: bool,
+        now: Instant,
+    ) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        self.prune_expired(now);
+        self.entries
+            .iter()
+            .any(|existing| existing.key == key && (!require_native_dialog || existing.from_native_dialog))
+    }
+
+    fn consume_at(&mut self, key: &str, require_native_dialog: bool, now: Instant) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|existing| {
+            existing.key == key && (!require_native_dialog || existing.from_native_dialog)
+        }) {
+            self.entries.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static READ_PATHS: OnceLock<StdMutex<AuthorizedReadPathRegistry>> = OnceLock::new();
+static WRITE_PATHS: OnceLock<StdMutex<AuthorizedWritePathRegistry>> = OnceLock::new();
+
+fn read_dialog_registry() -> &'static StdMutex<AuthorizedReadPathRegistry> {
+    READ_PATHS.get_or_init(|| StdMutex::new(AuthorizedReadPathRegistry::new(MAX_AUTHORIZED_DIALOG_PATHS)))
+}
+
+fn write_dialog_registry() -> &'static StdMutex<AuthorizedWritePathRegistry> {
+    WRITE_PATHS.get_or_init(|| StdMutex::new(AuthorizedWritePathRegistry::new(MAX_AUTHORIZED_DIALOG_PATHS)))
+}
+
+fn is_windows_verbatim_unc_prefix(raw: &str) -> bool {
+    raw.get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case("//?/UNC/"))
+}
+
+fn is_windows_device_namespace(raw: &str, path: &Path) -> bool {
+    if raw.starts_with(r"\\.\") || raw.starts_with("//./") {
+        return true;
+    }
+    if (raw.starts_with(r"\\?\") || raw.starts_with("//?/"))
+        && !is_windows_verbatim_disk_prefix(raw)
+        && !is_windows_verbatim_unc_prefix(raw)
+    {
+        return true;
+    }
+    path.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Prefix(prefix)
+                if matches!(prefix.kind(), Prefix::DeviceNS(..) | Prefix::Verbatim(..))
+        )
+    })
+}
+
+fn is_unc_network_path(raw: &str, path: &Path) -> bool {
+    if is_windows_device_namespace(raw, path) {
+        return false;
+    }
+    if is_windows_verbatim_unc_prefix(raw) {
+        return true;
+    }
+    if raw.starts_with("//") || (raw.starts_with(r"\\") && !is_windows_verbatim_disk_prefix(raw)) {
+        return true;
+    }
+    path.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Prefix(prefix)
+                if matches!(prefix.kind(), Prefix::UNC(..) | Prefix::VerbatimUNC(..))
+        )
+    })
+}
+
+fn validate_unc_structure(raw: &str) -> bool {
+    let rest = if is_windows_verbatim_unc_prefix(raw) {
+        &raw[8..]
+    } else if let Some(s) = raw.strip_prefix(r"\\").or_else(|| raw.strip_prefix("//")) {
+        s
+    } else {
+        return false;
+    };
+    let mut parts = rest.split(['\\', '/']);
+    let Some(server) = parts.next() else {
+        return false;
+    };
+    let Some(share) = parts.next() else {
+        return false;
+    };
+    if server.is_empty() || server == "." || server == ".." || server == "?" {
+        return false;
+    }
+    if share.is_empty() || share == "." || share == ".." {
+        return false;
+    }
+    let remaining: Vec<&str> = parts.filter(|s| !s.is_empty()).collect();
+    !remaining.is_empty() && !remaining.iter().any(|s| *s == "." || *s == "..")
+}
+
+fn normalize_unc_path_key(raw: &str) -> String {
+    let rest = if is_windows_verbatim_unc_prefix(raw) {
+        &raw[8..]
+    } else {
+        raw.trim_start_matches(['\\', '/'])
+    };
+    let normalized_slashes = rest
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\\");
+    let full = format!(r"\\{normalized_slashes}");
+    #[cfg(target_os = "windows")]
+    {
+        full.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        full
+    }
 }
 
 fn normalize_dialog_path_key(path: &Path) -> String {
+    let raw_input = path.to_string_lossy();
+    let trimmed_input = raw_input.trim();
+    if is_unc_network_path(trimmed_input, path) {
+        return normalize_unc_path_key(trimmed_input);
+    }
+
     let resolved = if path.exists() {
         std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     } else if let Some(file_name) = path.file_name() {
@@ -658,20 +868,44 @@ fn normalize_dialog_path_key(path: &Path) -> String {
     }
 }
 
-pub(crate) fn register_authorized_dialog_path(path: &Path) {
+pub(crate) fn register_authorized_read_path(path: &Path, source: DialogTokenSource) {
     let key = normalize_dialog_path_key(path);
-    let mut guard = authorized_dialog_registry()
+    let mut guard = read_dialog_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    guard.register(key);
+    guard.register(key, source);
 }
 
-fn is_authorized_dialog_path(path: &Path) -> bool {
+pub(crate) fn register_authorized_write_path(path: &Path) {
     let key = normalize_dialog_path_key(path);
-    let guard = authorized_dialog_registry()
+    let mut guard = write_dialog_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    guard.contains(&key)
+    guard.register_with_ttl(key, true, Instant::now(), WRITE_DIALOG_TOKEN_TTL);
+}
+
+fn is_authorized_read_path(path: &Path, require_native_dialog: bool) -> bool {
+    let key = normalize_dialog_path_key(path);
+    let guard = read_dialog_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.is_authorized(&key, require_native_dialog)
+}
+
+fn has_valid_write_token(path: &Path, require_native_dialog: bool) -> bool {
+    let key = normalize_dialog_path_key(path);
+    let mut guard = write_dialog_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.contains_valid_at(&key, require_native_dialog, Instant::now())
+}
+
+fn consume_authorized_write_token(path: &Path, require_native_dialog: bool) -> bool {
+    let key = normalize_dialog_path_key(path);
+    let mut guard = write_dialog_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.consume_at(&key, require_native_dialog, Instant::now())
 }
 
 fn is_reserved_dos_device_name(component: &str) -> bool {
@@ -721,7 +955,7 @@ pub(crate) fn validate_user_file_path(
     raw_path: &str,
     allowed_extensions: Option<&[&str]>,
     must_exist: bool,
-    require_dialog_token: bool,
+    access_mode: DialogAccessMode,
 ) -> Result<PathBuf, ProxyError> {
     if raw_path.contains('\0') {
         return Err(ProxyError::Custom(
@@ -739,17 +973,13 @@ pub(crate) fn validate_user_file_path(
             "Указан путь к каталогу вместо имени файла.".into(),
         ));
     }
-    if trimmed.starts_with("//")
-        || (trimmed.starts_with(r"\\") && !is_windows_verbatim_disk_prefix(trimmed))
-    {
-        return Err(ProxyError::Custom(
-            "Сетевые UNC-пути и пути к устройствам запрещены.".into(),
-        ));
-    }
     if trimmed == ".."
         || trimmed.starts_with(r"..\")
         || trimmed.ends_with(r"\..")
         || trimmed.contains(r"\..\")
+        || trimmed.starts_with("../")
+        || trimmed.ends_with("/..")
+        || trimmed.contains("/../")
     {
         return Err(ProxyError::Custom(
             "Путь к файлу не может содержать переходы '..'.".into(),
@@ -757,6 +987,26 @@ pub(crate) fn validate_user_file_path(
     }
 
     let path = PathBuf::from(trimmed);
+    if is_windows_device_namespace(trimmed, &path) {
+        return Err(ProxyError::Custom(
+            "Пути к пространствам имён устройств ОС запрещены.".into(),
+        ));
+    }
+
+    let is_unc = is_unc_network_path(trimmed, &path);
+    if is_unc {
+        if !validate_unc_structure(trimmed) {
+            return Err(ProxyError::Custom(
+                "Некорректный сетевой UNC-путь.".into(),
+            ));
+        }
+        if access_mode == DialogAccessMode::None {
+            return Err(ProxyError::Custom(
+                "Сетевые UNC-пути и пути к устройствам запрещены.".into(),
+            ));
+        }
+    }
+
     for comp in path.components() {
         match comp {
             Component::ParentDir => {
@@ -765,12 +1015,19 @@ pub(crate) fn validate_user_file_path(
                 ));
             }
             Component::Prefix(prefix) => match prefix.kind() {
-                Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..) => {
+                Prefix::DeviceNS(..) | Prefix::Verbatim(..) => {
                     return Err(ProxyError::Custom(
-                        "Сетевые UNC-пути и пространства имён устройств запрещены.".into(),
+                        "Пути к пространствам имён устройств ОС запрещены.".into(),
                     ));
                 }
-                Prefix::Disk(_) | Prefix::VerbatimDisk(_) | Prefix::Verbatim(_) => {}
+                Prefix::UNC(..) | Prefix::VerbatimUNC(..) => {
+                    if !is_unc || access_mode == DialogAccessMode::None {
+                        return Err(ProxyError::Custom(
+                            "Сетевые UNC-пути и пространства имён устройств запрещены.".into(),
+                        ));
+                    }
+                }
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
             },
             Component::Normal(seg) => {
                 let seg_str = seg.to_string_lossy();
@@ -808,17 +1065,32 @@ pub(crate) fn validate_user_file_path(
             "Использование зарезервированного имени устройства ОС '{file_name}' запрещено."
         )));
     }
-    if require_dialog_token && !is_authorized_dialog_path(&path) {
-        return Err(ProxyError::Custom(
-            "Доступ к файлу запрещён: путь должен быть выбран через системный диалог файла."
-                .into(),
-        ));
-    }
-    if path.is_dir() {
-        return Err(ProxyError::Custom(format!(
-            "Указанный путь является каталогом: {}",
-            path.display()
-        )));
+
+    // Validate dialog token BEFORE any filesystem syscall (important for UNC anti-SMB-probe)
+    match access_mode {
+        DialogAccessMode::None => {}
+        DialogAccessMode::Read => {
+            if !is_authorized_read_path(&path, is_unc) {
+                return Err(ProxyError::Custom(if is_unc {
+                    "Доступ к сетевому UNC-пути запрещён: файл должен быть выбран через системный диалог rfd."
+                        .into()
+                } else {
+                    "Доступ к файлу запрещён: путь должен быть выбран через системный диалог открытия файла."
+                        .into()
+                }));
+            }
+        }
+        DialogAccessMode::Write => {
+            if !has_valid_write_token(&path, is_unc) {
+                return Err(ProxyError::Custom(if is_unc {
+                    "Запись по сетевому UNC-пути запрещена: путь должен быть выбран через системный диалог сохранения rfd."
+                        .into()
+                } else {
+                    "Запись в файл запрещена: путь должен быть выбран через системный диалог сохранения (write-токен отсутствует или истёк)."
+                        .into()
+                }));
+            }
+        }
     }
 
     if let Some(exts) = allowed_extensions {
@@ -840,11 +1112,25 @@ pub(crate) fn validate_user_file_path(
         }
     }
 
+    if path.is_dir() {
+        return Err(ProxyError::Custom(format!(
+            "Указанный путь является каталогом: {}",
+            path.display()
+        )));
+    }
+
     if must_exist && !path.is_file() {
         return Err(ProxyError::Custom(format!(
             "Файл не найден или недоступен: {}",
             path.display()
         )));
+    }
+
+    if access_mode == DialogAccessMode::Write && !consume_authorized_write_token(&path, is_unc) {
+        return Err(ProxyError::Custom(
+            "Токен записи истёк или уже был использован. Повторно выберите файл через диалог сохранения."
+                .into(),
+        ));
     }
 
     Ok(path)
@@ -863,7 +1149,7 @@ pub async fn export_sessions_file(
         &file_path,
         Some(&["har", "saz", "json", "txt", "raw"]),
         false,
-        true,
+        DialogAccessMode::Write,
     )?;
     let fmt_clean = format.trim().trim_start_matches('.').to_ascii_lowercase();
     if !fmt_clean.is_empty() {
@@ -914,8 +1200,12 @@ pub async fn import_sessions_file(
     file_path: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<SessionSummary>, ProxyError> {
-    let validated_path =
-        validate_user_file_path(&file_path, Some(&["har", "saz", "json", "zip"]), true, true)?;
+    let validated_path = validate_user_file_path(
+        &file_path,
+        Some(&["har", "saz", "json", "zip"]),
+        true,
+        DialogAccessMode::Read,
+    )?;
     let store = state.controller.context.store.clone();
     let event_tx = state.controller.context.event_tx.clone();
     let summaries = tokio::task::spawn_blocking(move || {
@@ -965,7 +1255,8 @@ pub async fn save_session_body_file(
     file_path: String,
     state: State<'_, AppState>,
 ) -> Result<usize, ProxyError> {
-    let validated_path = validate_user_file_path(&file_path, None, false, true)?;
+    let validated_path =
+        validate_user_file_path(&file_path, None, false, DialogAccessMode::Write)?;
     let store = state.controller.context.store.clone();
     tokio::task::spawn_blocking(move || {
         let bytes = store.extract_raw_body_bytes(session_id, is_response)?;
@@ -980,8 +1271,12 @@ pub async fn export_settings_file(
     file_path: String,
     contents: String,
 ) -> Result<usize, ProxyError> {
-    let validated_path =
-        validate_user_file_path(&file_path, Some(&["json", "yaml", "yml"]), false, true)?;
+    let validated_path = validate_user_file_path(
+        &file_path,
+        Some(&["json", "yaml", "yml"]),
+        false,
+        DialogAccessMode::Write,
+    )?;
     tokio::task::spawn_blocking(move || {
         write_raw_bytes_to_file(&validated_path, contents.as_bytes())
     })
@@ -994,8 +1289,12 @@ pub async fn export_text_file(
     file_path: String,
     contents: String,
 ) -> Result<usize, ProxyError> {
-    let validated_path =
-        validate_user_file_path(&file_path, Some(ALLOWED_TEXT_EXPORT_EXTENSIONS), false, true)?;
+    let validated_path = validate_user_file_path(
+        &file_path,
+        Some(ALLOWED_TEXT_EXPORT_EXTENSIONS),
+        false,
+        DialogAccessMode::Write,
+    )?;
     tokio::task::spawn_blocking(move || {
         write_raw_bytes_to_file(&validated_path, contents.as_bytes())
     })
@@ -1024,7 +1323,8 @@ fn read_bounded_settings_file(path: &Path) -> Result<String, ProxyError> {
 
 #[tauri::command]
 pub async fn import_settings_file(file_path: String) -> Result<String, ProxyError> {
-    let validated_path = validate_user_file_path(&file_path, Some(&["json"]), true, true)?;
+    let validated_path =
+        validate_user_file_path(&file_path, Some(&["json"]), true, DialogAccessMode::Read)?;
     tokio::task::spawn_blocking(move || read_bounded_settings_file(&validated_path))
         .await
         .map_err(|e| ProxyError::Custom(format!("Import settings task join error: {e}")))?
@@ -1153,63 +1453,126 @@ pub async fn inject_websocket_frame(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_bounded_settings_file, validate_user_file_path, MAX_SETTINGS_FILE_BYTES};
+    use super::{
+        read_bounded_settings_file, validate_user_file_path, DialogAccessMode,
+        MAX_SETTINGS_FILE_BYTES,
+    };
 
     #[test]
     fn validates_user_file_paths_and_extensions() {
-        assert!(validate_user_file_path("", Some(&["har"]), false, false).is_err());
-        assert!(validate_user_file_path("   ", None, false, false).is_err());
-        assert!(validate_user_file_path("capture.har\0.exe", Some(&["har"]), false, false).is_err());
-        assert!(validate_user_file_path("some/dir/", None, false, false).is_err());
-        assert!(validate_user_file_path("some/dir/..", None, false, false).is_err());
-        assert!(validate_user_file_path("capture.exe", Some(&["har", "saz"]), false, false).is_err());
-        assert!(validate_user_file_path("capture", Some(&["har", "saz"]), false, false).is_err());
+        assert!(validate_user_file_path("", Some(&["har"]), false, DialogAccessMode::None).is_err());
+        assert!(validate_user_file_path("   ", None, false, DialogAccessMode::None).is_err());
+        assert!(validate_user_file_path(
+            "capture.har\0.exe",
+            Some(&["har"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path("some/dir/", None, false, DialogAccessMode::None).is_err());
+        assert!(
+            validate_user_file_path("some/dir/..", None, false, DialogAccessMode::None).is_err()
+        );
+        assert!(validate_user_file_path(
+            "capture.exe",
+            Some(&["har", "saz"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            "capture",
+            Some(&["har", "saz"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
 
-        let valid_har =
-            validate_user_file_path("exports/trace.HAR", Some(&["har", "saz"]), false, false)
-                .expect("valid extension case-insensitive");
+        let valid_har = validate_user_file_path(
+            "exports/trace.HAR",
+            Some(&["har", "saz"]),
+            false,
+            DialogAccessMode::None,
+        )
+        .expect("valid extension case-insensitive");
         assert!(valid_har.ends_with("trace.HAR"));
 
-        let valid_body = validate_user_file_path("payload.bin", None, false, false)
-            .expect("unrestricted save body path");
+        let valid_body =
+            validate_user_file_path("payload.bin", None, false, DialogAccessMode::None)
+                .expect("unrestricted save body path");
         assert!(valid_body.ends_with("payload.bin"));
     }
 
     #[test]
     fn sec02_rejects_parent_traversal_unc_ntfs_ads_and_dos_device_names() {
         // 1. Parent directory traversal
-        assert!(validate_user_file_path("a/../../etc/passwd", None, false, false).is_err());
-        assert!(validate_user_file_path("../a.json", Some(&["json"]), false, false).is_err());
-        assert!(validate_user_file_path("a/b/../c.json", Some(&["json"]), false, false).is_err());
-        assert!(validate_user_file_path(r"a\..\b.json", Some(&["json"]), false, false).is_err());
+        assert!(
+            validate_user_file_path("a/../../etc/passwd", None, false, DialogAccessMode::None)
+                .is_err()
+        );
+        assert!(validate_user_file_path(
+            "../a.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            "a/b/../c.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            r"a\..\b.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
 
-        // 2. UNC & device namespaces
-        assert!(
-            validate_user_file_path(r"\\attacker\share\a.json", Some(&["json"]), false, false)
-                .is_err()
-        );
-        assert!(
-            validate_user_file_path("//attacker/share/a.json", Some(&["json"]), false, false)
-                .is_err()
-        );
-        assert!(
-            validate_user_file_path(
-                r"\\?\UNC\attacker\share\a.json",
-                Some(&["json"]),
-                false,
-                false
-            )
-            .is_err()
-        );
-        assert!(
-            validate_user_file_path(r"\\.\pipe\a.json", Some(&["json"]), false, false).is_err()
-        );
+        // 2. UNC & device namespaces without dialog token
+        assert!(validate_user_file_path(
+            r"\\attacker\share\a.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            "//attacker/share/a.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            r"\\?\UNC\attacker\share\a.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            r"\\.\pipe\a.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
 
         // 3. NTFS Alternate Data Streams (:)
-        assert!(validate_user_file_path("file.json:ads", None, false, false).is_err());
         assert!(
-            validate_user_file_path("dir:ads/file.json", Some(&["json"]), false, false).is_err()
+            validate_user_file_path("file.json:ads", None, false, DialogAccessMode::None).is_err()
         );
+        assert!(validate_user_file_path(
+            "dir:ads/file.json",
+            Some(&["json"]),
+            false,
+            DialogAccessMode::None
+        )
+        .is_err());
 
         // 4. Reserved DOS device names
         for reserved in [
@@ -1225,7 +1588,7 @@ mod tests {
             "dir/CON.json",
         ] {
             assert!(
-                validate_user_file_path(reserved, None, false, false).is_err(),
+                validate_user_file_path(reserved, None, false, DialogAccessMode::None).is_err(),
                 "must reject reserved DOS device path: {reserved}"
             );
         }
@@ -1233,7 +1596,7 @@ mod tests {
         // 5. Legitimate lookalike filenames remain accepted
         for safe in ["config.json", "console.har", "null.json", "com10.json"] {
             assert!(
-                validate_user_file_path(safe, None, false, false).is_ok(),
+                validate_user_file_path(safe, None, false, DialogAccessMode::None).is_ok(),
                 "must allow safe lookalike path: {safe}"
             );
         }
@@ -1254,7 +1617,7 @@ mod tests {
             &small_path.display().to_string(),
             Some(&["json"]),
             true,
-            false,
+            DialogAccessMode::None,
         )
         .unwrap();
         let content = read_bounded_settings_file(&validated_small).unwrap();
@@ -1269,7 +1632,7 @@ mod tests {
             &huge_path.display().to_string(),
             Some(&["json"]),
             true,
-            false,
+            DialogAccessMode::None,
         )
         .unwrap();
         let err = read_bounded_settings_file(&validated_huge)
@@ -1281,35 +1644,78 @@ mod tests {
 
     #[test]
     fn sec04_authorized_dialog_registry_enforces_fifo_capacity_128() {
-        use super::{AuthorizedDialogPathRegistry, MAX_AUTHORIZED_DIALOG_PATHS};
+        use super::{
+            AuthorizedReadPathRegistry, AuthorizedWritePathRegistry, DialogTokenSource,
+            MAX_AUTHORIZED_DIALOG_PATHS, WRITE_DIALOG_TOKEN_TTL,
+        };
+        use std::time::{Duration, Instant};
 
         assert_eq!(MAX_AUTHORIZED_DIALOG_PATHS, 128);
-        let mut reg = AuthorizedDialogPathRegistry::new(MAX_AUTHORIZED_DIALOG_PATHS);
+        let mut read_reg = AuthorizedReadPathRegistry::new(MAX_AUTHORIZED_DIALOG_PATHS);
 
         for i in 0..130 {
-            reg.register(format!("c:\\tmp\\export_{i}.txt"));
-        }
-
-        assert!(!reg.contains("c:\\tmp\\export_0.txt"));
-        assert!(!reg.contains("c:\\tmp\\export_1.txt"));
-        for i in 2..130 {
-            assert!(
-                reg.contains(&format!("c:\\tmp\\export_{i}.txt")),
-                "expected entry {i} to remain in bounded FIFO registry"
+            read_reg.register(
+                format!("c:\\tmp\\open_{i}.txt"),
+                DialogTokenSource::NativeDialog,
             );
         }
 
-        // Re-registering an existing path refreshes its FIFO position without duplicating
-        reg.register("c:\\tmp\\export_2.txt".to_string());
-        reg.register("c:\\tmp\\export_130.txt".to_string());
-        assert!(reg.contains("c:\\tmp\\export_2.txt"));
-        assert!(!reg.contains("c:\\tmp\\export_3.txt"));
+        assert!(!read_reg.is_authorized("c:\\tmp\\open_0.txt", false));
+        assert!(!read_reg.is_authorized("c:\\tmp\\open_1.txt", false));
+        for i in 2..130 {
+            assert!(
+                read_reg.is_authorized(&format!("c:\\tmp\\open_{i}.txt"), false),
+                "expected entry {i} to remain in bounded FIFO READ_PATHS registry"
+            );
+        }
+
+        // Re-registering an existing path refreshes its FIFO position without duplicating,
+        // and DragDrop does not downgrade an existing NativeDialog privilege.
+        read_reg.register(
+            "c:\\tmp\\open_2.txt".to_string(),
+            DialogTokenSource::DragDrop,
+        );
+        read_reg.register(
+            "c:\\tmp\\open_130.txt".to_string(),
+            DialogTokenSource::DragDrop,
+        );
+        assert!(read_reg.is_authorized("c:\\tmp\\open_2.txt", true));
+        assert!(!read_reg.is_authorized("c:\\tmp\\open_3.txt", false));
+        assert!(read_reg.is_authorized("c:\\tmp\\open_130.txt", false));
+        assert!(!read_reg.is_authorized("c:\\tmp\\open_130.txt", true));
+
+        // Write registry enforces FIFO capacity, TTL expiry, and one-time consumption
+        let base_now = Instant::now();
+        let mut write_reg = AuthorizedWritePathRegistry::new(MAX_AUTHORIZED_DIALOG_PATHS);
+        for i in 0..130 {
+            write_reg.register_with_ttl(
+                format!("c:\\tmp\\save_{i}.txt"),
+                true,
+                base_now,
+                WRITE_DIALOG_TOKEN_TTL,
+            );
+        }
+        assert!(!write_reg.contains_valid_at("c:\\tmp\\save_0.txt", false, base_now));
+        assert!(!write_reg.contains_valid_at("c:\\tmp\\save_1.txt", false, base_now));
+        assert!(write_reg.consume_at("c:\\tmp\\save_2.txt", true, base_now));
+        assert!(
+            !write_reg.consume_at("c:\\tmp\\save_2.txt", true, base_now),
+            "write token must be one-time"
+        );
+        assert!(
+            !write_reg.contains_valid_at(
+                "c:\\tmp\\save_3.txt",
+                true,
+                base_now + WRITE_DIALOG_TOKEN_TTL + Duration::from_millis(1)
+            ),
+            "write token must expire after TTL"
+        );
     }
 
     #[tokio::test]
     async fn sec04_dialog_tokens_and_export_text_file_enforce_authorization_and_extensions() {
         use super::{
-            export_text_file, register_authorized_dialog_path, validate_user_file_path,
+            export_text_file, register_authorized_write_path, validate_user_file_path,
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -1324,7 +1730,7 @@ mod tests {
             &unauthorized_txt.display().to_string(),
             Some(&["txt"]),
             false,
-            true
+            DialogAccessMode::Write
         )
         .is_err());
 
@@ -1348,7 +1754,7 @@ mod tests {
             ("yml", "openapi: 3.0.3\n"),
         ] {
             let p = dir.join(format!("authorized.{ext}"));
-            register_authorized_dialog_path(&p);
+            register_authorized_write_path(&p);
             let written = export_text_file(p.display().to_string(), content.to_string())
                 .await
                 .unwrap_or_else(|e| panic!("expected .{ext} export to succeed: {e}"));
@@ -1356,10 +1762,10 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&p).unwrap(), content);
         }
 
-        // Disallowed extensions (.bat, .exe, .ps1) must be rejected even if registered in dialog cache
+        // Disallowed extensions (.bat, .exe, .ps1) must be rejected even if registered in write cache
         for bad_ext in ["bat", "exe", "ps1"] {
             let bad_path = dir.join(format!("payload.{bad_ext}"));
-            register_authorized_dialog_path(&bad_path);
+            register_authorized_write_path(&bad_path);
             let err = export_text_file(bad_path.display().to_string(), "echo pwn".to_string())
                 .await
                 .expect_err("disallowed extension must fail");
@@ -1369,13 +1775,204 @@ mod tests {
 
         // Case/slash normalization test on Windows (and exact path on Unix)
         let norm_target = dir.join("mixed_Case_Report.MD");
-        register_authorized_dialog_path(&norm_target);
+        register_authorized_write_path(&norm_target);
         #[cfg(target_os = "windows")]
         let variant = norm_target.display().to_string().replace('\\', "/").to_uppercase();
         #[cfg(not(target_os = "windows"))]
         let variant = norm_target.display().to_string();
-        assert!(validate_user_file_path(&variant, Some(&["md"]), false, true).is_ok());
+        assert!(validate_user_file_path(&variant, Some(&["md"]), false, DialogAccessMode::Write).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sec03_separates_read_and_write_dialog_tokens_and_enforces_one_time_write() {
+        use super::{
+            export_text_file, register_authorized_read_path, register_authorized_write_path,
+            validate_user_file_path, DialogTokenSource,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "fluxproxy_sec03_rw_sep_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. A file opened via pick_open_file_dialog / DragDrop (READ_PATHS) MUST NOT be writable
+        let opened_doc = dir.join("opened-readonly.json");
+        std::fs::write(&opened_doc, "{\"protected\":true}").unwrap();
+        register_authorized_read_path(&opened_doc, DialogTokenSource::NativeDialog);
+        assert!(validate_user_file_path(
+            &opened_doc.display().to_string(),
+            Some(&["json"]),
+            true,
+            DialogAccessMode::Read
+        )
+        .is_ok());
+        assert!(
+            validate_user_file_path(
+                &opened_doc.display().to_string(),
+                None,
+                false,
+                DialogAccessMode::Write
+            )
+            .is_err(),
+            "READ_PATHS entry must not authorize Write operations (e.g. save_session_body_file)"
+        );
+        assert!(
+            export_text_file(opened_doc.display().to_string(), "overwritten".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&opened_doc).unwrap(), "{\"protected\":true}");
+
+        let dropped_doc = dir.join("dropped-readonly.har");
+        std::fs::write(&dropped_doc, "{}").unwrap();
+        register_authorized_read_path(&dropped_doc, DialogTokenSource::DragDrop);
+        assert!(validate_user_file_path(
+            &dropped_doc.display().to_string(),
+            Some(&["har"]),
+            true,
+            DialogAccessMode::Read
+        )
+        .is_ok());
+        assert!(validate_user_file_path(
+            &dropped_doc.display().to_string(),
+            None,
+            false,
+            DialogAccessMode::Write
+        )
+        .is_err());
+
+        // 2. A path registered in WRITE_PATHS must NOT authorize Read operations,
+        //    and its write token must be consumed after the first write.
+        let save_target = dir.join("save-once.txt");
+        register_authorized_write_path(&save_target);
+        assert!(
+            validate_user_file_path(
+                &save_target.display().to_string(),
+                Some(&["txt"]),
+                false,
+                DialogAccessMode::Read
+            )
+            .is_err(),
+            "WRITE_PATHS entry must not authorize Read operations"
+        );
+
+        let first_write = export_text_file(save_target.display().to_string(), "first-ok".into())
+            .await
+            .expect("first authorized write must succeed");
+        assert_eq!(first_write, 8);
+        assert_eq!(std::fs::read_to_string(&save_target).unwrap(), "first-ok");
+
+        let second_write =
+            export_text_file(save_target.display().to_string(), "second-blocked".into()).await;
+        assert!(
+            second_write.is_err(),
+            "one-time write token must reject a second write without re-picking via save dialog"
+        );
+        assert_eq!(std::fs::read_to_string(&save_target).unwrap(), "first-ok");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sec03_unc_paths_require_native_rfd_dialog_token_and_reject_device_ns() {
+        use super::{
+            register_authorized_read_path, register_authorized_write_path, validate_user_file_path,
+            DialogTokenSource,
+        };
+
+        let unc_read_native = r"\\nas-corp\audit\client-native.p12";
+        let unc_read_drop = r"\\nas-corp\audit\dropped-untrusted.har";
+        let unc_write_native = r"\\nas-corp\exports\trace-out.har";
+
+        // 1. Unauthorized UNC paths always rejected
+        for mode in [DialogAccessMode::None, DialogAccessMode::Read, DialogAccessMode::Write] {
+            assert!(
+                validate_user_file_path(unc_read_native, Some(&["p12"]), false, mode).is_err(),
+                "unregistered UNC path must fail in mode {mode:?}"
+            );
+        }
+
+        // 2. DragDrop NEVER authorizes UNC paths
+        register_authorized_read_path(std::path::Path::new(unc_read_drop), DialogTokenSource::DragDrop);
+        assert!(
+            validate_user_file_path(unc_read_drop, Some(&["har"]), false, DialogAccessMode::Read)
+                .is_err(),
+            "DragDrop must not authorize UNC paths"
+        );
+
+        // 3. Native rfd Read dialog authorizes UNC Read (including slash / \\?\UNC\ variants), NOT Write
+        register_authorized_read_path(
+            std::path::Path::new(unc_read_native),
+            DialogTokenSource::NativeDialog,
+        );
+        assert!(validate_user_file_path(
+            "//nas-corp/audit/client-native.p12",
+            Some(&["p12"]),
+            false,
+            DialogAccessMode::Read
+        )
+        .is_ok());
+        assert!(validate_user_file_path(
+            r"\\?\UNC\nas-corp\audit\client-native.p12",
+            Some(&["p12"]),
+            false,
+            DialogAccessMode::Read
+        )
+        .is_ok());
+        assert!(validate_user_file_path(
+            unc_read_native,
+            Some(&["p12"]),
+            false,
+            DialogAccessMode::Write
+        )
+        .is_err());
+
+        // 4. Native rfd Save dialog authorizes UNC Write once, NOT Read
+        register_authorized_write_path(std::path::Path::new(unc_write_native));
+        assert!(validate_user_file_path(
+            unc_write_native,
+            Some(&["har"]),
+            false,
+            DialogAccessMode::Read
+        )
+        .is_err());
+        assert!(validate_user_file_path(
+            r"\\?\UNC\nas-corp\exports\trace-out.har",
+            Some(&["har"]),
+            false,
+            DialogAccessMode::Write
+        )
+        .is_ok());
+        assert!(validate_user_file_path(
+            unc_write_native,
+            Some(&["har"]),
+            false,
+            DialogAccessMode::Write
+        )
+        .is_err());
+
+        // 5. Device namespaces are unconditionally rejected even if registered
+        for dev in [
+            r"\\.\pipe\flux.json",
+            "//./pipe/flux.json",
+            r"\\?\GLOBALROOT\Device\Harddisk0\flux.json",
+            r"\\?\pipe\flux.json",
+        ] {
+            register_authorized_read_path(std::path::Path::new(dev), DialogTokenSource::NativeDialog);
+            register_authorized_write_path(std::path::Path::new(dev));
+            assert!(
+                validate_user_file_path(dev, Some(&["json"]), false, DialogAccessMode::Read).is_err(),
+                "device namespace must always be rejected for Read: {dev}"
+            );
+            assert!(
+                validate_user_file_path(dev, Some(&["json"]), false, DialogAccessMode::Write)
+                    .is_err(),
+                "device namespace must always be rejected for Write: {dev}"
+            );
+        }
     }
 }

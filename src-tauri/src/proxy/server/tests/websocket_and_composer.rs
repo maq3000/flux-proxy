@@ -1488,3 +1488,148 @@ async fn stage39_composer_cancel_records_499() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[tokio::test]
+async fn sec02_composer_rejects_non_http_schemes_and_strips_sensitive_headers_on_redirect() {
+    use std::sync::Mutex;
+
+    let seen_b_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_b_srv = Arc::clone(&seen_b_headers);
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener_b.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let seen = Arc::clone(&seen_b_srv);
+                async move {
+                    *seen.lock().unwrap() = req
+                        .headers()
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.as_str().to_ascii_lowercase(),
+                                v.to_str().unwrap_or("").to_string(),
+                            )
+                        })
+                        .collect();
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                        b"composer-final-ok",
+                    ))))
+                }
+            });
+            let _ = AutoConnBuilder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((stream, _)) = listener_a.accept().await {
+            let io = TokioIo::new(stream);
+            let svc = service_fn(move |_req: Request<Incoming>| async move {
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(StatusCode::FOUND)
+                        .header(http::header::LOCATION, format!("http://{addr_b}/landing"))
+                        .body(Full::new(Bytes::from_static(b"redirecting-body")))
+                        .unwrap(),
+                )
+            });
+            let _ = AutoConnBuilder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await;
+        }
+    });
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "fluxproxy-test-sec02-composer-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let ca = Arc::new(CertificateAuthority::init_or_load(&tmp_dir).unwrap());
+    let rules = Arc::new(RuleEngine::new());
+    let filters = Arc::new(ProxyFilterEngine::new());
+    let store = Arc::new(TrafficStore::new(tmp_dir.join("sec02-composer.sqlite")).unwrap());
+    let sysproxy = Arc::new(SystemProxyManager::with_backend(
+        &tmp_dir,
+        RecordingOsProxyBackend::new(),
+    ));
+    let controller =
+        ProxyEngineController::new_for_test(ca, rules, filters, store, sysproxy).unwrap();
+
+    // 1. Disallowed URI schemes must be rejected immediately by execute_composed
+    for bad_url in [
+        "file:///etc/passwd",
+        "ftp://example.com/data",
+        "gopher://127.0.0.1:70/",
+        "ws://127.0.0.1:8080/chat",
+        "wss://example.com/ws",
+    ] {
+        let err = controller
+            .execute_composed(ComposedRequest {
+                method: "GET".into(),
+                url: bad_url.into(),
+                headers: Vec::new(),
+                body: String::new(),
+                body_base64: None,
+                follow_redirects: true,
+                skip_python_scripts: Some(true),
+                request_id: None,
+                timeout_sec: None,
+            })
+            .await
+            .expect_err("Composer must reject non-http(s) URI scheme");
+        assert!(err.to_string().contains("Unsupported Composer URI scheme"));
+    }
+
+    // 2. Cross-origin redirect in Composer strips all 6 sensitive credential headers while keeping safe headers
+    let detail = controller
+        .execute_composed(ComposedRequest {
+            method: "GET".into(),
+            url: format!("http://{addr_a}/start"),
+            headers: vec![
+                HeaderPair::new("Authorization", "Bearer secret-jwt"),
+                HeaderPair::new("Cookie", "session=secret-cookie"),
+                HeaderPair::new("Proxy-Authorization", "Basic dXNlcjpwYXNz"),
+                HeaderPair::new("X-Api-Key", "api-key-secret"),
+                HeaderPair::new("X-Auth-Token", "auth-token-secret"),
+                HeaderPair::new("X-Amz-Security-Token", "aws-sts-secret"),
+                HeaderPair::new("X-Safe-Header", "safe-val"),
+            ],
+            body: String::new(),
+            body_base64: None,
+            follow_redirects: true,
+            skip_python_scripts: Some(true),
+            request_id: None,
+            timeout_sec: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(detail.summary.status, 200);
+    assert_eq!(detail.response_body_text.as_deref(), Some("composer-final-ok"));
+    let b_hdrs = seen_b_headers.lock().unwrap().clone();
+    for stripped in [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "x-api-key",
+        "x-auth-token",
+        "x-amz-security-token",
+    ] {
+        assert!(
+            !b_hdrs.iter().any(|(k, _)| k == stripped),
+            "Composer cross-origin redirect leaked '{stripped}'"
+        );
+    }
+    assert!(b_hdrs
+        .iter()
+        .any(|(k, v)| k == "x-safe-header" && v == "safe-val"));
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+

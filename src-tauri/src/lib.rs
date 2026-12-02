@@ -89,7 +89,10 @@ pub fn run() {
             }
             tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 for path in paths {
-                    commands::register_authorized_dialog_path(path);
+                    commands::register_authorized_read_path(
+                        path,
+                        commands::DialogTokenSource::DragDrop,
+                    );
                 }
             }
             _ => {}

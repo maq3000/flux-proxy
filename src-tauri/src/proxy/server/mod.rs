@@ -2126,12 +2126,27 @@ fn parse_host_and_optional_port(raw_host: &str) -> (String, Option<u16>) {
     (trimmed.to_ascii_lowercase(), None)
 }
 
+pub(crate) const UPSTREAM_PROXY_DNS_PRECHECK_TIMEOUT: Duration = Duration::from_millis(1500);
+
 fn extract_mapped_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
     if let Some(v4) = v6.to_ipv4_mapped() {
         return Some(v4);
     }
     let segs = v6.segments();
     if segs[0..6] == [0; 6] && !v6.is_loopback() && !v6.is_unspecified() {
+        return Some(std::net::Ipv4Addr::new(
+            (segs[6] >> 8) as u8,
+            segs[6] as u8,
+            (segs[7] >> 8) as u8,
+            segs[7] as u8,
+        ));
+    }
+    None
+}
+
+fn extract_siit_ipv4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let segs = v6.segments();
+    if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
         return Some(std::net::Ipv4Addr::new(
             (segs[6] >> 8) as u8,
             segs[6] as u8,
@@ -2160,8 +2175,24 @@ pub(crate) fn is_unspecified_ip(ip: IpAddr) -> bool {
     }
 }
 
+pub(crate) fn is_link_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80
+                || extract_mapped_ipv4(v6).is_some_and(|v4| v4.is_link_local())
+                || extract_siit_ipv4(v6).is_some_and(|v4| v4.is_link_local())
+        }
+    }
+}
+
 pub(crate) fn is_forbidden_remote_target_ip(ip: IpAddr) -> bool {
-    is_loopback_ip(ip) || is_unspecified_ip(ip)
+    is_loopback_ip(ip)
+        || is_unspecified_ip(ip)
+        || is_link_local_ip(ip)
+        || matches!(ip, IpAddr::V6(v6) if extract_siit_ipv4(v6).is_some_and(|v4| {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+        }))
 }
 
 pub(crate) fn validate_resolved_addrs_for_peer(
@@ -2177,22 +2208,26 @@ pub(crate) fn validate_resolved_addrs_for_peer(
         .find(|addr| is_forbidden_remote_target_ip(addr.ip()))
     {
         return Err(format!(
-            "Forbidden: remote LAN clients cannot connect to loopback or unspecified IP {} (resolved from {target_label})",
+            "Forbidden: remote LAN clients cannot connect to loopback, unspecified, or link-local IP {} (resolved from {target_label})",
             blocked.ip()
         ));
     }
     Ok(())
 }
 
-
 fn parse_ip_including_mapped_and_shorthand(host_clean: &str) -> Option<IpAddr> {
-    if let Ok(ip) = host_clean.parse::<IpAddr>() {
+    let candidate = if host_clean.contains(':') {
+        host_clean.split_once('%').map_or(host_clean, |(h, _)| h)
+    } else {
+        host_clean
+    };
+    if let Ok(ip) = candidate.parse::<IpAddr>() {
         return Some(ip);
     }
-    let bracketed = if host_clean.contains(':') && !host_clean.starts_with('[') {
-        format!("[{host_clean}]")
+    let bracketed = if candidate.contains(':') && !candidate.starts_with('[') {
+        format!("[{candidate}]")
     } else {
-        host_clean.to_string()
+        candidate.to_string()
     };
     let parsed = url::Url::parse(&format!("http://{bracketed}/")).ok()?;
     let h = parsed.host_str()?.trim_matches(['[', ']']);
@@ -2213,9 +2248,138 @@ pub(crate) fn is_loopback_or_unspecified_host(raw_host: &str) -> bool {
         return true;
     }
     if let Some(ip) = parse_ip_including_mapped_and_shorthand(clean) {
-        return is_loopback_ip(ip) || is_unspecified_ip(ip);
+        return is_forbidden_remote_target_ip(ip);
     }
     false
+}
+
+fn is_loopback_or_unspecified_proxy_literal(raw_host: &str) -> Option<bool> {
+    let (host_only, _) = parse_host_and_optional_port(raw_host);
+    let clean = host_only.trim_end_matches('.');
+    if clean.is_empty() {
+        return Some(true);
+    }
+    if clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean == "ip6-localhost"
+        || clean == "ip6-loopback"
+    {
+        return Some(true);
+    }
+    if let Some(ip) = parse_ip_including_mapped_and_shorthand(clean) {
+        return Some(is_forbidden_remote_target_ip(ip));
+    }
+    None
+}
+
+async fn check_upstream_proxy_locality_gate<F, Fut>(
+    proxy_cfg: &UpstreamProxyConfig,
+    unresolved_target: &str,
+    dns_timeout: Duration,
+    resolver: &F,
+) -> Result<(), String>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SocketAddr>, String>>,
+{
+    match is_loopback_or_unspecified_proxy_literal(&proxy_cfg.host) {
+        Some(true) => Err(format!(
+            "Forbidden: remote LAN clients cannot forward unresolved host '{unresolved_target}' through local loopback upstream proxy '{}:{}'",
+            proxy_cfg.host, proxy_cfg.port
+        )),
+        Some(false) => Ok(()),
+        None => {
+            let (proxy_host_clean, _) = parse_host_and_optional_port(&proxy_cfg.host);
+            let proxy_addrs = tokio::time::timeout(
+                dns_timeout,
+                resolver(proxy_host_clean.clone(), proxy_cfg.port),
+            )
+            .await
+            .map_err(|_| {
+                format!(
+                    "Forbidden: remote LAN clients cannot forward unresolved host '{unresolved_target}' when upstream proxy '{}:{}' locality check timed out",
+                    proxy_cfg.host, proxy_cfg.port
+                )
+            })?
+            .map_err(|err| {
+                format!(
+                    "Forbidden: remote LAN clients cannot forward unresolved host '{unresolved_target}' when upstream proxy '{}:{}' DNS lookup failed ({err})",
+                    proxy_cfg.host, proxy_cfg.port
+                )
+            })?;
+            if proxy_addrs.is_empty()
+                || proxy_addrs
+                    .iter()
+                    .any(|addr| is_forbidden_remote_target_ip(addr.ip()))
+            {
+                return Err(format!(
+                    "Forbidden: remote LAN clients cannot forward unresolved host '{unresolved_target}' through local loopback upstream proxy '{}:{}'",
+                    proxy_cfg.host, proxy_cfg.port
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+pub(crate) async fn validate_remote_target_for_upstream_proxy_with_resolver<F, Fut>(
+    proxy_cfg: &UpstreamProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    peer_is_remote: bool,
+    dns_timeout: Duration,
+    resolver: F,
+) -> Result<(), String>
+where
+    F: Fn(String, u16) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<SocketAddr>, String>>,
+{
+    if !peer_is_remote {
+        return Ok(());
+    }
+    let clean_target = target_host.trim().trim_matches(['[', ']']);
+    if is_loopback_or_unspecified_host(clean_target) {
+        return Err(format!(
+            "Forbidden: remote LAN clients cannot connect via upstream proxy to forbidden host '{target_host}'"
+        ));
+    }
+    if parse_ip_including_mapped_and_shorthand(clean_target).is_some() {
+        return Ok(());
+    }
+
+    match tokio::time::timeout(dns_timeout, resolver(clean_target.to_string(), target_port)).await {
+        Ok(Ok(addrs)) if !addrs.is_empty() => validate_resolved_addrs_for_peer(
+            &addrs,
+            true,
+            &format!("{clean_target}:{target_port}"),
+        ),
+        Ok(Ok(_)) | Ok(Err(_)) | Err(_) => {
+            check_upstream_proxy_locality_gate(proxy_cfg, clean_target, dns_timeout, &resolver)
+                .await
+        }
+    }
+}
+
+pub(crate) async fn validate_remote_target_for_upstream_proxy(
+    proxy_cfg: &UpstreamProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    peer_is_remote: bool,
+) -> Result<(), String> {
+    validate_remote_target_for_upstream_proxy_with_resolver(
+        proxy_cfg,
+        target_host,
+        target_port,
+        peer_is_remote,
+        UPSTREAM_PROXY_DNS_PRECHECK_TIMEOUT,
+        |host, port| async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|iter| iter.collect())
+                .map_err(|e| e.to_string())
+        },
+    )
+    .await
 }
 
 fn request_targets_loopback_or_unspecified(host_header: &str, full_url: &str) -> bool {

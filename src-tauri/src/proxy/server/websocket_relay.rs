@@ -482,6 +482,15 @@ async fn establish_ws_upstream_transport(
     let deadline = Instant::now() + connect_timeout;
 
     if let Some(proxy_cfg) = active_upstream_proxy {
+        super::validate_remote_target_for_upstream_proxy(
+            proxy_cfg,
+            connect_host,
+            connect_port,
+            peer_is_remote,
+        )
+        .await
+        .map_err(WsTransportError::Forbidden)?;
+
         let tunnel_res = connect_tunnel_via_upstream_with_tls(
             proxy_cfg,
             connect_host,
@@ -1794,6 +1803,37 @@ pub(super) fn is_ws_excluded_response_header(lower_name: &str) -> bool {
     )
 }
 
+const MAX_WS_TEXT_PREVIEW_CHARS: usize = 512;
+const MAX_WS_JSON_FRAME_CAPTURE_CHARS: usize = 64 * 1024;
+
+fn is_likely_json_ws_payload(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let mut rest = &trimmed[i..];
+    if let Some(after_slash) = rest.strip_prefix('/') {
+        let Some(comma_idx) = after_slash.find(',') else {
+            return false;
+        };
+        let ns = &after_slash[..comma_idx];
+        if ns.chars().any(char::is_whitespace) {
+            return false;
+        }
+        rest = &after_slash[comma_idx + 1..];
+    }
+    let rest_after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest_after_digits.starts_with('{') || rest_after_digits.starts_with('[')
+}
+
 pub(super) fn record_ws_frame(
     index: usize,
     direction: &str,
@@ -1801,7 +1841,14 @@ pub(super) fn record_ws_frame(
     injected: bool,
 ) -> WebSocketFrameRecord {
     let (opcode, preview) = match msg {
-        Message::Text(t) => ("text", t.chars().take(512).collect::<String>()),
+        Message::Text(t) => {
+            let limit = if is_likely_json_ws_payload(t) {
+                MAX_WS_JSON_FRAME_CAPTURE_CHARS
+            } else {
+                MAX_WS_TEXT_PREVIEW_CHARS
+            };
+            ("text", t.chars().take(limit).collect::<String>())
+        }
         Message::Binary(b) => (
             "binary",
             format!("<{} bytes: {}>", b.len(), hex::encode(&b[..b.len().min(24)])),
@@ -1863,6 +1910,32 @@ mod tests {
             local_res.is_ok(),
             "local loopback peer must connect cleanly"
         );
+    }
+
+    #[test]
+    fn sec04_record_ws_frame_preserves_full_json_payloads_beyond_512_chars() {
+        let secret_val = "ws-json-tail-secret-999";
+        let long_json = format!(
+            "{{\"padding\":\"{}\",\"apiKey\":\"{}\"}}",
+            "A".repeat(700),
+            secret_val
+        );
+        assert!(long_json.len() > 700);
+        let rec_json = record_ws_frame(1, "outbound", &Message::Text(long_json.clone().into()), false);
+        assert_eq!(rec_json.payload_preview, long_json);
+        assert!(rec_json.payload_preview.contains(secret_val));
+
+        let socketio_json = format!(
+            "42/chat,[\"auth\",{{\"padding\":\"{}\",\"token\":\"{}\"}}]",
+            "B".repeat(700),
+            secret_val
+        );
+        let rec_sio = record_ws_frame(2, "outbound", &Message::Text(socketio_json.clone().into()), false);
+        assert_eq!(rec_sio.payload_preview, socketio_json);
+
+        let plain_long = "Z".repeat(900);
+        let rec_plain = record_ws_frame(3, "inbound", &Message::Text(plain_long.into()), false);
+        assert_eq!(rec_plain.payload_preview.chars().count(), 512);
     }
 
     #[tokio::test]

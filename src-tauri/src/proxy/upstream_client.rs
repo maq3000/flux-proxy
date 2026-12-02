@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, HOST, PROXY_AUTHORIZATION};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION};
 use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
@@ -25,7 +25,10 @@ use tower_service::Service;
 
 use crate::models::{HeaderPair, UpstreamProxyProtocol};
 use crate::proxy::hosts::HostRemapRegistry;
-use crate::proxy::server::{is_loopback_or_unspecified_host, validate_resolved_addrs_for_peer};
+use crate::proxy::server::{
+    is_loopback_or_unspecified_host, validate_remote_target_for_upstream_proxy,
+    validate_resolved_addrs_for_peer,
+};
 use crate::proxy::upstream_proxy::{
     connect_http_proxy_direct_with_tls, connect_tunnel_via_upstream_with_tls,
     format_via_proxy_telemetry, proxy_authorization_header_value, UpstreamProxyManager,
@@ -33,6 +36,16 @@ use crate::proxy::upstream_proxy::{
 };
 
 const MAX_REDIRECT_HOPS: usize = 10;
+const MAX_REDIRECT_DRAIN_BYTES: usize = 64 * 1024;
+const REDIRECT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const CROSS_ORIGIN_STRIPPED_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "proxy-authorization",
+    "x-api-key",
+    "x-auth-token",
+    "x-amz-security-token",
+];
 
 static NEXT_UPSTREAM_CONN_ID: AtomicU64 = AtomicU64::new(1);
 static NATIVE_ROOT_STORE: OnceLock<Arc<rustls::RootCertStore>> = OnceLock::new();
@@ -407,8 +420,25 @@ impl InstrumentedConnector {
         connect_timeout_sec: Arc<AtomicU64>,
         peer_is_remote: bool,
     ) -> Result<Self, String> {
+        Self::new_with_roots(
+            default_root_store(),
+            host_remap,
+            upstream_proxy,
+            client_auth,
+            connect_timeout_sec,
+            peer_is_remote,
+        )
+    }
+
+    fn new_with_roots(
+        roots: Arc<rustls::RootCertStore>,
+        host_remap: Option<Arc<HostRemapRegistry>>,
+        upstream_proxy: Option<Arc<UpstreamProxyManager>>,
+        client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String)>,
+        connect_timeout_sec: Arc<AtomicU64>,
+        peer_is_remote: bool,
+    ) -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let roots = default_root_store();
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -550,8 +580,20 @@ impl Service<Uri> for InstrumentedConnector {
 
         Box::pin(async move {
             let connect_deadline = Instant::now() + connect_timeout;
-            let scheme = dst.scheme_str().unwrap_or("http");
-            let is_tls = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss");
+            let Some(scheme) = dst.scheme_str() else {
+                return Err(UpstreamConnectorError::new(format!(
+                    "Missing URI scheme in upstream request '{dst}': only 'http' and 'https' are allowed"
+                )));
+            };
+            let is_tls = if scheme.eq_ignore_ascii_case("https") {
+                true
+            } else if scheme.eq_ignore_ascii_case("http") {
+                false
+            } else {
+                return Err(UpstreamConnectorError::new(format!(
+                    "Unsupported URI scheme '{scheme}' in upstream request '{dst}': only 'http' and 'https' are allowed"
+                )));
+            };
             let orig_host = dst
                 .host()
                 .ok_or_else(|| UpstreamConnectorError::new(format!("Missing host in URI: {dst}")))?
@@ -617,6 +659,15 @@ impl Service<Uri> for InstrumentedConnector {
             });
 
             if let Some(proxy_cfg) = active_proxy {
+                validate_remote_target_for_upstream_proxy(
+                    &proxy_cfg,
+                    &connect_host,
+                    connect_port,
+                    peer_is_remote,
+                )
+                .await
+                .map_err(UpstreamConnectorError::forbidden)?;
+
                 let conn_id = NEXT_UPSTREAM_CONN_ID.fetch_add(1, Ordering::Relaxed);
                 if !is_tls {
                     let is_http_proxy = matches!(
@@ -1133,6 +1184,9 @@ pub struct UpstreamHttpClient {
     mtls_cn: Option<String>,
     host_remap: Option<Arc<HostRemapRegistry>>,
     upstream_proxy: Option<Arc<UpstreamProxyManager>>,
+    connect_timeout_sec: Arc<AtomicU64>,
+    #[cfg(test)]
+    custom_roots: Option<Arc<rustls::RootCertStore>>,
     peer_is_remote: bool,
 }
 
@@ -1144,12 +1198,51 @@ impl UpstreamHttpClient {
         connect_timeout_sec: Arc<AtomicU64>,
         peer_is_remote: bool,
     ) -> Result<Self, String> {
+        Self::build_with_roots(
+            None,
+            host_remap,
+            upstream_proxy,
+            client_auth,
+            connect_timeout_sec,
+            peer_is_remote,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build_with_test_roots(
+        roots: Arc<rustls::RootCertStore>,
+        host_remap: Option<Arc<HostRemapRegistry>>,
+        upstream_proxy: Option<Arc<UpstreamProxyManager>>,
+        client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String)>,
+        connect_timeout_sec: Arc<AtomicU64>,
+        peer_is_remote: bool,
+    ) -> Result<Self, String> {
+        Self::build_with_roots(
+            Some(roots),
+            host_remap,
+            upstream_proxy,
+            client_auth,
+            connect_timeout_sec,
+            peer_is_remote,
+        )
+    }
+
+    fn build_with_roots(
+        custom_roots: Option<Arc<rustls::RootCertStore>>,
+        host_remap: Option<Arc<HostRemapRegistry>>,
+        upstream_proxy: Option<Arc<UpstreamProxyManager>>,
+        client_auth: Option<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>, String)>,
+        connect_timeout_sec: Arc<AtomicU64>,
+        peer_is_remote: bool,
+    ) -> Result<Self, String> {
         let mtls_cn = client_auth.as_ref().map(|(_, _, cn)| cn.clone());
-        let connector = InstrumentedConnector::new(
+        let resolved_roots = custom_roots.clone().unwrap_or_else(default_root_store);
+        let connector = InstrumentedConnector::new_with_roots(
+            resolved_roots,
             host_remap.clone(),
             upstream_proxy.clone(),
             client_auth,
-            connect_timeout_sec,
+            Arc::clone(&connect_timeout_sec),
             peer_is_remote,
         )?;
         let pre_remapped_connector = connector.clone().with_skip_host_remap(true);
@@ -1176,6 +1269,9 @@ impl UpstreamHttpClient {
             mtls_cn,
             host_remap,
             upstream_proxy,
+            connect_timeout_sec,
+            #[cfg(test)]
+            custom_roots,
             peer_is_remote,
         })
     }
@@ -1204,6 +1300,21 @@ impl UpstreamHttpClient {
         let uri: Uri = url
             .parse()
             .map_err(|e| UpstreamClientError::InvalidRequest(format!("Invalid upstream URI '{url}': {e}")))?;
+        let Some(scheme_str) = uri.scheme_str() else {
+            return Err(UpstreamClientError::InvalidRequest(format!(
+                "Missing URI scheme in upstream URL '{url}': only 'http' and 'https' are allowed"
+            )));
+        };
+        if !scheme_str.eq_ignore_ascii_case("http") && !scheme_str.eq_ignore_ascii_case("https") {
+            return Err(UpstreamClientError::InvalidRequest(format!(
+                "Unsupported URI scheme '{scheme_str}' in upstream URL '{url}': only 'http' and 'https' are allowed"
+            )));
+        }
+        if uri.host().is_none_or(|h| h.trim().is_empty()) {
+            return Err(UpstreamClientError::InvalidRequest(format!(
+                "Missing host in upstream URL '{url}'"
+            )));
+        }
 
         let proxy_begin_request_instant = Instant::now();
         let proxy_begin_request_utc = Utc::now();
@@ -1473,7 +1584,8 @@ impl UpstreamHttpClient {
         }
     }
 
-    pub async fn send_following_redirects(
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_following_redirects_with_client_resolver<F>(
         &self,
         initial_method: Method,
         initial_url: &str,
@@ -1481,19 +1593,27 @@ impl UpstreamHttpClient {
         initial_host_override: Option<&str>,
         initial_body: Bytes,
         response_timeout: Option<Duration>,
-    ) -> Result<UpstreamExchange, UpstreamClientError> {
+        mut resolve_client_for_origin: F,
+    ) -> Result<UpstreamExchange, UpstreamClientError>
+    where
+        F: FnMut(&url::Url) -> Result<Arc<UpstreamHttpClient>, UpstreamClientError>,
+    {
+        validate_http_or_https_url(initial_url)?;
+
         let mut current_method = initial_method;
         let mut current_url = initial_url.to_string();
         let mut current_headers = initial_headers.to_vec();
         let mut current_host_override = initial_host_override.map(str::to_owned);
         let mut current_body = initial_body;
+        let mut active_client: Option<Arc<UpstreamHttpClient>> = None;
 
         let earliest_instant = Instant::now();
         let earliest_utc = Utc::now();
         let earliest_at = format_rfc3339_micros(earliest_utc);
 
         for hop in 0..=MAX_REDIRECT_HOPS {
-            let mut exchange = self
+            let hop_client = active_client.as_deref().unwrap_or(self);
+            let mut exchange = hop_client
                 .send_with_idempotent_retry(
                     current_method.clone(),
                     &current_url,
@@ -1531,34 +1651,33 @@ impl UpstreamHttpClient {
             }
 
             let raw_location = location.unwrap();
-            let base = url::Url::parse(&current_url).map_err(|e| {
-                UpstreamClientError::InvalidRequest(format!(
-                    "Invalid redirect base URL '{current_url}': {e}"
-                ))
-            })?;
+            let base = validate_http_or_https_url(&current_url)?;
             let next_parsed = base.join(&raw_location).map_err(|e| {
                 UpstreamClientError::InvalidRequest(format!(
                     "Invalid redirect Location '{raw_location}': {e}"
                 ))
             })?;
+            validate_parsed_http_or_https_url(&next_parsed, "redirect Location")?;
 
-            // Strip stale Host on authority change and sensitive headers on cross-origin redirect
-            let same_authority = base.host_str() == next_parsed.host_str()
+            // Drain a bounded tail of the 3xx response body so HTTP/1.1 keep-alive sockets return cleanly to the pool
+            drain_redirect_response_body(exchange.response.into_body()).await;
+
+            // Strip stale Host on authority change and sensitive credentials/mTLS client on cross-origin redirect
+            let same_authority = base
+                .host_str()
+                .zip(next_parsed.host_str())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
                 && base.port_or_known_default() == next_parsed.port_or_known_default();
             if !same_authority {
                 current_headers.retain(|h| !h.name.trim().eq_ignore_ascii_case(HOST.as_str()));
                 current_host_override = None;
             }
-            let same_origin = base.scheme() == next_parsed.scheme() && same_authority;
+            let same_origin =
+                base.scheme().eq_ignore_ascii_case(next_parsed.scheme()) && same_authority;
             if !same_origin {
-                current_headers.retain(|h| {
-                    !h.name.trim().eq_ignore_ascii_case(AUTHORIZATION.as_str())
-                        && !h.name.trim().eq_ignore_ascii_case(COOKIE.as_str())
-                        && !h.name
-                            .trim()
-                            .eq_ignore_ascii_case(PROXY_AUTHORIZATION.as_str())
-                });
+                current_headers.retain(|h| !is_sensitive_cross_origin_header(&h.name));
                 current_host_override = None;
+                active_client = Some(resolve_client_for_origin(&next_parsed)?);
             }
 
             if matches!(
@@ -1581,6 +1700,108 @@ impl UpstreamHttpClient {
             "Exceeded maximum redirect limit".to_string(),
         ))
     }
+
+    pub async fn send_following_redirects(
+        &self,
+        initial_method: Method,
+        initial_url: &str,
+        initial_headers: &[HeaderPair],
+        initial_host_override: Option<&str>,
+        initial_body: Bytes,
+        response_timeout: Option<Duration>,
+    ) -> Result<UpstreamExchange, UpstreamClientError> {
+        let mut fallback_plain_client: Option<Arc<UpstreamHttpClient>> = None;
+        #[cfg(test)]
+        let roots_override = self.custom_roots.clone();
+        #[cfg(not(test))]
+        let roots_override: Option<Arc<rustls::RootCertStore>> = None;
+
+        self.send_following_redirects_with_client_resolver(
+            initial_method,
+            initial_url,
+            initial_headers,
+            initial_host_override,
+            initial_body,
+            response_timeout,
+            move |_next_url| {
+                if self.mtls_cn.is_none() {
+                    return Ok(Arc::new(self.clone()));
+                }
+                if let Some(ref cached) = fallback_plain_client {
+                    return Ok(Arc::clone(cached));
+                }
+                let plain = UpstreamHttpClient::build_with_roots(
+                    roots_override.clone(),
+                    self.host_remap.clone(),
+                    self.upstream_proxy.clone(),
+                    None,
+                    Arc::clone(&self.connect_timeout_sec),
+                    self.peer_is_remote,
+                )
+                .map_err(UpstreamClientError::Connect)?;
+                let arc_plain = Arc::new(plain);
+                fallback_plain_client = Some(Arc::clone(&arc_plain));
+                Ok(arc_plain)
+            },
+        )
+        .await
+    }
+}
+
+fn is_sensitive_cross_origin_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    CROSS_ORIGIN_STRIPPED_HEADERS
+        .iter()
+        .any(|&h| trimmed.eq_ignore_ascii_case(h))
+}
+
+fn validate_parsed_http_or_https_url(
+    parsed: &url::Url,
+    context: &str,
+) -> Result<(), UpstreamClientError> {
+    let scheme = parsed.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UpstreamClientError::InvalidRequest(format!(
+            "Unsupported {context} URI scheme '{scheme}': only 'http' and 'https' are allowed"
+        )));
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err(UpstreamClientError::InvalidRequest(format!(
+            "Invalid {context} URL '{}': missing host",
+            parsed
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_or_https_url(raw_url: &str) -> Result<url::Url, UpstreamClientError> {
+    let parsed = url::Url::parse(raw_url).map_err(|e| {
+        UpstreamClientError::InvalidRequest(format!("Invalid upstream URL '{raw_url}': {e}"))
+    })?;
+    validate_parsed_http_or_https_url(&parsed, "upstream")?;
+    Ok(parsed)
+}
+
+async fn drain_redirect_response_body(mut body: Incoming) {
+    use http_body_util::BodyExt as _;
+
+    let _ = tokio::time::timeout(REDIRECT_DRAIN_TIMEOUT, async {
+        let mut drained = 0usize;
+        while let Some(frame_res) = body.frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if let Some(data) = frame.data_ref() {
+                        drained = drained.saturating_add(data.len());
+                        if drained >= MAX_REDIRECT_DRAIN_BYTES {
+                            break;
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
 }
 
 fn find_forbidden_connector_error(err: &(dyn std::error::Error + 'static)) -> Option<String> {
@@ -2383,6 +2604,399 @@ mod tests {
                 "http://b.chain-hop.invalid:8081/step1".to_string(),
                 Some("b.chain-hop.invalid:8081".to_string())
             )]
+        );
+    }
+
+    #[tokio::test]
+    async fn sec02_rejects_non_http_schemes_in_connector_send_request_and_redirect_location() {
+        let client = UpstreamHttpClient::build(
+            None,
+            None,
+            None,
+            Arc::new(AtomicU64::new(DEFAULT_CONNECT_TIMEOUT_SEC)),
+            false,
+        )
+        .unwrap();
+
+        for bad_url in [
+            "file:///etc/passwd",
+            "ftp://example.com/resource",
+            "gopher://127.0.0.1:70/",
+            "ws://127.0.0.1:8080/ws",
+            "wss://127.0.0.1:8443/ws",
+            "/relative/without-scheme",
+        ] {
+            let err = match client
+                .send_request(Method::GET, bad_url, &[], None, Bytes::new(), None)
+                .await
+            {
+                Ok(_) => panic!("send_request must reject non-http(s) URL: {bad_url}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, UpstreamClientError::InvalidRequest(_)),
+                "expected InvalidRequest for {bad_url}, got: {err:?}"
+            );
+        }
+
+        // Redirect Location to file:// must also be rejected cleanly
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(http::header::LOCATION, "file:///etc/passwd")
+                            .body(Full::new(Bytes::from_static(b"redirecting")))
+                            .unwrap(),
+                    )
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+
+        let redir_err = match client
+            .send_following_redirects(
+                Method::GET,
+                &format!("http://{addr}/start"),
+                &[],
+                None,
+                Bytes::new(),
+                Some(Duration::from_secs(3)),
+            )
+            .await
+        {
+            Ok(_) => panic!("redirect to file:///etc/passwd must be rejected"),
+            Err(e) => e,
+        };
+        assert!(matches!(redir_err, UpstreamClientError::InvalidRequest(_)));
+        assert!(redir_err.to_string().contains("Unsupported redirect Location URI scheme"));
+    }
+
+    #[tokio::test]
+    async fn sec02_cross_origin_redirect_strips_sensitive_headers_drains_3xx_and_isolates_mtls() {
+        use http_body_util::BodyExt;
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::sync::Mutex;
+
+        // 1. Same-origin 302 with non-empty 3xx body MUST drain body and reuse the keep-alive socket
+        let same_origin_accepts = Arc::new(AtomicUsize::new(0));
+        let same_origin_accepts_srv = Arc::clone(&same_origin_accepts);
+        let same_origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let same_origin_addr = same_origin_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = same_origin_listener.accept().await {
+                same_origin_accepts_srv.fetch_add(1, Ordering::Relaxed);
+                let io = TokioIo::new(stream);
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        if req.uri().path() == "/hop1" {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header(http::header::LOCATION, "/final")
+                                    .body(Full::new(Bytes::from(vec![b'R'; 4096])))
+                                    .unwrap(),
+                            )
+                        } else {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                                b"same-origin-final",
+                            ))))
+                        }
+                    });
+                    let _ = AutoConnBuilder::new(TokioExecutor::new())
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let plain_client = UpstreamHttpClient::build(
+            None,
+            None,
+            None,
+            Arc::new(AtomicU64::new(DEFAULT_CONNECT_TIMEOUT_SEC)),
+            false,
+        )
+        .unwrap();
+        let same_ex = plain_client
+            .send_following_redirects(
+                Method::GET,
+                &format!("http://{same_origin_addr}/hop1"),
+                &[HeaderPair::new("Authorization", "Bearer keep-same-origin")],
+                None,
+                Bytes::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_ex.response.status(), StatusCode::OK);
+        assert!(
+            same_ex.claimed.as_ref().is_some_and(|c| c.reused),
+            "draining 3xx body must allow HTTP/1.1 keep-alive socket reuse on hop 2"
+        );
+        assert_eq!(same_origin_accepts.load(Ordering::Relaxed), 1);
+        let _ = same_ex.response.into_body().collect().await;
+
+        // 2. Cross-origin redirect strips Authorization, Cookie, Proxy-Authorization, X-Api-Key, X-Auth-Token, X-Amz-Security-Token
+        let seen_b_headers: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_b_srv = Arc::clone(&seen_b_headers);
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener_b.accept().await {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen = Arc::clone(&seen_b_srv);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_ascii_lowercase(),
+                                    v.to_str().unwrap_or("").to_string(),
+                                )
+                            })
+                            .collect();
+                        *seen.lock().unwrap() = pairs;
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok-b"))))
+                    }
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((stream, _)) = listener_a.accept().await {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::TEMPORARY_REDIRECT)
+                            .header(http::header::LOCATION, format!("http://{addr_b}/target"))
+                            .body(Full::new(Bytes::from_static(b"moved")))
+                            .unwrap(),
+                    )
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            }
+        });
+
+        let sensitive_headers = vec![
+            HeaderPair::new("Authorization", "Bearer top-secret"),
+            HeaderPair::new("Cookie", "sid=supersecret"),
+            HeaderPair::new("Proxy-Authorization", "Basic dXNlcjpwYXNz"),
+            HeaderPair::new("x-api-key", "key-123"),
+            HeaderPair::new("X-AUTH-TOKEN", "auth-456"),
+            HeaderPair::new("X-Amz-Security-Token", "aws-sts-789"),
+            HeaderPair::new("X-Safe-Trace", "trace-id-001"),
+        ];
+        let cross_ex = plain_client
+            .send_following_redirects(
+                Method::POST,
+                &format!("http://{addr_a}/start"),
+                &sensitive_headers,
+                None,
+                Bytes::from_static(b"payload"),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_ex.response.status(), StatusCode::OK);
+        let b_hdrs = seen_b_headers.lock().unwrap().clone();
+        for stripped in [
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-api-key",
+            "x-auth-token",
+            "x-amz-security-token",
+        ] {
+            assert!(
+                !b_hdrs.iter().any(|(k, _)| k == stripped),
+                "sensitive header '{stripped}' must be stripped on cross-origin redirect"
+            );
+        }
+        assert!(b_hdrs
+            .iter()
+            .any(|(k, v)| k == "x-safe-trace" && v == "trace-id-001"));
+
+        // 3. Real TLS wire mTLS isolation across cross-origin redirect (origin-a with mTLS -> 302 -> origin-b without mTLS)
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+
+        let mut test_roots = rustls::RootCertStore::empty();
+        test_roots.add(ca_der.clone()).unwrap();
+        let test_roots = Arc::new(test_roots);
+
+        let srv_a_key = KeyPair::generate().unwrap();
+        let srv_a_cert = CertificateParams::new(vec!["origin-a.mtls.invalid".into()])
+            .unwrap()
+            .signed_by(&srv_a_key, &ca_cert, &ca_key)
+            .unwrap();
+        let srv_b_key = KeyPair::generate().unwrap();
+        let srv_b_cert = CertificateParams::new(vec!["origin-b.nomtls.invalid".into()])
+            .unwrap()
+            .signed_by(&srv_b_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        let client_key = KeyPair::generate().unwrap();
+        let client_cert = CertificateParams::new(vec!["client.mtls.invalid".into()])
+            .unwrap()
+            .signed_by(&client_key, &ca_cert, &ca_key)
+            .unwrap();
+        let client_cert_der = CertificateDer::from(client_cert.der().to_vec());
+        let client_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der()));
+
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::clone(&test_roots))
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+
+        let srv_a_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(Arc::clone(&verifier))
+                .with_single_cert(
+                    vec![CertificateDer::from(srv_a_cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_a_key.serialize_der())),
+                )
+                .unwrap(),
+        );
+        let srv_b_cfg = Arc::new(
+            rustls::ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    vec![CertificateDer::from(srv_b_cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(srv_b_key.serialize_der())),
+                )
+                .unwrap(),
+        );
+
+        let origin_a_saw_cert = Arc::new(Mutex::new(None::<bool>));
+        let origin_b_saw_cert = Arc::new(Mutex::new(None::<bool>));
+
+        let tls_listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr_b = tls_listener_b.local_addr().unwrap();
+        let b_saw_srv = Arc::clone(&origin_b_saw_cert);
+        tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(srv_b_cfg);
+            if let Ok((tcp, _)) = tls_listener_b.accept().await {
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let has_peer_cert = tls.get_ref().1.peer_certificates().is_some();
+                *b_saw_srv.lock().unwrap() = Some(has_peer_cert);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"tls-b-ok"))))
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            }
+        });
+
+        let tls_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tls_addr_a = tls_listener_a.local_addr().unwrap();
+        let a_saw_srv = Arc::clone(&origin_a_saw_cert);
+        tokio::spawn(async move {
+            let acceptor = tokio_rustls::TlsAcceptor::from(srv_a_cfg);
+            if let Ok((tcp, _)) = tls_listener_a.accept().await {
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let has_peer_cert = tls.get_ref().1.peer_certificates().is_some();
+                *a_saw_srv.lock().unwrap() = Some(has_peer_cert);
+                let svc = service_fn(|_req: Request<Incoming>| async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::FOUND)
+                            .header(
+                                http::header::LOCATION,
+                                "https://origin-b.nomtls.invalid/landing",
+                            )
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                });
+                let _ = AutoConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            }
+        });
+
+        let host_remap = Arc::new(HostRemapRegistry::new());
+        host_remap
+            .set_rules(vec![
+                crate::models::HostRemapRule {
+                    id: "tls-a".into(),
+                    enabled: true,
+                    source_pattern: "origin-a.mtls.invalid".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: Some(tls_addr_a.port()),
+                    preserve_host_header: true,
+                    comment: String::new(),
+                },
+                crate::models::HostRemapRule {
+                    id: "tls-b".into(),
+                    enabled: true,
+                    source_pattern: "origin-b.nomtls.invalid".into(),
+                    target_host: "127.0.0.1".into(),
+                    target_port: Some(tls_addr_b.port()),
+                    preserve_host_header: true,
+                    comment: String::new(),
+                },
+            ])
+            .unwrap();
+
+        let mtls_client = UpstreamHttpClient::build_with_test_roots(
+            test_roots,
+            Some(host_remap),
+            None,
+            Some((vec![client_cert_der], client_key_der, "client-a-cn".into())),
+            Arc::new(AtomicU64::new(DEFAULT_CONNECT_TIMEOUT_SEC)),
+            false,
+        )
+        .unwrap();
+
+        let tls_ex = mtls_client
+            .send_following_redirects(
+                Method::GET,
+                "https://origin-a.mtls.invalid/auth",
+                &[],
+                None,
+                Bytes::new(),
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tls_ex.response.status(), StatusCode::OK);
+        assert_eq!(
+            tls_ex.conn_meta.as_ref().and_then(|m| m.mtls_cn.as_deref()),
+            None,
+            "final conn_meta after cross-origin redirect must not retain origin-a mTLS CN"
+        );
+        assert_eq!(*origin_a_saw_cert.lock().unwrap(), Some(true));
+        assert_eq!(
+            *origin_b_saw_cert.lock().unwrap(),
+            Some(false),
+            "origin-b MUST NOT receive origin-a's client mTLS certificate after 302 redirect"
         );
     }
 }

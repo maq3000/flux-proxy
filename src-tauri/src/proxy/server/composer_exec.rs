@@ -103,6 +103,23 @@ use super::pipeline_stages::{
     UpstreamTransferStatsInput,
 };
 
+fn validate_composer_url(raw_url: &str) -> Result<url::Url, ProxyError> {
+    let parsed = url::Url::parse(raw_url)
+        .map_err(|e| ProxyError::Custom(format!("Invalid URL '{raw_url}': {e}")))?;
+    let scheme = parsed.scheme();
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(ProxyError::Custom(format!(
+            "Unsupported Composer URI scheme '{scheme}': only 'http' and 'https' are allowed"
+        )));
+    }
+    if parsed.host_str().is_none_or(|h| h.trim().is_empty()) {
+        return Err(ProxyError::Custom(format!(
+            "Invalid Composer URL '{raw_url}': missing host"
+        )));
+    }
+    Ok(parsed)
+}
+
 impl ProxyEngineController {
     /// Executes a request crafted in the Composer tab and records it into the Traffic Viewer.
     pub async fn execute_composed(&self, composed: ComposedRequest) -> Result<SessionDetail, ProxyError> {
@@ -161,9 +178,8 @@ impl ProxyEngineController {
         let mut total_script_hook_ms = 0.0_f64;
         let mut autoresponder_delay_ms = 0.0_f64;
 
-        let parsed_initial = url::Url::parse(&full_url)
-            .map_err(|e| ProxyError::Custom(format!("Invalid URL '{full_url}': {e}")))?;
-        let mut scheme = parsed_initial.scheme().to_string();
+        let parsed_initial = validate_composer_url(&full_url)?;
+        let mut scheme = parsed_initial.scheme().to_ascii_lowercase();
         let mut host = parsed_initial.host_str().unwrap_or("unknown").to_string();
         let mut path = match parsed_initial.query() {
             Some(q) => format!("{}?{}", parsed_initial.path(), q),
@@ -446,8 +462,8 @@ impl ProxyEngineController {
             }
         }
 
-        let parsed_url = url::Url::parse(&full_url)
-            .map_err(|e| ProxyError::Custom(format!("Invalid URL '{full_url}': {e}")))?;
+        let parsed_url = validate_composer_url(&full_url)?;
+        scheme = parsed_url.scheme().to_ascii_lowercase();
         let method = http::Method::from_bytes(method_str.as_bytes())
             .map_err(|e| ProxyError::Custom(format!("Invalid HTTP method: {e}")))?;
 
@@ -804,13 +820,36 @@ impl ProxyEngineController {
         let send_fut = async {
             if composed.follow_redirects {
                 client
-                    .send_following_redirects(
+                    .send_following_redirects_with_client_resolver(
                         method,
                         &upstream_target.upstream_url,
                         &outbound_headers,
                         upstream_target.host_header_override.as_deref(),
                         req_body_bytes,
                         req_timeout,
+                        |next_url| {
+                            if next_url.scheme().eq_ignore_ascii_case("https") {
+                                let next_host = next_url.host_str().unwrap_or("");
+                                match self.context.client_certs.get_or_build_upstream_client(
+                                    next_host,
+                                    Some(self.context.host_remap.clone()),
+                                    Some(self.context.upstream_proxy.clone()),
+                                    Arc::clone(&self.context.connect_timeout_sec),
+                                ) {
+                                    Ok(Some((mtls_client, _))) => Ok(mtls_client),
+                                    Ok(None) => Ok(self.context.upstream_http_client()),
+                                    Err(err) => Err(
+                                        crate::proxy::upstream_client::UpstreamClientError::Connect(
+                                            format!(
+                                                "Client certificate (mTLS) error for '{next_host}': {err}"
+                                            ),
+                                        ),
+                                    ),
+                                }
+                            } else {
+                                Ok(self.context.upstream_http_client())
+                            }
+                        },
                     )
                     .await
             } else {
@@ -899,7 +938,7 @@ impl ProxyEngineController {
         if !exchange.final_url.is_empty() && exchange.final_url != full_url {
             full_url = exchange.final_url.clone();
             if let Ok(parsed_final) = url::Url::parse(&full_url) {
-                scheme = parsed_final.scheme().to_string();
+                scheme = parsed_final.scheme().to_ascii_lowercase();
                 if let Some(final_host) = parsed_final.host_str() {
                     host = final_host.to_string();
                 }
@@ -911,6 +950,9 @@ impl ProxyEngineController {
         }
 
         let conn_meta = exchange.conn_meta.clone();
+        let final_mtls_cn = conn_meta
+            .as_ref()
+            .and_then(|m| if m.is_tls { m.mtls_cn.clone() } else { None });
         let claimed = exchange.claimed.clone();
         let proxy_begin_request_at = exchange.proxy_begin_request_at.clone();
         let server_got_request_at = exchange.server_got_request_at.clone();
@@ -1261,7 +1303,7 @@ impl ProxyEngineController {
             server_http_ver,
             conn_meta: conn_meta.as_deref(),
             claimed: claimed.as_ref(),
-            mtls_cn: mtls_cn.clone(),
+            mtls_cn: final_mtls_cn.clone(),
             request_remapped_to: upstream_target.remapped_to.clone(),
         });
 
@@ -1321,7 +1363,7 @@ impl ProxyEngineController {
             response_body_text: resp_txt,
             tls_version: if is_tls {
                 let tls_label = server_tls_ver.unwrap_or("TLS");
-                Some(match &mtls_cn {
+                Some(match &final_mtls_cn {
                     Some(cn) => format!("{tls_label} (Composer · mTLS: {cn})"),
                     None => format!("{tls_label} (Composer)"),
                 })

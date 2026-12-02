@@ -3688,7 +3688,12 @@ export class BrowserPreviewEngine {
       payloadPreview = `<${bytes.length} bytes: ${hexHead}>`;
     } else {
       byteLength = new TextEncoder().encode(payload).length;
-      payloadPreview = Array.from(payload).slice(0, 512).join("");
+      const trimmedPayload = payload.trimStart();
+      const limit =
+        trimmedPayload.startsWith("{") || trimmedPayload.startsWith("[")
+          ? 64 * 1024
+          : 512;
+      payloadPreview = Array.from(payload).slice(0, limit).join("");
     }
 
     const prevFrames = detail.websocketFrames ?? [];

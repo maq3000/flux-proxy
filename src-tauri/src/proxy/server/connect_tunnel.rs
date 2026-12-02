@@ -228,6 +228,36 @@ pub(super) async fn handle_outer_proxy_request(
                 Option<String>,
                 Option<(String, String)>,
             ) = if let Some(proxy_cfg) = active_upstream_proxy {
+                if let Err(err_msg) = super::validate_remote_target_for_upstream_proxy(
+                    &proxy_cfg,
+                    &connect_host,
+                    connect_port,
+                    is_remote_peer,
+                )
+                .await
+                {
+                    return super::record_and_return_error_with_opts_and_code(
+                        &ctx,
+                        session_id,
+                        "https",
+                        "CONNECT",
+                        &host,
+                        &tunnel_path,
+                        &target_url,
+                        connect_headers,
+                        Bytes::new(),
+                        start,
+                        timestamp,
+                        client_addr,
+                        client_proc.as_ref(),
+                        true,
+                        false,
+                        StatusCode::FORBIDDEN,
+                        remapped_to,
+                        err_msg,
+                        Some(FLUXPROXY_ERR_FORBIDDEN_REMOTE_TARGET),
+                    );
+                }
                 let tunnel_res = match connect_tunnel_via_upstream_with_tls(
                     &proxy_cfg,
                     &connect_host,
