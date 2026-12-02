@@ -32,6 +32,7 @@ import {
 } from "../lib/monacoLimits";
 import {
   buildSessionDiffBundle,
+  sanitizeMarkedColor,
   type DiffNormalizationOptions,
 } from "../lib/sessionDiff";
 import { proxyBridge } from "../lib/tauriBridge";
@@ -43,6 +44,15 @@ import type {
 import { HexViewer } from "./HexViewer";
 import { MonacoSizeGuardNotice } from "./MonacoSizeGuardNotice";
 import { SectionHeader } from "./ui/SectionHeader";
+import { VirtualizedSessionSelector } from "./VirtualizedSessionSelector";
+
+export interface SessionDiffViewState {
+  activeTab: DiffTabId;
+  sortKeysAndHeaders: boolean;
+  ignoreVolatileHeaders: boolean;
+  sideBySide: boolean;
+  wordWrap: "on" | "off";
+}
 
 const DIFF_TABS: { id: DiffTabId; label: string; hint: string }[] = [
   {
@@ -79,6 +89,8 @@ interface SessionDiffViewProps {
   resolvedTheme: "dark" | "light";
   defaultSideBySide?: boolean;
   showSectionHeader?: boolean;
+  viewState?: SessionDiffViewState;
+  onViewStateChange?: (patch: Partial<SessionDiffViewState>) => void;
   onBackToTraffic?: () => void;
   onSelectPair?: (leftId: number, rightId: number) => void;
   onSwapPair: () => void;
@@ -97,6 +109,8 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
   resolvedTheme,
   defaultSideBySide = true,
   showSectionHeader = false,
+  viewState,
+  onViewStateChange,
   onBackToTraffic,
   onSelectPair,
   onSwapPair,
@@ -112,14 +126,60 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
   const modModelPath = MONACO_MODEL_PATHS.diffModified;
 
   const diffEditorRef = useRef<MonacoDiffEditor | null>(null);
-  const [activeTab, setActiveTab] = useState<DiffTabId>("full");
-  const [sortKeysAndHeaders, setSortKeysAndHeaders] = useState(true);
-  const [ignoreVolatileHeaders, setIgnoreVolatileHeaders] = useState(true);
-  const [sideBySide, setSideBySide] = useState(defaultSideBySide);
-  const [wordWrap, setWordWrap] = useState<"on" | "off">("on");
+  const [localActiveTab, setLocalActiveTab] = useState<DiffTabId>("full");
+  const [localSortKeysAndHeaders, setLocalSortKeysAndHeaders] = useState(true);
+  const [localIgnoreVolatileHeaders, setLocalIgnoreVolatileHeaders] =
+    useState(true);
+  const [localSideBySide, setLocalSideBySide] = useState(defaultSideBySide);
+  const [localWordWrap, setLocalWordWrap] = useState<"on" | "off">("on");
   const [diffHunkCount, setDiffHunkCount] = useState<number>(0);
   const [copiedSide, setCopiedSide] = useState<"left" | "right" | null>(null);
   const [hexFallbackSide, setHexFallbackSide] = useState<"left" | "right" | null>(null);
+
+  const activeTab = viewState?.activeTab ?? localActiveTab;
+  const sortKeysAndHeaders =
+    viewState?.sortKeysAndHeaders ?? localSortKeysAndHeaders;
+  const ignoreVolatileHeaders =
+    viewState?.ignoreVolatileHeaders ?? localIgnoreVolatileHeaders;
+  const sideBySide = viewState?.sideBySide ?? localSideBySide;
+  const wordWrap = viewState?.wordWrap ?? localWordWrap;
+
+  const setActiveTab = (next: DiffTabId) => {
+    if (onViewStateChange) {
+      onViewStateChange({ activeTab: next });
+    } else {
+      setLocalActiveTab(next);
+    }
+  };
+  const toggleSortKeysAndHeaders = () => {
+    if (onViewStateChange) {
+      onViewStateChange({ sortKeysAndHeaders: !sortKeysAndHeaders });
+    } else {
+      setLocalSortKeysAndHeaders((v) => !v);
+    }
+  };
+  const toggleIgnoreVolatileHeaders = () => {
+    if (onViewStateChange) {
+      onViewStateChange({ ignoreVolatileHeaders: !ignoreVolatileHeaders });
+    } else {
+      setLocalIgnoreVolatileHeaders((v) => !v);
+    }
+  };
+  const toggleSideBySide = () => {
+    if (onViewStateChange) {
+      onViewStateChange({ sideBySide: !sideBySide });
+    } else {
+      setLocalSideBySide((v) => !v);
+    }
+  };
+  const toggleWordWrap = () => {
+    const next = wordWrap === "on" ? "off" : "on";
+    if (onViewStateChange) {
+      onViewStateChange({ wordWrap: next });
+    } else {
+      setLocalWordWrap(next);
+    }
+  };
 
   const monacoTheme = getMonacoThemeName(resolvedTheme);
 
@@ -242,11 +302,10 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
           ),
         onCopyLeft: () => void handleCopyContent("left"),
         onCopyRight: () => void handleCopyContent("right"),
-        onToggleSortKeys: () => setSortKeysAndHeaders((v) => !v),
-        onToggleIgnoreNoise: () => setIgnoreVolatileHeaders((v) => !v),
-        onToggleSideBySide: () => setSideBySide((v) => !v),
-        onToggleWordWrap: () =>
-          setWordWrap((w) => (w === "on" ? "off" : "on")),
+        onToggleSortKeys: toggleSortKeysAndHeaders,
+        onToggleIgnoreNoise: toggleIgnoreVolatileHeaders,
+        onToggleSideBySide: toggleSideBySide,
+        onToggleWordWrap: toggleWordWrap,
       }),
       { ariaLabel: "Session Diff Header Context Menu" }
     );
@@ -434,7 +493,7 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setSortKeysAndHeaders((v) => !v)}
+            onClick={toggleSortKeysAndHeaders}
             aria-pressed={sortKeysAndHeaders}
             title="Сортировать ключи JSON, куки и HTTP-заголовки по алфавиту для чистого структурного сравнения"
             className={`inline-flex h-6 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition-colors ${
@@ -449,7 +508,7 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setIgnoreVolatileHeaders((v) => !v)}
+            onClick={toggleIgnoreVolatileHeaders}
             aria-pressed={ignoreVolatileHeaders}
             title="Скрывать шумовые заголовки (Date, X-Request-Id, Age, ETag, Content-Length)"
             className={`inline-flex h-6 items-center gap-1 rounded border px-1.5 text-[10px] font-medium transition-colors ${
@@ -464,7 +523,7 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setSideBySide((v) => !v)}
+            onClick={toggleSideBySide}
             aria-pressed={sideBySide}
             title={
               sideBySide
@@ -489,7 +548,7 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
 
           <button
             type="button"
-            onClick={() => setWordWrap((w) => (w === "on" ? "off" : "on"))}
+            onClick={toggleWordWrap}
             aria-pressed={wordWrap === "on"}
             title="Перенос длинных строк (Word Wrap)"
             className={`inline-flex h-6 items-center rounded border px-1.5 text-[10px] transition-colors ${
@@ -672,12 +731,14 @@ const SessionEndpointPill: React.FC<{
         ? "bg-amber-500/20 text-amber-300"
         : "bg-emerald-500/15 text-emerald-400";
 
+  const validMarkedColor = sanitizeMarkedColor(summary.markedColor);
+
   return (
     <div className="flex min-w-0 max-w-full items-center gap-1.5 rounded-md border border-hairline bg-canvas px-2 py-1 font-mono text-[11px]">
       <span
         style={
-          summary.markedColor
-            ? { boxShadow: `0 0 0 2px ${summary.markedColor}` }
+          validMarkedColor
+            ? { boxShadow: `0 0 0 2px ${validMarkedColor}` }
             : undefined
         }
         className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[10px] font-bold ${badgeClass}`}
@@ -686,20 +747,13 @@ const SessionEndpointPill: React.FC<{
       </span>
 
       {sessions && sessions.length > 0 && onSelectId ? (
-        <select
-          value={summary.id}
-          onChange={(e) => onSelectId(Number(e.target.value))}
-          aria-label={`Выбрать сессию ${badge} для сравнения`}
-          className="max-w-[240px] truncate bg-transparent text-[11px] text-fg focus:outline-none"
-        >
-          {sessions.map((s) => (
-            <option key={s.id} value={s.id} className="bg-surface text-fg">
-              #{s.id} [{s.status}] {s.method} {s.host}
-              {s.path.slice(0, 36)}
-              {s.comment ? ` — 💬 ${s.comment}` : ""}
-            </option>
-          ))}
-        </select>
+        <VirtualizedSessionSelector
+          badge={badge}
+          selectedSummary={summary}
+          sessions={sessions}
+          onSelectId={onSelectId}
+          ariaLabel={`Выбрать сессию ${badge} для сравнения`}
+        />
       ) : (
         <span
           className="max-w-[180px] truncate text-fg"

@@ -5,6 +5,7 @@ import {
   DEFAULT_PYTHON_SCRIPT_CODE,
   PREVIEW_CLEAR_DB_ON_EXIT_STORAGE_KEY,
 } from "../lib/appDefaults";
+import { warmSessionTimestampCache } from "../lib/requestStatistics";
 import { DEFAULT_BREAKPOINT_CONFIG } from "../types/proxy";
 import {
   DEFAULT_SESSION_RETENTION_LIMIT,
@@ -545,6 +546,9 @@ export const useProxyStore = create<ProxyStoreState>((set) => ({
       if (nextSessions === state.sessions) {
         return state;
       }
+      for (let i = 0; i < nextSessions.length; i += 1) {
+        warmSessionTimestampCache(nextSessions[i]);
+      }
       return {
         sessions: nextSessions,
         sessionIndexById: buildSessionIndexById(nextSessions),
@@ -570,6 +574,7 @@ export const useProxyStore = create<ProxyStoreState>((set) => ({
 
       for (let i = 0; i < incoming.length; i += 1) {
         const item = incoming[i];
+        warmSessionTimestampCache(item);
         const nextMarked = Boolean(item.markedColor || item.comment);
         const existingIdx = clonedIndex
           ? clonedIndex.get(item.id)

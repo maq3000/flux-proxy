@@ -185,26 +185,46 @@ let cachedSnapshotKey: {
 } | null = null;
 let cachedSnapshotResult: FilteredSessionsResult | null = null;
 
-export function getFilteredSessionsResultSnapshot(): FilteredSessionsResult {
-  const sessions = useProxyStore.getState().sessions;
-  const f = useFilterStore.getState();
-
+export function getFilteredSessionsCached(
+  sessions: SessionSummary[],
+  inputs: TrafficFilterInputs
+): FilteredSessionsResult {
   if (
     cachedSnapshotKey &&
     cachedSnapshotResult &&
     cachedSnapshotKey.sessions === sessions &&
-    cachedSnapshotKey.filterQuery === f.filterQuery &&
-    cachedSnapshotKey.useRegex === f.useRegex &&
-    cachedSnapshotKey.quickCategory === f.quickCategory &&
-    cachedSnapshotKey.matrixEnabled === f.matrixEnabled &&
-    cachedSnapshotKey.filterRules === f.filterRules &&
-    cachedSnapshotKey.thresholds === f.thresholds &&
-    cachedSnapshotKey.hostListFilter === f.hostListFilter
+    cachedSnapshotKey.filterQuery === inputs.filterQuery &&
+    cachedSnapshotKey.useRegex === inputs.useRegex &&
+    cachedSnapshotKey.quickCategory === inputs.quickCategory &&
+    cachedSnapshotKey.matrixEnabled === inputs.matrixEnabled &&
+    cachedSnapshotKey.filterRules === inputs.filterRules &&
+    cachedSnapshotKey.thresholds === inputs.thresholds &&
+    cachedSnapshotKey.hostListFilter === inputs.hostListFilter
   ) {
     return cachedSnapshotResult;
   }
 
-  const nextResult = computeFilteredSessions(sessions, {
+  const nextResult = computeFilteredSessions(sessions, inputs);
+
+  cachedSnapshotKey = {
+    sessions,
+    filterQuery: inputs.filterQuery,
+    useRegex: inputs.useRegex,
+    quickCategory: inputs.quickCategory,
+    matrixEnabled: inputs.matrixEnabled,
+    filterRules: inputs.filterRules,
+    thresholds: inputs.thresholds,
+    hostListFilter: inputs.hostListFilter,
+  };
+  cachedSnapshotResult = nextResult;
+  return nextResult;
+}
+
+export function getFilteredSessionsResultSnapshot(): FilteredSessionsResult {
+  const sessions = useProxyStore.getState().sessions;
+  const f = useFilterStore.getState();
+
+  return getFilteredSessionsCached(sessions, {
     filterQuery: f.filterQuery,
     useRegex: f.useRegex,
     quickCategory: f.quickCategory,
@@ -213,19 +233,11 @@ export function getFilteredSessionsResultSnapshot(): FilteredSessionsResult {
     thresholds: f.thresholds,
     hostListFilter: f.hostListFilter,
   });
+}
 
-  cachedSnapshotKey = {
-    sessions,
-    filterQuery: f.filterQuery,
-    useRegex: f.useRegex,
-    quickCategory: f.quickCategory,
-    matrixEnabled: f.matrixEnabled,
-    filterRules: f.filterRules,
-    thresholds: f.thresholds,
-    hostListFilter: f.hostListFilter,
-  };
-  cachedSnapshotResult = nextResult;
-  return nextResult;
+export function resetFilteredSessionsCache(): void {
+  cachedSnapshotKey = null;
+  cachedSnapshotResult = null;
 }
 
 export function getFilteredSessionsSnapshot(): SessionSummary[] {

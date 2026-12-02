@@ -79,6 +79,29 @@ export const QUICK_COMMENT_SUGGESTIONS: string[] = [
 ];
 
 /**
+ * Strictly validates `markedColor` against `#RGB` / `#RRGGBB` hex colors (which also
+ * covers every preset in `SESSION_MARK_PALETTE`), returning normalized lowercase hex
+ * or `null` to block CSS injection in inline `style.boxShadow` / `backgroundColor`.
+ */
+const STRICT_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const VALID_MARK_PALETTE_HEX = new Set(
+  SESSION_MARK_PALETTE.map((preset) => preset.color.toLowerCase())
+);
+
+export function sanitizeMarkedColor(color?: string | null): string | null {
+  if (typeof color !== "string") return null;
+  const trimmed = color.trim();
+  if (!STRICT_HEX_COLOR_RE.test(trimmed)) {
+    return null;
+  }
+  const normalized = trimmed.toLowerCase();
+  if (VALID_MARK_PALETTE_HEX.has(normalized)) {
+    return normalized;
+  }
+  return normalized;
+}
+
+/**
  * Safely converts `#RGB` or `#RRGGBB` into `rgba(r, g, b, alpha)` for custom row fills
  * that remain legible across both Dark and Light themes.
  */

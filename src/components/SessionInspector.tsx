@@ -59,7 +59,7 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
   "image/bmp",
   "image/x-icon",
 ]);
-import { hexToRgba } from "../lib/sessionDiff";
+import { hexToRgba, sanitizeMarkedColor } from "../lib/sessionDiff";
 import { getMonacoThemeName } from "../lib/monaco";
 import {
   estimateBase64ByteLength,
@@ -991,6 +991,8 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
     );
   };
 
+  const validMarkedColor = sanitizeMarkedColor(summary.markedColor);
+
   return (
     <div
       ref={resolvedContainerRef}
@@ -1067,7 +1069,7 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
               onClick={() => onAnnotateSession(summary.id)}
               title="Добавить комментарий или цветовую заливку строки (клавиша M)"
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors ${
-                summary.comment || summary.markedColor
+                summary.comment || validMarkedColor
                   ? "border-status4xx-fg/40 bg-status4xx-bg text-status4xx-fg"
                   : "border-hairline bg-surface text-muted hover:border-strong hover:text-fg"
               }`}
@@ -1270,26 +1272,26 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
       </div>
 
       {/* User Annotation Bar (Comment / Custom Row Color) */}
-      {(summary.comment || summary.markedColor) && (
+      {(summary.comment || validMarkedColor) && (
         <div
           style={
-            summary.markedColor
+            validMarkedColor
               ? {
                   backgroundColor:
-                    hexToRgba(summary.markedColor, 0.14) ?? undefined,
-                  boxShadow: `inset 3px 0 0 0 ${summary.markedColor}`,
+                    hexToRgba(validMarkedColor, 0.14) ?? undefined,
+                  boxShadow: `inset 3px 0 0 0 ${validMarkedColor}`,
                 }
               : undefined
           }
           className={`flex shrink-0 items-center justify-between gap-2 border-b border-hairline px-3 py-1.5 text-xs ${
-            summary.markedColor ? "" : "bg-status4xx-bg"
+            validMarkedColor ? "" : "bg-status4xx-bg"
           }`}
         >
           <div className="flex min-w-0 items-center gap-2">
-            {summary.markedColor ? (
+            {validMarkedColor ? (
               <span
                 aria-hidden="true"
-                style={{ backgroundColor: summary.markedColor }}
+                style={{ backgroundColor: validMarkedColor }}
                 className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-white/25"
               />
             ) : (
@@ -1297,7 +1299,7 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
             )}
             <span className="truncate font-medium text-fg select-text">
               {summary.comment ||
-                `Строка помечена цветом (${summary.markedColor})`}
+                `Строка помечена цветом (${validMarkedColor})`}
             </span>
           </div>
 

@@ -1,4 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("./monaco", () => ({
+  FLUX_MONACO_THEME: "fluxproxy-active",
+  getMonacoThemeName: () => "fluxproxy-active",
+  syncMonacoTheme: vi.fn(),
+}));
+
 import {
   aggregateSessionsStatistics,
   buildFiddlerTimestampRows,
@@ -13,9 +20,11 @@ import {
   formatStatisticsMarkdown,
   formatTimeCellTooltip,
   formatTrafficStatisticsMarkdown,
+  getCachedSessionTimestampMs,
   normalizeTimingPhases,
   parseSessionTimestampMs,
 } from "./requestStatistics";
+import { useProxyStore } from "../stores/proxyStore";
 import type { SessionDetail, SessionSummary } from "../types/proxy";
 
 function makeSampleDetail(overrides?: {
@@ -426,5 +435,64 @@ describe("requestStatistics", () => {
     expect(report).toContain("## Breakdown by Host (2 unique)");
     expect(report).toContain("## Top 5 Slowest URLs");
     expect(report).toContain("## Top 5 Heaviest URLs");
+  });
+
+  it("warms numeric timestamp cache in useProxyStore and avoids re-calling Date.parse across Waterfall/Stats passes [PERF-03]", () => {
+    useProxyStore.getState().setSessions([]);
+    const dateParseSpy = vi.spyOn(Date, "parse");
+    try {
+      const baseMs = 1_764_000_000_000;
+      const batch1: SessionSummary[] = Array.from({ length: 50 }, (_, i) => ({
+        ...makeSampleDetail().summary,
+        id: i + 1,
+        timestamp: new Date(baseMs + i * 10).toISOString(),
+      }));
+
+      // Ingestion into proxyStore warms WeakMap cache once per session
+      useProxyStore.getState().mergeSessionBatch(batch1, 10_000);
+      expect(dateParseSpy).toHaveBeenCalledTimes(50);
+
+      dateParseSpy.mockClear();
+
+      // Subsequent timeline & statistics computations reuse cached timestamps with 0 Date.parse calls
+      const timeline1 = buildWaterfallTimelineData(
+        useProxyStore.getState().sessions
+      );
+      const agg1 = aggregateSessionsStatistics(
+        useProxyStore.getState().sessions
+      );
+      expect(timeline1.rows).toHaveLength(50);
+      expect(agg1.requestCount).toBe(50);
+      expect(dateParseSpy).not.toHaveBeenCalled();
+
+      // Appending 10 more sessions only parses the 10 new arrivals
+      const batch2: SessionSummary[] = Array.from({ length: 10 }, (_, i) => ({
+        ...makeSampleDetail().summary,
+        id: 100 + i,
+        timestamp: new Date(baseMs + 1000 + i * 10).toISOString(),
+      }));
+      useProxyStore.getState().mergeSessionBatch(batch2, 10_000);
+      expect(dateParseSpy).toHaveBeenCalledTimes(10);
+
+      dateParseSpy.mockClear();
+      const timeline2 = buildWaterfallTimelineData(
+        useProxyStore.getState().sessions
+      );
+      expect(timeline2.rows).toHaveLength(60);
+      expect(dateParseSpy).not.toHaveBeenCalled();
+
+      // Explicit timestampMs overrides Date.parse completely
+      const preParsed: SessionSummary = {
+        ...makeSampleDetail().summary,
+        id: 999,
+        timestamp: "2026-12-01T12:00:00Z",
+        timestampMs: 123456789,
+      };
+      expect(getCachedSessionTimestampMs(preParsed)).toBe(123456789);
+      expect(dateParseSpy).not.toHaveBeenCalled();
+    } finally {
+      dateParseSpy.mockRestore();
+      useProxyStore.getState().setSessions([]);
+    }
   });
 });

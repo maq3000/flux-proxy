@@ -13,6 +13,7 @@ import {
   buildComposerHeaderRowContextMenu,
   buildComposerUrlContextMenu,
   buildCookieRowContextMenu,
+  buildEditableInputMenuItems,
   buildFooterContextMenu,
   buildHexViewerContextMenu,
   buildInspectorChromeContextMenu,
@@ -31,7 +32,9 @@ import {
   buildTrafficHeaderContextMenu,
   buildTrafficRowContextMenu,
   buildWsFrameContextMenu,
+  captureEditableSelection,
   detectTextWizardTab,
+  isPasswordInput,
 } from "./contextMenuBuilders";
 import type { ContextMenuItem } from "../hooks/useContextMenu";
 import {
@@ -648,5 +651,48 @@ describe("contextMenuBuilders across all application zones", () => {
         "Purge SQLite Archive…",
       ])
     );
+  });
+
+  it("disables Cut and Copy and suppresses selection capture for input type=password [SEC-07]", async () => {
+    const pwdInput = document.createElement("input");
+    pwdInput.type = "password";
+    pwdInput.value = "s3cr3t-pass";
+    pwdInput.setSelectionRange(0, 6);
+
+    expect(isPasswordInput(pwdInput)).toBe(true);
+
+    const snap = captureEditableSelection(pwdInput);
+    expect(snap.isPassword).toBe(true);
+    expect(snap.selectedText).toBe("");
+    expect(snap.hasText).toBe(true);
+
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: writeTextMock, readText: vi.fn().mockResolvedValue("") },
+    });
+
+    // Even if a forged snapshot passes selectedText, Cut & Copy must remain disabled and no-op
+    const forgedSnapshot = { ...snap, selectedText: "s3cr3t" };
+    const items = buildEditableInputMenuItems({
+      target: pwdInput,
+      snapshot: forgedSnapshot,
+    });
+
+    const cutItem = items.find((i) => i.id === "edit-cut");
+    const copyItem = items.find((i) => i.id === "edit-copy");
+    const pasteItem = items.find((i) => i.id === "edit-paste");
+    const selectAllItem = items.find((i) => i.id === "edit-select-all");
+
+    expect(cutItem && !cutItem.type ? cutItem.disabled : undefined).toBe(true);
+    expect(copyItem && !copyItem.type ? copyItem.disabled : undefined).toBe(true);
+    expect(pasteItem && !pasteItem.type ? pasteItem.disabled : undefined).toBe(false);
+    expect(selectAllItem && !selectAllItem.type ? selectAllItem.disabled : undefined).toBe(false);
+
+    if (cutItem && !cutItem.type) await cutItem.onSelect();
+    if (copyItem && !copyItem.type) await copyItem.onSelect();
+
+    expect(writeTextMock).not.toHaveBeenCalled();
+    expect(pwdInput.value).toBe("s3cr3t-pass");
   });
 });

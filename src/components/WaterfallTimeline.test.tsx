@@ -1,3 +1,4 @@
+import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { SessionSummary } from "../types/proxy";
@@ -276,5 +277,75 @@ describe("WaterfallTimeline", () => {
     const renderedRows = container.querySelectorAll("[data-waterfall-row]");
     expect(renderedRows.length).toBeGreaterThan(5);
     expect(renderedRows.length).toBeLessThan(80);
+  });
+
+  it("coalesces rapid onMouseMove hover updates via requestAnimationFrame without re-rendering WaterfallTimeline rows [PERF-03]", () => {
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback }> = [];
+    let nextRafId = 100;
+    const rafSpy = vi
+      .spyOn(window, "requestAnimationFrame")
+      .mockImplementation((cb) => {
+        const id = ++nextRafId;
+        rafQueue.push({ id, cb });
+        return id;
+      });
+    const cancelRafSpy = vi
+      .spyOn(window, "cancelAnimationFrame")
+      .mockImplementation((id) => {
+        const idx = rafQueue.findIndex((item) => item.id === id);
+        if (idx !== -1) rafQueue.splice(idx, 1);
+      });
+
+    try {
+      const onRenderSpy = vi.fn();
+      const sessions = createSessionsFixture();
+      const { container } = render(
+        <React.Profiler id="waterfall" onRender={onRenderSpy}>
+          <WaterfallTimeline
+            sessions={sessions}
+            selectedId={null}
+            onSelectSession={vi.fn()}
+          />
+        </React.Profiler>
+      );
+
+      const bar1 = container.querySelector<HTMLButtonElement>(
+        '[data-waterfall-bar="1"]'
+      )!;
+      onRenderSpy.mockClear();
+
+      fireEvent.mouseEnter(bar1, { clientX: 120, clientY: 80 });
+      const tip = screen.getByRole("tooltip") as HTMLDivElement;
+      expect(tip.style.left).toBe("134px");
+      expect(tip.style.top).toBe("94px");
+      const rendersAfterEnter = onRenderSpy.mock.calls.length;
+
+      // 15 rapid mouseMove events within one animation frame must schedule only 1 rAF
+      for (let i = 1; i <= 15; i += 1) {
+        fireEvent.mouseMove(bar1, {
+          clientX: 120 + i * 10,
+          clientY: 80 + i * 5,
+        });
+      }
+      expect(rafSpy).toHaveBeenCalledTimes(1);
+      expect(onRenderSpy).toHaveBeenCalledTimes(rendersAfterEnter);
+
+      // Flush the single rAF -> updates tooltip DOM coordinates directly without React re-render
+      const frame = rafQueue.shift()!;
+      frame.cb(performance.now());
+      expect(tip.style.left).toBe("284px");
+      expect(tip.style.top).toBe("169px");
+      expect(onRenderSpy).toHaveBeenCalledTimes(rendersAfterEnter);
+
+      // Another move followed by mouseLeave cancels the pending rAF cleanly
+      fireEvent.mouseMove(bar1, { clientX: 300, clientY: 200 });
+      expect(rafSpy).toHaveBeenCalledTimes(2);
+      fireEvent.mouseLeave(bar1);
+      expect(cancelRafSpy).toHaveBeenCalled();
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    } finally {
+      rafSpy.mockRestore();
+      cancelRafSpy.mockRestore();
+    }
   });
 });

@@ -2,6 +2,7 @@ import React, {
   useCallback,
   useEffect,
   useId,
+  useImperativeHandle,
   useMemo,
   useRef,
   useState,
@@ -117,6 +118,222 @@ function clampTooltipPosition(
   return { left: Math.round(left), top: Math.round(top) };
 }
 
+interface WaterfallTooltipHandle {
+  show: (
+    row: WaterfallRowTiming,
+    breakdown: SessionWaterfallBreakdown,
+    x: number,
+    y: number
+  ) => void;
+  move: (
+    row: WaterfallRowTiming,
+    breakdown: SessionWaterfallBreakdown,
+    x: number,
+    y: number
+  ) => void;
+  hide: (sessionId?: number) => void;
+  containsNode: (node: EventTarget | null) => boolean;
+}
+
+const WaterfallTooltipOverlay = React.forwardRef<
+  WaterfallTooltipHandle,
+  { tooltipId: string; onDismiss?: () => void }
+>(({ tooltipId, onDismiss }, ref) => {
+  const [tooltip, setTooltip] = useState<TooltipAnchorState | null>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const activeSessionIdRef = useRef<number | null>(null);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      show: (row, breakdown, x, y) => {
+        activeSessionIdRef.current = row.session.id;
+        setTooltip({ row, breakdown, x, y });
+      },
+      move: (row, breakdown, x, y) => {
+        if (
+          activeSessionIdRef.current === row.session.id &&
+          tooltipRef.current
+        ) {
+          const coords = clampTooltipPosition(x, y);
+          tooltipRef.current.style.left = `${coords.left}px`;
+          tooltipRef.current.style.top = `${coords.top}px`;
+          return;
+        }
+        activeSessionIdRef.current = row.session.id;
+        setTooltip({ row, breakdown, x, y });
+      },
+      hide: (sessionId) => {
+        if (
+          sessionId !== undefined &&
+          activeSessionIdRef.current !== sessionId
+        ) {
+          return;
+        }
+        activeSessionIdRef.current = null;
+        setTooltip((cur) =>
+          sessionId === undefined || cur?.row.session.id === sessionId
+            ? null
+            : cur
+        );
+      },
+      containsNode: (node) =>
+        Boolean(
+          node instanceof Node &&
+            tooltipRef.current &&
+            tooltipRef.current.contains(node)
+        ),
+    }),
+    []
+  );
+
+  // Dismiss tooltip on Escape (WCAG 1.4.13)
+  useEffect(() => {
+    if (!tooltip) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        activeSessionIdRef.current = null;
+        setTooltip(null);
+        onDismiss?.();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onDismiss, tooltip]);
+
+  if (!tooltip) return null;
+  const tooltipCoords = clampTooltipPosition(tooltip.x, tooltip.y);
+
+  return (
+    <div
+      ref={tooltipRef}
+      id={tooltipId}
+      role="tooltip"
+      onMouseLeave={() => {
+        activeSessionIdRef.current = null;
+        setTooltip(null);
+        onDismiss?.();
+      }}
+      style={{
+        left: `${tooltipCoords.left}px`,
+        top: `${tooltipCoords.top}px`,
+      }}
+      className="fixed z-[95] w-[340px] max-w-[calc(100vw-24px)] rounded-lg border border-strong bg-surface p-2.5 text-[11px] text-fg shadow-popover"
+    >
+      <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-hairline pb-1.5">
+        <div className="flex min-w-0 items-center gap-1.5 font-mono">
+          <span className="shrink-0 font-semibold text-accent">
+            #{tooltip.row.session.id}
+          </span>
+          <span
+            className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${getStatusPillClass(
+              tooltip.row.session
+            )}`}
+          >
+            {getStatusDisplayText(tooltip.row.session)}
+          </span>
+          <span className="truncate font-semibold text-fg">
+            {tooltip.row.session.method} {tooltip.row.session.host}
+          </span>
+        </div>
+        {tooltip.row.session.serverConnReused === true && (
+          <span className="shrink-0 rounded bg-status2xx-bg px-1 py-0.5 font-mono text-[9px] font-semibold text-status2xx-fg">
+            Reused
+          </span>
+        )}
+        {tooltip.row.session.serverConnReused === false && (
+          <span className="shrink-0 rounded bg-accent/15 px-1 py-0.5 font-mono text-[9px] font-semibold text-accent">
+            Cold
+          </span>
+        )}
+      </div>
+
+      <div className="mb-2 truncate font-mono text-[10px] text-muted">
+        {tooltip.row.session.path || tooltip.row.session.url}
+      </div>
+
+      <div className="mb-2 grid grid-cols-3 gap-1.5 rounded border border-hairline bg-canvas/70 px-2 py-1.5 font-mono text-[10px] tabular-nums">
+        <div>
+          <div className="text-[9px] uppercase text-subtle">Start</div>
+          <div className="font-semibold text-fg">
+            +{formatMsPrecise(tooltip.row.offsetMs)}
+          </div>
+        </div>
+        <div>
+          <div className="text-[9px] uppercase text-subtle">Duration</div>
+          <div className="font-semibold text-accent">
+            {formatMsPrecise(tooltip.row.durationMs)}
+          </div>
+        </div>
+        <div>
+          <div className="text-[9px] uppercase text-subtle">End</div>
+          <div className="font-semibold text-fg">
+            +{formatMsPrecise(tooltip.row.endOffsetMs)}
+          </div>
+        </div>
+      </div>
+
+      <div className="mb-2 flex items-center justify-between font-mono text-[10px] text-muted tabular-nums">
+        <span>
+          Clock:{" "}
+          <span className="text-fg">
+            {formatFiddlerClock(tooltip.row.session.timestamp)}
+          </span>
+        </span>
+        <span>
+          Size:{" "}
+          <span className="text-fg">
+            {formatBytes(tooltip.row.session.bodySize)}
+          </span>
+        </span>
+      </div>
+
+      {tooltip.breakdown.isFallback ? (
+        <div className="flex items-center justify-between gap-2 rounded border border-hairline bg-elevated/50 px-2 py-1.5 text-[10px]">
+          <div className="flex items-center gap-1.5">
+            <span
+              className="inline-block h-2.5 w-2.5 rounded-[2px]"
+              style={{ backgroundColor: tooltip.breakdown.fallbackColor }}
+              aria-hidden="true"
+            />
+            <span className="text-muted">
+              Total ({tooltip.breakdown.fallbackLabel})
+            </span>
+          </div>
+          <span className="font-mono font-semibold tabular-nums text-fg">
+            {formatMsPrecise(tooltip.row.durationMs)}
+          </span>
+        </div>
+      ) : (
+        <div className="space-y-1 border-t border-hairline pt-1.5">
+          {tooltip.breakdown.segments.map((seg) => (
+            <div
+              key={seg.key}
+              className="flex items-center justify-between gap-2 text-[10px]"
+            >
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="inline-block h-2 w-2 rounded-[2px]"
+                  style={{ backgroundColor: seg.color }}
+                  aria-hidden="true"
+                />
+                <span className="text-fg">{seg.label}</span>
+              </div>
+              <span className="font-mono tabular-nums text-muted">
+                <strong className="font-semibold text-fg">
+                  {formatMsPrecise(seg.durationMs)}
+                </strong>{" "}
+                ({seg.sharePercent.toFixed(0)}%)
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+WaterfallTooltipOverlay.displayName = "WaterfallTooltipOverlay";
+
 export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
   sessions,
   totalSessionsCount,
@@ -134,12 +351,14 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollParentRef = useRef<HTMLDivElement>(null);
-  const tooltipRef = useRef<HTMLDivElement>(null);
+  const tooltipOverlayRef = useRef<WaterfallTooltipHandle>(null);
+  const activeBarElRef = useRef<HTMLButtonElement | null>(null);
+  const pendingMoveRef = useRef<TooltipAnchorState | null>(null);
+  const moveRafRef = useRef<number | null>(null);
   const tooltipId = useId();
 
   const [zoom, setZoom] = useState<number>(1);
   const [viewportWidth, setViewportWidth] = useState<number>(960);
-  const [tooltip, setTooltip] = useState<TooltipAnchorState | null>(null);
 
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
@@ -202,17 +421,15 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
     });
   }, [followTail, lastSessionId, timelineData.rows.length, rowVirtualizer]);
 
-  // Dismiss tooltip on Escape (WCAG 1.4.13)
+  // Cancel any pending hover rAF on unmount
   useEffect(() => {
-    if (!tooltip) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setTooltip(null);
+    return () => {
+      if (moveRafRef.current !== null) {
+        window.cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [tooltip]);
+  }, []);
 
   const applyZoom = useCallback(
     (nextZoomRaw: number, resetScroll = false) => {
@@ -280,31 +497,86 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
     [applyZoom, zoom]
   );
 
+  const cancelPendingHoverMove = useCallback(() => {
+    pendingMoveRef.current = null;
+    if (moveRafRef.current !== null) {
+      window.cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+  }, []);
+
+  const clearActiveBarAria = useCallback(() => {
+    if (activeBarElRef.current) {
+      activeBarElRef.current.removeAttribute("aria-describedby");
+      activeBarElRef.current = null;
+    }
+  }, []);
+
+  const setActiveBarAria = useCallback(
+    (el: HTMLButtonElement | null) => {
+      if (activeBarElRef.current && activeBarElRef.current !== el) {
+        activeBarElRef.current.removeAttribute("aria-describedby");
+      }
+      if (el) {
+        el.setAttribute("aria-describedby", tooltipId);
+      }
+      activeBarElRef.current = el;
+    },
+    [tooltipId]
+  );
+
   const showRowTooltip = useCallback(
+    (
+      row: WaterfallRowTiming,
+      breakdown: SessionWaterfallBreakdown,
+      x: number,
+      y: number,
+      targetEl?: HTMLButtonElement | null
+    ) => {
+      cancelPendingHoverMove();
+      if (targetEl !== undefined) {
+        setActiveBarAria(targetEl);
+      }
+      tooltipOverlayRef.current?.show(row, breakdown, x, y);
+    },
+    [cancelPendingHoverMove, setActiveBarAria]
+  );
+
+  const scheduleHoverTooltipMove = useCallback(
     (
       row: WaterfallRowTiming,
       breakdown: SessionWaterfallBreakdown,
       x: number,
       y: number
     ) => {
-      setTooltip({ row, breakdown, x, y });
+      pendingMoveRef.current = { row, breakdown, x, y };
+      if (moveRafRef.current !== null) return;
+      moveRafRef.current = window.requestAnimationFrame(() => {
+        moveRafRef.current = null;
+        const next = pendingMoveRef.current;
+        pendingMoveRef.current = null;
+        if (!next) return;
+        tooltipOverlayRef.current?.move(
+          next.row,
+          next.breakdown,
+          next.x,
+          next.y
+        );
+      });
     },
     []
   );
 
   const handleLeaveToTooltipSafe = useCallback(
     (e: React.MouseEvent<HTMLElement>, sessionId: number) => {
-      const related = e.relatedTarget;
-      if (
-        related instanceof Node &&
-        tooltipRef.current &&
-        tooltipRef.current.contains(related)
-      ) {
+      cancelPendingHoverMove();
+      if (tooltipOverlayRef.current?.containsNode(e.relatedTarget)) {
         return;
       }
-      setTooltip((cur) => (cur?.row.session.id === sessionId ? null : cur));
+      clearActiveBarAria();
+      tooltipOverlayRef.current?.hide(sessionId);
     },
-    []
+    [cancelPendingHoverMove, clearActiveBarAria]
   );
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -408,9 +680,6 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
     }
   };
 
-  const tooltipCoords = tooltip
-    ? clampTooltipPosition(tooltip.x, tooltip.y)
-    : null;
   const zoomPercentLabel = `${Math.round(zoom * 100)}%`;
 
   return (
@@ -635,8 +904,6 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
                 const isSelected =
                   selectedId === session.id || selectedSet.has(session.id);
                 const isPrimarySelected = selectedId === session.id;
-                const isTooltipActive =
-                  tooltip?.row.session.id === session.id;
 
                 const rawLeftPx =
                   (offsetMs / timelineData.totalSpanMs) * trackWidth;
@@ -748,9 +1015,6 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
                         data-waterfall-bar={session.id}
                         data-fallback={breakdown.isFallback ? "true" : "false"}
                         aria-label={`Session #${session.id} ${session.method} ${session.host}${session.path}, starts at +${formatRulerOffset(offsetMs)}, duration ${formatMsPrecise(durationMs)}`}
-                        aria-describedby={
-                          isTooltipActive ? tooltipId : undefined
-                        }
                         onClick={(e) => {
                           e.stopPropagation();
                           if (
@@ -767,11 +1031,12 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
                             row,
                             breakdown,
                             e.clientX,
-                            e.clientY
+                            e.clientY,
+                            e.currentTarget
                           );
                         }}
                         onMouseMove={(e) => {
-                          showRowTooltip(
+                          scheduleHoverTooltipMove(
                             row,
                             breakdown,
                             e.clientX,
@@ -787,14 +1052,15 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
                             row,
                             breakdown,
                             rect.left + rect.width / 2,
-                            rect.bottom
+                            rect.bottom,
+                            e.currentTarget
                           );
                         }}
-                        onBlur={() =>
-                          setTooltip((cur) =>
-                            cur?.row.session.id === session.id ? null : cur
-                          )
-                        }
+                        onBlur={() => {
+                          cancelPendingHoverMove();
+                          clearActiveBarAria();
+                          tooltipOverlayRef.current?.hide(session.id);
+                        }}
                         style={{
                           left: `${leftPx}px`,
                           width: `${clampedBarWidthPx}px`,
@@ -861,129 +1127,11 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
       </div>
 
       {/* Floating WCAG 1.4.13 Accessible Multi-Phase Timing Tooltip */}
-      {tooltip && tooltipCoords && (
-        <div
-          ref={tooltipRef}
-          id={tooltipId}
-          role="tooltip"
-          onMouseLeave={() => setTooltip(null)}
-          style={{
-            left: `${tooltipCoords.left}px`,
-            top: `${tooltipCoords.top}px`,
-          }}
-          className="fixed z-[95] w-[340px] max-w-[calc(100vw-24px)] rounded-lg border border-strong bg-surface p-2.5 text-[11px] text-fg shadow-popover"
-        >
-          <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-hairline pb-1.5">
-            <div className="flex min-w-0 items-center gap-1.5 font-mono">
-              <span className="shrink-0 font-semibold text-accent">
-                #{tooltip.row.session.id}
-              </span>
-              <span
-                className={`shrink-0 rounded px-1 py-0.5 text-[10px] font-semibold ${getStatusPillClass(
-                  tooltip.row.session
-                )}`}
-              >
-                {getStatusDisplayText(tooltip.row.session)}
-              </span>
-              <span className="truncate font-semibold text-fg">
-                {tooltip.row.session.method} {tooltip.row.session.host}
-              </span>
-            </div>
-            {tooltip.row.session.serverConnReused === true && (
-              <span className="shrink-0 rounded bg-status2xx-bg px-1 py-0.5 font-mono text-[9px] font-semibold text-status2xx-fg">
-                Reused
-              </span>
-            )}
-            {tooltip.row.session.serverConnReused === false && (
-              <span className="shrink-0 rounded bg-accent/15 px-1 py-0.5 font-mono text-[9px] font-semibold text-accent">
-                Cold
-              </span>
-            )}
-          </div>
-
-          <div className="mb-2 truncate font-mono text-[10px] text-muted">
-            {tooltip.row.session.path || tooltip.row.session.url}
-          </div>
-
-          <div className="mb-2 grid grid-cols-3 gap-1.5 rounded border border-hairline bg-canvas/70 px-2 py-1.5 font-mono text-[10px] tabular-nums">
-            <div>
-              <div className="text-[9px] uppercase text-subtle">Start</div>
-              <div className="font-semibold text-fg">
-                +{formatMsPrecise(tooltip.row.offsetMs)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[9px] uppercase text-subtle">Duration</div>
-              <div className="font-semibold text-accent">
-                {formatMsPrecise(tooltip.row.durationMs)}
-              </div>
-            </div>
-            <div>
-              <div className="text-[9px] uppercase text-subtle">End</div>
-              <div className="font-semibold text-fg">
-                +{formatMsPrecise(tooltip.row.endOffsetMs)}
-              </div>
-            </div>
-          </div>
-
-          <div className="mb-2 flex items-center justify-between font-mono text-[10px] text-muted tabular-nums">
-            <span>
-              Clock:{" "}
-              <span className="text-fg">
-                {formatFiddlerClock(tooltip.row.session.timestamp)}
-              </span>
-            </span>
-            <span>
-              Size:{" "}
-              <span className="text-fg">
-                {formatBytes(tooltip.row.session.bodySize)}
-              </span>
-            </span>
-          </div>
-
-          {tooltip.breakdown.isFallback ? (
-            <div className="flex items-center justify-between gap-2 rounded border border-hairline bg-elevated/50 px-2 py-1.5 text-[10px]">
-              <div className="flex items-center gap-1.5">
-                <span
-                  className="inline-block h-2.5 w-2.5 rounded-[2px]"
-                  style={{ backgroundColor: tooltip.breakdown.fallbackColor }}
-                  aria-hidden="true"
-                />
-                <span className="text-muted">
-                  Total ({tooltip.breakdown.fallbackLabel})
-                </span>
-              </div>
-              <span className="font-mono font-semibold tabular-nums text-fg">
-                {formatMsPrecise(tooltip.row.durationMs)}
-              </span>
-            </div>
-          ) : (
-            <div className="space-y-1 border-t border-hairline pt-1.5">
-              {tooltip.breakdown.segments.map((seg) => (
-                <div
-                  key={seg.key}
-                  className="flex items-center justify-between gap-2 text-[10px]"
-                >
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="inline-block h-2 w-2 rounded-[2px]"
-                      style={{ backgroundColor: seg.color }}
-                      aria-hidden="true"
-                    />
-                    <span className="text-fg">{seg.label}</span>
-                  </div>
-                  <span className="font-mono tabular-nums text-muted">
-                    <strong className="font-semibold text-fg">
-                      {formatMsPrecise(seg.durationMs)}
-                    </strong>{" "}
-                    ({seg.sharePercent.toFixed(0)}%)
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      <WaterfallTooltipOverlay
+        ref={tooltipOverlayRef}
+        tooltipId={tooltipId}
+        onDismiss={clearActiveBarAria}
+      />
     </div>
   );
 };

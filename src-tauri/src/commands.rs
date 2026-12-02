@@ -20,7 +20,7 @@ use crate::proxy::network::list_network_interfaces_with_options;
 use crate::proxy::server::ProxyEngineController;
 use crate::storage::export_import::{
     import_sessions_from_bytes, import_sessions_from_path, write_raw_bytes_to_file,
-    CompiledSanitizationOptions, StreamingSessionExporter,
+    CompiledSanitizationOptions, StreamingSessionExporter, MAX_IMPORT_FILE_BYTES,
 };
 
 pub struct AppState {
@@ -1222,19 +1222,125 @@ pub async fn import_sessions_file(
     Ok(summaries)
 }
 
+pub(crate) fn estimate_base64_decoded_len(non_ws_len: u64, trailing_pad: u64) -> u64 {
+    let pad = trailing_pad.min(2);
+    let full_quads = non_ws_len / 4;
+    let rem = non_ws_len % 4;
+    if rem == 0 {
+        full_quads.saturating_mul(3).saturating_sub(pad)
+    } else {
+        full_quads.saturating_mul(3).saturating_add(rem.saturating_sub(1))
+    }
+}
+
+pub(crate) fn max_raw_base64_payload_len(max_decoded_bytes: u64) -> u64 {
+    let max_encoded = max_decoded_bytes.div_ceil(3).saturating_mul(4);
+    max_encoded.saturating_add(max_encoded / 16).saturating_add(64)
+}
+
+pub(crate) fn validate_base64_import_size(
+    data_base64: &str,
+    max_decoded_bytes: u64,
+) -> Result<bool, ProxyError> {
+    let max_raw_len = max_raw_base64_payload_len(max_decoded_bytes);
+    if (data_base64.len() as u64) > max_raw_len {
+        return Err(ProxyError::Custom(format!(
+            "Размер Base64-полезной нагрузки ({} байт) превышает допустимый лимит импорта ({max_decoded_bytes} байт)",
+            data_base64.len()
+        )));
+    }
+
+    let mut non_ws_len: u64 = 0;
+    let mut has_whitespace = false;
+    let mut last_two = [0u8; 2];
+
+    if data_base64.is_ascii() {
+        for &b in data_base64.as_bytes() {
+            if b.is_ascii_whitespace() {
+                has_whitespace = true;
+            } else {
+                last_two[0] = last_two[1];
+                last_two[1] = b;
+                non_ws_len += 1;
+            }
+        }
+    } else {
+        for ch in data_base64.chars() {
+            if ch.is_whitespace() {
+                has_whitespace = true;
+            } else {
+                last_two[0] = last_two[1];
+                last_two[1] = if ch == '=' { b'=' } else { 0 };
+                non_ws_len += 1;
+            }
+        }
+    }
+
+    if non_ws_len == 0 {
+        return Err(ProxyError::Custom("Импортируемый файл пуст".into()));
+    }
+
+    let trailing_pad = if non_ws_len >= 2 && &last_two == b"==" {
+        2
+    } else if last_two[1] == b'=' {
+        1
+    } else {
+        0
+    };
+
+    let estimated = estimate_base64_decoded_len(non_ws_len, trailing_pad);
+    if estimated > max_decoded_bytes {
+        return Err(ProxyError::Custom(format!(
+            "Размер импортируемых данных (~{estimated} байт) превышает допустимый лимит импорта ({max_decoded_bytes} байт)"
+        )));
+    }
+
+    Ok(has_whitespace)
+}
+
+pub(crate) fn decode_bounded_import_base64(
+    data_base64: &str,
+    max_decoded_bytes: u64,
+) -> Result<Vec<u8>, ProxyError> {
+    let has_whitespace = validate_base64_import_size(data_base64, max_decoded_bytes)?;
+    let raw_bytes = if !has_whitespace {
+        base64::engine::general_purpose::STANDARD
+            .decode(data_base64.as_bytes())
+            .map_err(|e| ProxyError::Custom(format!("Invalid Base64 archive payload: {e}")))?
+    } else {
+        let cleaned: String = data_base64.chars().filter(|c| !c.is_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(&cleaned)
+            .map_err(|e| ProxyError::Custom(format!("Invalid Base64 archive payload: {e}")))?
+    };
+
+    if (raw_bytes.len() as u64) > max_decoded_bytes {
+        return Err(ProxyError::Custom(format!(
+            "Размер файла ({} байт) превышает допустимый лимит импорта ({max_decoded_bytes} байт)",
+            raw_bytes.len()
+        )));
+    }
+
+    Ok(raw_bytes)
+}
+
 #[tauri::command]
 pub async fn import_sessions_bytes(
     file_name: String,
     data_base64: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<SessionSummary>, ProxyError> {
+    let max_raw_len = max_raw_base64_payload_len(MAX_IMPORT_FILE_BYTES);
+    if (data_base64.len() as u64) > max_raw_len {
+        return Err(ProxyError::Custom(format!(
+            "Размер Base64-полезной нагрузки ({} байт) превышает допустимый лимит импорта ({MAX_IMPORT_FILE_BYTES} байт)",
+            data_base64.len()
+        )));
+    }
     let store = state.controller.context.store.clone();
     let event_tx = state.controller.context.event_tx.clone();
     let summaries = tokio::task::spawn_blocking(move || {
-        let cleaned: String = data_base64.chars().filter(|c| !c.is_whitespace()).collect();
-        let raw_bytes = base64::engine::general_purpose::STANDARD
-            .decode(&cleaned)
-            .map_err(|e| ProxyError::Custom(format!("Invalid Base64 archive payload: {e}")))?;
+        let raw_bytes = decode_bounded_import_base64(&data_base64, MAX_IMPORT_FILE_BYTES)?;
         let details = import_sessions_from_bytes(&file_name, &raw_bytes)?;
         let summaries = store.import_sessions(details);
         for summary in &summaries {
@@ -1974,5 +2080,96 @@ mod tests {
                 "device namespace must always be rejected for Write: {dev}"
             );
         }
+    }
+
+    #[test]
+    fn sec06_import_sessions_base64_precheck_rejects_oversized_before_decode() {
+        use super::{
+            decode_bounded_import_base64, estimate_base64_decoded_len, max_raw_base64_payload_len,
+            validate_base64_import_size,
+        };
+        use crate::storage::export_import::MAX_IMPORT_FILE_BYTES;
+        use base64::Engine as _;
+
+        // Exact boundary arithmetic for 256 MiB limit
+        let max_b64_256 = MAX_IMPORT_FILE_BYTES.div_ceil(3) * 4;
+        assert_eq!(
+            estimate_base64_decoded_len(max_b64_256, 2),
+            MAX_IMPORT_FILE_BYTES
+        );
+        assert!(estimate_base64_decoded_len(max_b64_256 + 4, 0) > MAX_IMPORT_FILE_BYTES);
+        assert!(max_raw_base64_payload_len(MAX_IMPORT_FILE_BYTES) > max_b64_256);
+
+        // Exact 16-byte payload succeeds (compact and MIME-wrapped with CRLF whitespace)
+        let payload_16 = b"0123456789abcdef";
+        let b64_16 = base64::engine::general_purpose::STANDARD.encode(payload_16);
+        assert_eq!(decode_bounded_import_base64(&b64_16, 16).unwrap(), payload_16);
+
+        let wrapped_16 = format!("{}\r\n{}", &b64_16[..12], &b64_16[12..]);
+        assert_eq!(
+            decode_bounded_import_base64(&wrapped_16, 16).unwrap(),
+            payload_16
+        );
+
+        // 17-byte payload must be rejected before decoding
+        let b64_17 = base64::engine::general_purpose::STANDARD.encode(b"0123456789abcdefg");
+        let err_17 = decode_bounded_import_base64(&b64_17, 16)
+            .expect_err("17 bytes must exceed 16-byte import limit");
+        assert!(err_17.to_string().contains("превышает допустимый лимит импорта"));
+
+        // Invalid Base64 characters whose encoded length exceeds limit must fail with the SIZE error
+        // (proving pre-check rejects BEFORE calling base64::decode)
+        let oversized_invalid = "!".repeat(28);
+        let err_invalid = decode_bounded_import_base64(&oversized_invalid, 16)
+            .expect_err("oversized invalid Base64 must fail pre-check before decode");
+        assert!(
+            err_invalid
+                .to_string()
+                .contains("превышает допустимый лимит импорта"),
+            "expected size limit error before base64::decode, got: {err_invalid}"
+        );
+
+        // Huge whitespace-only/whitespace-padded bomb must fail O(1) raw payload length cap
+        let ws_bomb = format!("{}{}", " ".repeat(200), &b64_16);
+        let err_ws = validate_base64_import_size(&ws_bomb, 16)
+            .expect_err("excessive whitespace bomb must be rejected by O(1) raw cap");
+        assert!(err_ws.to_string().contains("превышает допустимый лимит импорта"));
+
+        // Empty or whitespace-only payload fails cleanly as empty
+        let err_empty = decode_bounded_import_base64("  \r\n\t ", 16)
+            .expect_err("whitespace-only Base64 must fail");
+        assert!(err_empty.to_string().contains("Импортируемый файл пуст"));
+    }
+
+    #[test]
+    fn sec07_tauri_conf_csp_hardened_for_production() {
+        let raw = include_str!("../tauri.conf.json");
+        let conf: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
+        let security = &conf["app"]["security"];
+        let prod_csp = security["csp"].as_str().expect("app.security.csp string");
+        let dev_csp = security["devCsp"]
+            .as_str()
+            .expect("app.security.devCsp string");
+
+        assert!(
+            !prod_csp.contains("'wasm-unsafe-eval'"),
+            "prod CSP must not allow 'wasm-unsafe-eval': {prod_csp}"
+        );
+        assert!(
+            !prod_csp.contains("http://localhost:*"),
+            "prod CSP must not allow wildcard http://localhost:*: {prod_csp}"
+        );
+        assert!(prod_csp.contains("script-src 'self'"));
+        assert!(prod_csp.contains("connect-src 'self' ipc: http://ipc.localhost tauri:"));
+
+        assert!(
+            !dev_csp.contains("'wasm-unsafe-eval'"),
+            "devCsp must not allow 'wasm-unsafe-eval': {dev_csp}"
+        );
+        assert!(
+            !dev_csp.contains("http://localhost:*"),
+            "devCsp should scope localhost strictly to Vite dev port: {dev_csp}"
+        );
+        assert!(dev_csp.contains("http://localhost:5173"));
     }
 }

@@ -14,10 +14,10 @@ import {
 } from "../lib/formatters";
 import {
   computeDetectedProcesses,
-  computeFilteredSessions,
   computeRegexError,
   getCompiledHostListCached,
   getCompiledMatrixCached,
+  getFilteredSessionsCached,
   getFilteredSessionsSnapshot,
 } from "../lib/trafficFilter";
 import { syncTrafficTelemetry } from "../stores/trafficTelemetryStore";
@@ -212,27 +212,18 @@ export function useFilteredSessions() {
     () => getCompiledMatrixCached(filterRules),
     [filterRules]
   );
-  const compiledHostList = useMemo(
-    () => getCompiledHostListCached(hostListFilter),
-    [hostListFilter]
-  );
 
   const { filteredSessions, regexError } = useMemo(
     () =>
-      computeFilteredSessions(
-        sessions,
-        {
-          filterQuery,
-          useRegex,
-          quickCategory,
-          matrixEnabled,
-          filterRules,
-          thresholds,
-          hostListFilter,
-        },
-        compiledMatrix,
-        compiledHostList
-      ),
+      getFilteredSessionsCached(sessions, {
+        filterQuery,
+        useRegex,
+        quickCategory,
+        matrixEnabled,
+        filterRules,
+        thresholds,
+        hostListFilter,
+      }),
     [
       sessions,
       filterQuery,
@@ -242,8 +233,6 @@ export function useFilteredSessions() {
       filterRules,
       thresholds,
       hostListFilter,
-      compiledMatrix,
-      compiledHostList,
     ]
   );
 

@@ -209,31 +209,64 @@ export function buildHeadersBlock(
   return `${httpVer} ${summary.status} ${statusText}${lines ? `\n${lines}` : ""}`;
 }
 
+function stripControlChars(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  return value.replace(/[\x00-\x1f\x7f\u0080-\u009f]+/g, "");
+}
+
 function escapePosixSingleQuotes(value: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f\u0080-\u009f]/.test(value)) {
+    let out = "$'";
+    for (let i = 0; i < value.length; i += 1) {
+      const ch = value[i];
+      const code = ch.charCodeAt(0);
+      if (ch === "\\") {
+        out += "\\\\";
+      } else if (ch === "'") {
+        out += "\\'";
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "\\r";
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else if (code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+        out += `\\x${code.toString(16).padStart(2, "0")}`;
+      } else {
+        out += ch;
+      }
+    }
+    return `${out}'`;
+  }
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 export function buildCurlCommand(detail: SessionDetail): string {
   const { summary, requestHeaders, requestBodyText } = detail;
-  const methodUpper = summary.method.toUpperCase();
+  const methodUpper = stripControlChars(summary.method).trim().toUpperCase() || "GET";
+  const safeUrl = stripControlChars(summary.url);
   const parts: string[] = [
     "curl",
     "-i",
     "-X",
     escapePosixSingleQuotes(methodUpper),
-    escapePosixSingleQuotes(summary.url),
+    escapePosixSingleQuotes(safeUrl),
   ];
 
   for (const h of requestHeaders) {
-    const lower = h.name.toLowerCase();
+    const cleanName = stripControlChars(h.name).trim();
+    if (!cleanName) continue;
+    const lower = cleanName.toLowerCase();
     if (lower === "content-length" || lower === "host") continue;
-    parts.push("-H", escapePosixSingleQuotes(`${h.name}: ${h.value}`));
+    const cleanValue = stripControlChars(h.value);
+    parts.push("-H", escapePosixSingleQuotes(`${cleanName}: ${cleanValue}`));
   }
 
   if (
     requestBodyText &&
-    summary.method.toUpperCase() !== "GET" &&
-    summary.method.toUpperCase() !== "HEAD"
+    methodUpper !== "GET" &&
+    methodUpper !== "HEAD"
   ) {
     parts.push("--data-raw", escapePosixSingleQuotes(requestBodyText));
   }

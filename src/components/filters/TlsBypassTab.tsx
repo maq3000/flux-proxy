@@ -36,6 +36,94 @@ import type {
   TlsBypassRule,
 } from "../../types/proxy";
 
+export const SESSION_DOMAIN_CHIPS_REFRESH_MS = 450;
+
+export function extractSessionDomainChipKey(
+  rawHost?: string | null
+): string | null {
+  const trimmed = rawHost?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx > 1) {
+      return trimmed.slice(1, closeIdx).trim().toLowerCase() || null;
+    }
+  }
+  const colonIdx = trimmed.indexOf(":");
+  const hostPart =
+    colonIdx !== -1 && trimmed.indexOf(":", colonIdx + 1) === -1
+      ? trimmed.slice(0, colonIdx)
+      : trimmed;
+  const clean = hostPart.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return clean || null;
+}
+
+interface DomainChipsAccumulator {
+  counts: Map<string, number>;
+  processedCount: number;
+  firstId: number | null;
+  lastId: number | null;
+  topChips: [string, number][];
+}
+
+function createEmptyDomainChipsAcc(): DomainChipsAccumulator {
+  return {
+    counts: new Map<string, number>(),
+    processedCount: 0,
+    firstId: null,
+    lastId: null,
+    topChips: [],
+  };
+}
+
+function syncDomainChips(
+  acc: DomainChipsAccumulator,
+  list: SessionSummary[]
+): [string, number][] {
+  if (list.length === 0) {
+    if (acc.processedCount === 0 && acc.topChips.length === 0) {
+      return acc.topChips;
+    }
+    acc.counts.clear();
+    acc.processedCount = 0;
+    acc.firstId = null;
+    acc.lastId = null;
+    acc.topChips = [];
+    return acc.topChips;
+  }
+
+  const canIncrement =
+    acc.processedCount > 0 &&
+    list.length >= acc.processedCount &&
+    list[0]?.id === acc.firstId &&
+    list[acc.processedCount - 1]?.id === acc.lastId;
+
+  if (canIncrement && list.length === acc.processedCount) {
+    return acc.topChips;
+  }
+
+  let startIdx = 0;
+  if (canIncrement) {
+    startIdx = acc.processedCount;
+  } else {
+    acc.counts.clear();
+  }
+
+  for (let i = startIdx; i < list.length; i += 1) {
+    const hostClean = extractSessionDomainChipKey(list[i].host);
+    if (!hostClean) continue;
+    acc.counts.set(hostClean, (acc.counts.get(hostClean) ?? 0) + 1);
+  }
+
+  acc.processedCount = list.length;
+  acc.firstId = list[0]?.id ?? null;
+  acc.lastId = list[list.length - 1]?.id ?? null;
+  acc.topChips = Array.from(acc.counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 14);
+  return acc.topChips;
+}
+
 export interface TlsBypassTabProps {
   isActive: boolean;
   sessions: SessionSummary[];
@@ -190,7 +278,17 @@ export const TlsBypassTab: React.FC<TlsBypassTabProps> = ({
       try {
         const counts = await proxyBridge.getTlsRuleHitCounts();
         if (!cancelled) {
-          setTlsHitCounts(counts);
+          setTlsHitCounts((prev) => {
+            const prevKeys = Object.keys(prev);
+            const nextKeys = Object.keys(counts);
+            if (
+              prevKeys.length === nextKeys.length &&
+              nextKeys.every((k) => prev[k] === counts[k])
+            ) {
+              return prev;
+            }
+            return counts;
+          });
         }
       } catch {
         // ignore transient error
@@ -204,7 +302,7 @@ export const TlsBypassTab: React.FC<TlsBypassTabProps> = ({
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [isActive, sessions.length]);
+  }, [isActive]);
 
 
   const handleAddTlsTarget = (e: React.FormEvent) => {
@@ -249,23 +347,67 @@ export const TlsBypassTab: React.FC<TlsBypassTabProps> = ({
     setNewBypassDesc("");
   };
 
-  const sessionDomainChips = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (let i = 0; i < sessions.length; i++) {
-      const rawHost = sessions[i].host?.trim();
-      if (!rawHost) continue;
-      const hostClean = rawHost
-        .split(":")[0]
-        .trim()
-        .replace(/^\[|\]$/g, "")
-        .toLowerCase();
-      if (!hostClean) continue;
-      counts.set(hostClean, (counts.get(hostClean) ?? 0) + 1);
+  const domainAccRef = useRef<DomainChipsAccumulator | null>(null);
+  if (!domainAccRef.current) {
+    domainAccRef.current = createEmptyDomainChipsAcc();
+  }
+  const [sessionDomainChips, setSessionDomainChips] = useState<
+    [string, number][]
+  >(() =>
+    isActive ? syncDomainChips(domainAccRef.current!, sessions) : []
+  );
+  const lastSyncedSessionsRef = useRef<SessionSummary[] | null>(
+    isActive ? sessions : null
+  );
+  const latestSessionsRef = useRef<SessionSummary[]>(sessions);
+  latestSessionsRef.current = sessions;
+  const wasActiveRef = useRef<boolean>(isActive);
+  const domainChipTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const acc = domainAccRef.current!;
+    if (!isActive) {
+      wasActiveRef.current = false;
+      if (domainChipTimerRef.current !== null) {
+        window.clearTimeout(domainChipTimerRef.current);
+        domainChipTimerRef.current = null;
+      }
+      return;
     }
-    return Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 14);
-  }, [sessions]);
+
+    if (!wasActiveRef.current) {
+      wasActiveRef.current = true;
+      if (domainChipTimerRef.current !== null) {
+        window.clearTimeout(domainChipTimerRef.current);
+        domainChipTimerRef.current = null;
+      }
+      lastSyncedSessionsRef.current = sessions;
+      setSessionDomainChips(syncDomainChips(acc, sessions));
+      return;
+    }
+
+    if (sessions === lastSyncedSessionsRef.current) {
+      return;
+    }
+
+    if (domainChipTimerRef.current === null) {
+      domainChipTimerRef.current = window.setTimeout(() => {
+        domainChipTimerRef.current = null;
+        const latest = latestSessionsRef.current;
+        lastSyncedSessionsRef.current = latest;
+        setSessionDomainChips(syncDomainChips(acc, latest));
+      }, SESSION_DOMAIN_CHIPS_REFRESH_MS);
+    }
+  }, [isActive, sessions]);
+
+  useEffect(() => {
+    return () => {
+      if (domainChipTimerRef.current !== null) {
+        window.clearTimeout(domainChipTimerRef.current);
+        domainChipTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const totalBypassHits = useMemo(
     () =>

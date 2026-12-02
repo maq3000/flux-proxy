@@ -102,6 +102,7 @@ export interface SessionSummary {
   bodySize: number;
   durationMs: number;
   timestamp: string;
+  timestampMs?: number;
   isMocked: boolean;
   matchedRuleId?: string | null;
   error?: string | null;

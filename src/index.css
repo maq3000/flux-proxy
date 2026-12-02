@@ -890,3 +890,28 @@ dialog.drawer-dialog::backdrop {
 [popover].section-about-popover:is(:popover-open, .\:popover-open, [data-open="true"]) {
   display: block;
 }
+
+/* ============================================================================
+   Virtualized Session Selector Popover (VirtualizedSessionSelector.tsx)
+   ============================================================================ */
+@supports (position-area: block-end) {
+  .session-diff-selector-popover {
+    inset: auto;
+    margin: 0.25rem 0 0 0;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  .session-diff-selector-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+[popover].session-diff-selector-popover:is(:popover-open, .\:popover-open, [data-open="true"]) {
+  display: flex;
+  flex-direction: column;
+}

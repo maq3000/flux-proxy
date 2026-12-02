@@ -31,7 +31,7 @@ import {
   formatMsPrecise,
   formatTimeCellTooltip,
 } from "../lib/requestStatistics";
-import { hexToRgba } from "../lib/sessionDiff";
+import { hexToRgba, sanitizeMarkedColor } from "../lib/sessionDiff";
 import type {
   ColumnId,
   NoiseThresholdsConfig,
@@ -107,8 +107,12 @@ const STRING_SORT_LOCALE_OPTS: Intl.CollatorOptions = {
   numeric: false,
   sensitivity: "base",
 };
+const STRING_SORT_COLLATOR = new Intl.Collator(
+  undefined,
+  STRING_SORT_LOCALE_OPTS
+);
 
-function compareSessions(
+export function compareSessions(
   a: SessionSummary,
   b: SessionSummary,
   colId: ColumnId
@@ -125,47 +129,25 @@ function compareSessions(
     case "ttfb":
       return (a.ttfbMs ?? -1) - (b.ttfbMs ?? -1);
     case "serverIp":
-      return (a.serverIp || "").localeCompare(
-        b.serverIp || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
-      );
+      return STRING_SORT_COLLATOR.compare(a.serverIp || "", b.serverIp || "");
     case "method":
-      return (a.method || "").localeCompare(
-        b.method || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
-      );
+      return STRING_SORT_COLLATOR.compare(a.method || "", b.method || "");
     case "protocol":
-      return (a.protocol || "").localeCompare(
-        b.protocol || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
-      );
+      return STRING_SORT_COLLATOR.compare(a.protocol || "", b.protocol || "");
     case "host":
-      return (a.host || "").localeCompare(
-        b.host || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
-      );
+      return STRING_SORT_COLLATOR.compare(a.host || "", b.host || "");
     case "url":
-      return (a.path || a.url || "").localeCompare(
-        b.path || b.url || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
+      return STRING_SORT_COLLATOR.compare(
+        a.path || a.url || "",
+        b.path || b.url || ""
       );
     case "process":
-      return (a.processName || a.clientIp || "").localeCompare(
-        b.processName || b.clientIp || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
+      return STRING_SORT_COLLATOR.compare(
+        a.processName || a.clientIp || "",
+        b.processName || b.clientIp || ""
       );
     case "comment":
-      return (a.comment || "").localeCompare(
-        b.comment || "",
-        undefined,
-        STRING_SORT_LOCALE_OPTS
-      );
+      return STRING_SORT_COLLATOR.compare(a.comment || "", b.comment || "");
   }
 }
 
@@ -1131,8 +1113,9 @@ export const TrafficGrid: React.FC<TrafficGridProps> = ({
               const isDiffB = s.id === diffRightId;
               const tone = getRowSemanticTone(s);
 
+              const validMarkedColor = sanitizeMarkedColor(s.markedColor);
               const customRowFill = hexToRgba(
-                s.markedColor,
+                validMarkedColor,
                 isPrimarySelected || isInMultiSelection ? 0.26 : 0.15
               );
 
@@ -1143,7 +1126,7 @@ export const TrafficGrid: React.FC<TrafficGridProps> = ({
                   ? "traffic-row-selected bg-selected text-fg ring-1 ring-inset ring-accent/55"
                   : s.breakpointPaused
                     ? "bg-status4xx-bg text-status4xx-fg hover:brightness-105"
-                    : s.markedColor
+                    : validMarkedColor
                       ? "text-fg hover:brightness-105"
                       : s.tlsBypassed
                         ? "text-muted hover:bg-hover/70"
@@ -1231,8 +1214,8 @@ export const TrafficGrid: React.FC<TrafficGridProps> = ({
                     transform: `translateY(${virtualRow.start}px)`,
                     gridTemplateColumns: "var(--traffic-grid-template)",
                     backgroundColor: customRowFill ?? undefined,
-                    boxShadow: s.markedColor
-                      ? `inset 3px 0 0 0 ${s.markedColor}`
+                    boxShadow: validMarkedColor
+                      ? `inset 3px 0 0 0 ${validMarkedColor}`
                       : undefined,
                   }}
                   className={`group grid cursor-pointer items-center border-b border-hairline/55 font-mono text-xs tabular-nums transition-colors ${rowToneClasses}`}

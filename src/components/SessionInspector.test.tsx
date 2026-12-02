@@ -244,4 +244,43 @@ describe("SessionInspector", () => {
     fireEvent.click(screen.getByTitle("Dock Inspector to Right"));
     expect(props.onChangeInspectorPosition).toHaveBeenCalledWith("right");
   });
+
+  it("validates markedColor before rendering annotation boxShadow and backgroundColor [SEC-07]", () => {
+    const validMarked = makeDetail(
+      {},
+      {
+        id: 21,
+        markedColor: "#10b981",
+        comment: "Good response",
+      }
+    );
+    const { rerender } = renderInspector({ detail: validMarked });
+    const validText = screen.getByText("Good response");
+    const validBar = validText.parentElement?.parentElement as HTMLDivElement;
+    expect(validBar.style.boxShadow).toBe("inset 3px 0 0 0 #10b981");
+    expect(validBar.style.backgroundColor).toBeTruthy();
+
+    const maliciousMarked = makeDetail(
+      {},
+      {
+        id: 22,
+        markedColor: "red; background-image: url(javascript:alert(1))",
+        comment: "Injection attempt",
+      }
+    );
+    rerender(
+      <ContextMenuProvider>
+        <SessionInspector
+          detail={maliciousMarked}
+          resolvedTheme="dark"
+          onSendToComposer={vi.fn()}
+          onReplaySession={vi.fn()}
+        />
+      </ContextMenuProvider>
+    );
+    const malText = screen.getByText("Injection attempt");
+    const malBar = malText.parentElement?.parentElement as HTMLDivElement;
+    expect(malBar.style.boxShadow).toBe("");
+    expect(malBar.style.backgroundColor).toBe("");
+  });
 });

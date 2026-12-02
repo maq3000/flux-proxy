@@ -557,6 +557,35 @@ export function parseSessionTimestampMs(timestamp: string): number {
   return NaN;
 }
 
+const sessionTimestampMsCache = new WeakMap<
+  SessionSummary,
+  { raw: string; ms: number }
+>();
+
+/**
+ * Returns the cached numeric epoch/ms-of-day timestamp for a `SessionSummary`,
+ * parsing `session.timestamp` at most once per `(session, rawString)` object.
+ */
+export function getCachedSessionTimestampMs(session: SessionSummary): number {
+  if (typeof session.timestampMs === "number") {
+    return session.timestampMs;
+  }
+  const cached = sessionTimestampMsCache.get(session);
+  if (cached && cached.raw === session.timestamp) {
+    return cached.ms;
+  }
+  const parsed = parseSessionTimestampMs(session.timestamp);
+  sessionTimestampMsCache.set(session, { raw: session.timestamp, ms: parsed });
+  return parsed;
+}
+
+/**
+ * Pre-warms the numeric timestamp cache when a session enters `useProxyStore`.
+ */
+export function warmSessionTimestampCache(session: SessionSummary): number {
+  return getCachedSessionTimestampMs(session);
+}
+
 function estimateRawHeadersBytes(
   firstLine: string,
   headers: { name: string; value: string }[]
@@ -1042,7 +1071,7 @@ export function aggregateSessionsStatistics(
     bytesReceivedDecoded += decBytes;
     bytesReceivedWire += wireBytes;
 
-    const parsedStart = parseSessionTimestampMs(s.timestamp);
+    const parsedStart = getCachedSessionTimestampMs(s);
     if (Number.isFinite(parsedStart)) {
       if (parsedStart < minStartMs) minStartMs = parsedStart;
       if (parsedStart + dur > maxEndMs) maxEndMs = parsedStart + dur;
@@ -1380,7 +1409,7 @@ export function buildWaterfallTimelineData(
   for (let i = 0; i < count; i += 1) {
     const s = sessions[i];
     const dur = Math.max(0, Number.isFinite(s.durationMs) ? s.durationMs : 0);
-    const startMs = parseSessionTimestampMs(s.timestamp);
+    const startMs = getCachedSessionTimestampMs(s);
     parsedStarts[i] = startMs;
     if (Number.isFinite(startMs)) {
       hasValidTimestamps = true;

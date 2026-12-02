@@ -7,6 +7,7 @@ import type { CodeGenRequest } from "../../lib/codeGenerators";
 import { computeDetectedProcesses } from "../../lib/trafficFilter";
 import { useFilterStore } from "../../stores/filterStore";
 import { findSessionById, useProxyStore } from "../../stores/proxyStore";
+import { useTrafficTelemetryStore } from "../../stores/trafficTelemetryStore";
 import type {
   ActiveNavSection,
   BindHostMode,
@@ -294,7 +295,7 @@ const SettingsModalContainer: React.FC<AppModalsProps> = ({
   const storageStats = useProxyStore((s) => s.storageStats);
   const autoResponderEnabled = useProxyStore((s) => s.autoResponderEnabled);
   const rules = useProxyStore((s) => s.rules);
-  const { filteredSessions } = useFilteredSessions();
+  const filteredCount = useTrafficTelemetryStore((s) => s.filteredCount);
   const detectedProcesses = useMemo(
     () => computeDetectedProcesses(sessions),
     [sessions]
@@ -340,7 +341,7 @@ const SettingsModalContainer: React.FC<AppModalsProps> = ({
         onResetColumns={resetColumns}
         sessions={sessions}
         totalCount={sessions.length}
-        filteredCount={filteredSessions.length}
+        filteredCount={filteredCount}
         activePresetId={activePresetId}
         userPresets={customPresets}
         allPresets={allPresets}

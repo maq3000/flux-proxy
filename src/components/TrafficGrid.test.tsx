@@ -29,7 +29,7 @@ vi.mock("@tanstack/react-virtual", () => ({
   }),
 }));
 
-import { TrafficGrid } from "./TrafficGrid";
+import { compareSessions, TrafficGrid } from "./TrafficGrid";
 
 function makeSession(
   id: number,
@@ -227,5 +227,75 @@ describe("TrafficGrid", () => {
 
     fireEvent.keyDown(grid, { key: "a", ctrlKey: true });
     expect(props.onSelectAllSessions).toHaveBeenCalledWith([1, 2, 3]);
+  });
+
+  it("sorts string columns via module-level Intl.Collator without String.prototype.localeCompare [PERF-03]", () => {
+    const localeCompareSpy = vi.spyOn(String.prototype, "localeCompare");
+    try {
+      const sessions = [
+        makeSession(1, {
+          host: "Zeta.test",
+          method: "POST",
+          protocol: "HTTP/2",
+          path: "/z",
+          processName: "firefox.exe",
+          serverIp: "10.0.0.2",
+          comment: "second",
+        }),
+        makeSession(2, {
+          host: "alpha.test",
+          method: "GET",
+          protocol: "HTTP/1.1",
+          path: "/a",
+          processName: "chrome.exe",
+          serverIp: "10.0.0.1",
+          comment: "first",
+        }),
+      ];
+
+      expect(compareSessions(sessions[1], sessions[0], "host")).toBeLessThan(0);
+      expect(compareSessions(sessions[1], sessions[0], "method")).toBeLessThan(0);
+      expect(compareSessions(sessions[1], sessions[0], "protocol")).toBeLessThan(0);
+      expect(compareSessions(sessions[1], sessions[0], "url")).toBeLessThan(0);
+      expect(compareSessions(sessions[1], sessions[0], "process")).toBeLessThan(0);
+      expect(compareSessions(sessions[1], sessions[0], "serverIp")).toBeLessThan(0);
+      expect(compareSessions(sessions[1], sessions[0], "comment")).toBeLessThan(0);
+
+      renderTrafficGrid({ sessions });
+      const hostHeader = screen
+        .getAllByRole("columnheader")
+        .find((el) => el.getAttribute("data-col-id") === "host")!;
+      fireEvent.click(hostHeader);
+
+      expect(localeCompareSpy).not.toHaveBeenCalled();
+    } finally {
+      localeCompareSpy.mockRestore();
+    }
+  });
+
+  it("rejects invalid markedColor CSS injection payloads while keeping valid hex colors [SEC-07]", () => {
+    renderTrafficGrid({
+      sessions: [
+        makeSession(1, {
+          path: "/valid-mark",
+          markedColor: "#ef4444",
+        }),
+        makeSession(2, {
+          path: "/malicious-mark",
+          markedColor: "red; background-image: url(javascript:alert(1))",
+        }),
+      ],
+    });
+
+    const rows = screen.getAllByRole("row");
+    // rows[0] = header, rows[1] = #1, rows[2] = #2
+    const validRow = rows[1] as HTMLDivElement;
+    const maliciousRow = rows[2] as HTMLDivElement;
+
+    expect(validRow.style.boxShadow).toBe("inset 3px 0 0 0 #ef4444");
+    expect(validRow.style.backgroundColor).toBeTruthy();
+
+    expect(maliciousRow.style.boxShadow).toBe("");
+    expect(maliciousRow.style.backgroundColor).toBe("");
   });
 });

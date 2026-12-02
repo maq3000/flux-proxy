@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { SessionDetail } from "../types/proxy";
 import { encodeBase64Text } from "./textWizard";
-import { buildSessionDiffBundle, hexToRgba } from "./sessionDiff";
+import {
+  buildSessionDiffBundle,
+  hexToRgba,
+  sanitizeMarkedColor,
+  SESSION_MARK_PALETTE,
+} from "./sessionDiff";
 
 function makeSession(overrides: Partial<SessionDetail> = {}): SessionDetail {
   return {
@@ -42,6 +47,27 @@ describe("sessionDiff — hexToRgba & buildSessionDiffBundle", () => {
     expect(hexToRgba("ef4444", 0.5)).toBe("rgba(239, 68, 68, 0.5)");
     expect(hexToRgba(null)).toBeNull();
     expect(hexToRgba("invalid")).toBeNull();
+  });
+
+  it("strictly validates markedColor against #RGB/#RRGGBB hex and palette colors [SEC-07]", () => {
+    for (const preset of SESSION_MARK_PALETTE) {
+      expect(sanitizeMarkedColor(preset.color)).toBe(preset.color.toLowerCase());
+    }
+    expect(sanitizeMarkedColor("  #0F8 ")).toBe("#0f8");
+    expect(sanitizeMarkedColor("#EF4444")).toBe("#ef4444");
+
+    // Reject unprefixed hex, CSS expressions, variables, and injection attempts
+    expect(sanitizeMarkedColor(null)).toBeNull();
+    expect(sanitizeMarkedColor(undefined)).toBeNull();
+    expect(sanitizeMarkedColor("")).toBeNull();
+    expect(sanitizeMarkedColor("ef4444")).toBeNull();
+    expect(sanitizeMarkedColor("#1234")).toBeNull();
+    expect(sanitizeMarkedColor("#1234567")).toBeNull();
+    expect(sanitizeMarkedColor("red")).toBeNull();
+    expect(sanitizeMarkedColor("var(--accent-primary)")).toBeNull();
+    expect(sanitizeMarkedColor("rgb(255, 0, 0)")).toBeNull();
+    expect(sanitizeMarkedColor("#ef4444; background-image: url(https://evil.test)")).toBeNull();
+    expect(sanitizeMarkedColor("#ef4444, 0 0 0 99px red")).toBeNull();
   });
 
   it("canonicalizes deep JSON keys and filters volatile headers when enabled", () => {

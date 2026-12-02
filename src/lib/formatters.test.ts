@@ -175,6 +175,35 @@ describe("formatters — buildCurlCommand POSIX shell escaping", () => {
     );
     expect(headCmd).not.toContain("--data-raw");
   });
+
+  it("strips/escapes CR, LF, ESC, and C0/DEL/C1 control characters across method, URL, headers, and body [SEC-07]", () => {
+    const cmd = buildCurlCommand(
+      makeDetail(
+        {
+          method: "PO\r\n\x1bST",
+          url: "https://api.example.com/v1\r\n/items\x1b[31m\x00\x07\u009b",
+        },
+        {
+          requestHeaders: [
+            { name: "X-Evil\r\nHeader\x1b", value: "abc\r\n\x1b[2Jdef\x00\x7f\u0085" },
+            { name: "\r\n\x00", value: "ignored-empty-name" },
+          ],
+          requestBodyText: "line1\r\nline2\x1b[31m\x00\x7f\u009b",
+        }
+      )
+    );
+
+    // Zero raw CR, ESC, NUL, BEL, DEL, or C1 characters anywhere in output
+    // eslint-disable-next-line no-control-regex
+    expect(cmd).not.toMatch(/[\x00-\x08\x0b-\x1f\x7f\u0080-\u009f]/);
+    // Method, URL, and header values never inject extra shell lines
+    expect(cmd).toContain("'POST'");
+    expect(cmd).toContain("'https://api.example.com/v1/items[31m'");
+    expect(cmd).toContain("'X-EvilHeader: abc[2Jdef'");
+    expect(cmd).not.toContain("ignored-empty-name");
+    // Request body preserves payload safely using ANSI-C $'...' escapes
+    expect(cmd).toContain("$'line1\\r\\nline2\\x1b[31m\\x00\\x7f\\x9b'");
+  });
 });
 
 describe("formatters — query, cookies, raw HTTP messages & MIME extensions", () => {

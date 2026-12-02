@@ -127,6 +127,13 @@ const TEXT_EDITABLE_INPUT_TYPES = new Set([
   "number",
 ]);
 
+export function isPasswordInput(target: EventTarget | null): boolean {
+  return (
+    target instanceof HTMLInputElement &&
+    (target.type || "").toLowerCase() === "password"
+  );
+}
+
 export function findEditableTextTarget(
   target: EventTarget | null
 ): HTMLInputElement | HTMLTextAreaElement | HTMLElement | null {
@@ -161,12 +168,14 @@ export interface EditableSelectionSnapshot {
   readOnly: boolean;
   disabled: boolean;
   isContentEditable: boolean;
+  isPassword?: boolean;
 }
 
 export function captureEditableSelection(
   el: HTMLInputElement | HTMLTextAreaElement | HTMLElement
 ): EditableSelectionSnapshot {
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+    const isPassword = isPasswordInput(el);
     let start: number | null = null;
     let end: number | null = null;
     try {
@@ -178,7 +187,7 @@ export function captureEditableSelection(
     }
     const value = el.value ?? "";
     const selectedText =
-      start !== null && end !== null && end > start
+      !isPassword && start !== null && end !== null && end > start
         ? value.slice(start, end)
         : "";
     return {
@@ -189,6 +198,7 @@ export function captureEditableSelection(
       readOnly: el.readOnly,
       disabled: el.disabled,
       isContentEditable: false,
+      isPassword,
     };
   }
 
@@ -345,8 +355,9 @@ export function buildEditableInputMenuItems(opts: {
 }): ContextMenuItem[] {
   const { target, extraItems = [], onNotify } = opts;
   const snap = opts.snapshot ?? captureEditableSelection(target);
+  const isPassword = isPasswordInput(target) || Boolean(snap.isPassword);
   const canEdit = !snap.readOnly && !snap.disabled;
-  const hasSelection = snap.selectedText.length > 0;
+  const hasSelection = !isPassword && snap.selectedText.length > 0;
 
   const isTextControl =
     target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
@@ -357,9 +368,9 @@ export function buildEditableInputMenuItems(opts: {
       label: "Cut",
       icon: makeIcon(Scissors),
       shortcut: "Ctrl+X",
-      disabled: !canEdit || !hasSelection,
+      disabled: isPassword || !canEdit || !hasSelection,
       onSelect: async () => {
-        if (!canEdit || !hasSelection) return;
+        if (isPassword || !canEdit || !hasSelection) return;
         await copyTextToClipboard(snap.selectedText);
         if (isTextControl) {
           const val = target.value;
@@ -379,9 +390,9 @@ export function buildEditableInputMenuItems(opts: {
       label: "Copy",
       icon: makeIcon(Copy),
       shortcut: "Ctrl+C",
-      disabled: !hasSelection,
+      disabled: isPassword || !hasSelection,
       onSelect: async () => {
-        if (!hasSelection) return;
+        if (isPassword || !hasSelection) return;
         await copyTextToClipboard(snap.selectedText, onNotify);
       },
     },

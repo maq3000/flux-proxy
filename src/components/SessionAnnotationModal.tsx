@@ -11,6 +11,7 @@ import { getSectionMeta } from "../lib/sectionRegistry";
 import {
   hexToRgba,
   QUICK_COMMENT_SUGGESTIONS,
+  sanitizeMarkedColor,
   SESSION_MARK_PALETTE,
 } from "../lib/sessionDiff";
 import type { SessionSummary } from "../types/proxy";
@@ -51,7 +52,7 @@ export const SessionAnnotationModal: React.FC<SessionAnnotationModalProps> = ({
 
     if (open && targetSessions.length > 0) {
       setComment(targetSessions[0]?.comment ?? "");
-      setMarkedColor(targetSessions[0]?.markedColor ?? "");
+      setMarkedColor(sanitizeMarkedColor(targetSessions[0]?.markedColor) ?? "");
       if (!dialog.open) {
         dialog.showModal();
       }
@@ -104,7 +105,7 @@ export const SessionAnnotationModal: React.FC<SessionAnnotationModalProps> = ({
     onSave(
       ids,
       comment.trim() ? comment.trim() : null,
-      markedColor.trim() ? markedColor.trim() : null
+      sanitizeMarkedColor(markedColor)
     );
     dialogRef.current?.close();
   };
@@ -115,10 +116,12 @@ export const SessionAnnotationModal: React.FC<SessionAnnotationModalProps> = ({
     dialogRef.current?.close();
   };
 
-  const previewTint = hexToRgba(markedColor, 0.22);
-  const customColorPickerValue = /^#[0-9a-fA-F]{6}$/.test(markedColor)
-    ? markedColor
-    : "#f59e0b";
+  const validMarkedColor = sanitizeMarkedColor(markedColor);
+  const previewTint = hexToRgba(validMarkedColor, 0.22);
+  const customColorPickerValue =
+    validMarkedColor && /^#[0-9a-f]{6}$/.test(validMarkedColor)
+      ? validMarkedColor
+      : "#f59e0b";
 
   return (
     <dialog
@@ -309,8 +312,8 @@ export const SessionAnnotationModal: React.FC<SessionAnnotationModalProps> = ({
             <div
               style={{
                 backgroundColor: previewTint ?? undefined,
-                boxShadow: markedColor
-                  ? `inset 3px 0 0 0 ${markedColor}`
+                boxShadow: validMarkedColor
+                  ? `inset 3px 0 0 0 ${validMarkedColor}`
                   : undefined,
               }}
               className="flex h-8 items-center justify-between gap-2 rounded-md border border-hairline bg-canvas px-2.5 font-mono text-xs"
@@ -322,11 +325,12 @@ export const SessionAnnotationModal: React.FC<SessionAnnotationModalProps> = ({
                 {comment.trim() && (
                   <span
                     style={
-                      markedColor
+                      validMarkedColor
                         ? {
-                            borderColor: hexToRgba(markedColor, 0.55) ?? undefined,
+                            borderColor:
+                              hexToRgba(validMarkedColor, 0.55) ?? undefined,
                             backgroundColor:
-                              hexToRgba(markedColor, 0.22) ?? undefined,
+                              hexToRgba(validMarkedColor, 0.22) ?? undefined,
                           }
                         : undefined
                     }
