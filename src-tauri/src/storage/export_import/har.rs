@@ -344,6 +344,10 @@ impl Default for HarTimings {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Chrome DevTools `_webSocketMessages` entry schema.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HarWebSocketMessage {
@@ -355,6 +359,10 @@ pub struct HarWebSocketMessage {
     pub opcode: u8, // 1 = text, 2 = binary, 8 = close, 9 = ping, 10 = pong
     #[serde(default, deserialize_with = "de_string_or_empty")]
     pub data: String,
+    #[serde(rename = "_byteLength", default, skip_serializing_if = "Option::is_none")]
+    pub byte_length: Option<usize>,
+    #[serde(rename = "_injected", default, skip_serializing_if = "is_false")]
+    pub injected: bool,
 }
 
 /// Underscore-prefixed HAR 1.2 custom extension preserving FluxProxy metadata on roundtrip.
@@ -721,6 +729,100 @@ pub(super) fn build_har_timings(detail: &SessionDetail, total_ms: f64) -> HarTim
     }
 }
 
+fn canonical_base64_decoded_len(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let data_end = bytes.len() - pad;
+    if !bytes[..data_end]
+        .iter()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/'))
+    {
+        return None;
+    }
+    Some((bytes.len() / 4) * 3 - pad)
+}
+
+/// Extracts HAR body text (`Some(utf8_or_base64)`), whether it is Base64-encoded, and raw byte length
+/// without redundant decoding/re-encoding or cloning buffers (`PERF-04`).
+fn extract_har_body(
+    detail: &SessionDetail,
+    is_response: bool,
+    force_base64: bool,
+) -> (Option<String>, bool, usize) {
+    let (b64_raw, text_opt) = if is_response {
+        (
+            detail.response_body_base64.trim(),
+            detail.response_body_text.as_deref(),
+        )
+    } else {
+        (
+            detail.request_body_base64.trim(),
+            detail.request_body_text.as_deref(),
+        )
+    };
+
+    if force_base64 {
+        if let Some(decoded_len) = canonical_base64_decoded_len(b64_raw) {
+            if decoded_len == 0 {
+                return (None, false, 0);
+            }
+            return (Some(b64_raw.to_string()), true, decoded_len);
+        }
+    }
+
+    if b64_raw.is_empty() {
+        return match text_opt {
+            Some(txt) if !txt.is_empty() => {
+                if force_base64 {
+                    (
+                        Some(base64::engine::general_purpose::STANDARD.encode(txt.as_bytes())),
+                        true,
+                        txt.len(),
+                    )
+                } else {
+                    (Some(txt.to_string()), false, txt.len())
+                }
+            }
+            _ => (None, false, 0),
+        };
+    }
+
+    let bytes = decode_detail_body_bytes(detail, is_response);
+    if bytes.is_empty() {
+        return (None, false, 0);
+    }
+    let byte_len = bytes.len();
+    if force_base64 {
+        let encoded = if canonical_base64_decoded_len(b64_raw) == Some(byte_len) {
+            b64_raw.to_string()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        };
+        return (Some(encoded), true, byte_len);
+    }
+
+    match String::from_utf8(bytes) {
+        Ok(utf8) => (Some(utf8), false, byte_len),
+        Err(err) => {
+            let encoded = if canonical_base64_decoded_len(b64_raw) == Some(byte_len) {
+                b64_raw.to_string()
+            } else {
+                base64::engine::general_purpose::STANDARD.encode(err.as_bytes())
+            };
+            (Some(encoded), true, byte_len)
+        }
+    }
+}
+
 pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<String>) -> HarEntry {
     let s = &detail.summary;
     let stats_ref = detail.transfer_stats.as_ref();
@@ -738,24 +840,18 @@ pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<Strin
     let req_cookies = parse_request_cookies(&detail.request_headers);
     let resp_cookies = parse_response_set_cookies(&detail.response_headers);
 
-    let req_bytes = decode_detail_body_bytes(detail, false);
-    let resp_bytes = decode_detail_body_bytes(detail, true);
+    let (req_text_opt, req_is_b64, req_byte_len) = extract_har_body(detail, false, false);
 
     let req_mime = find_header_value(&detail.request_headers, "content-type")
         .map(str::to_string)
         .unwrap_or_else(default_mime_type);
 
-    let post_data = if !req_bytes.is_empty() {
-        let (text, comment) = match std::str::from_utf8(&req_bytes) {
-            Ok(utf8) => (utf8.to_string(), None),
-            Err(_) => (
-                base64::engine::general_purpose::STANDARD.encode(&req_bytes),
-                Some("base64".to_string()),
-            ),
-        };
-        let params = if req_mime
-            .to_ascii_lowercase()
-            .starts_with("application/x-www-form-urlencoded")
+    let post_data = req_text_opt.map(|text| {
+        let comment = req_is_b64.then(|| "base64".to_string());
+        let params = if !req_is_b64
+            && req_mime
+                .to_ascii_lowercase()
+                .starts_with("application/x-www-form-urlencoded")
         {
             parse_urlencoded_pairs(&text)
                 .into_iter()
@@ -770,15 +866,13 @@ pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<Strin
         } else {
             Vec::new()
         };
-        Some(HarPostData {
+        HarPostData {
             mime_type: req_mime,
             params,
             text,
             comment,
-        })
-    } else {
-        None
-    };
+        }
+    });
 
     let resp_mime = if !s.content_type.trim().is_empty() {
         s.content_type.clone()
@@ -788,25 +882,12 @@ pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<Strin
             .unwrap_or_else(default_mime_type)
     };
 
-    let (content_text, content_encoding) = if resp_bytes.is_empty() {
-        (None, None)
-    } else if !is_likely_binary_mime(&resp_mime) {
-        match std::str::from_utf8(&resp_bytes) {
-            Ok(utf8) => (Some(utf8.to_string()), None),
-            Err(_) => (
-                Some(base64::engine::general_purpose::STANDARD.encode(&resp_bytes)),
-                Some("base64".to_string()),
-            ),
-        }
-    } else {
-        (
-            Some(base64::engine::general_purpose::STANDARD.encode(&resp_bytes)),
-            Some("base64".to_string()),
-        )
-    };
+    let (content_text, resp_is_b64, resp_byte_len) =
+        extract_har_body(detail, true, is_likely_binary_mime(&resp_mime));
+    let content_encoding = resp_is_b64.then(|| "base64".to_string());
 
-    let content_size = if !resp_bytes.is_empty() {
-        resp_bytes.len() as i64
+    let content_size = if resp_byte_len > 0 {
+        resp_byte_len as i64
     } else {
         s.body_size as i64
     };
@@ -837,12 +918,12 @@ pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<Strin
     let req_wire_body_size = stats_ref
         .and_then(|st| st.request_wire_body_bytes)
         .map(|b| b as i64)
-        .unwrap_or(req_bytes.len() as i64);
+        .unwrap_or(req_byte_len as i64);
     let resp_wire_body_size = stats_ref
         .and_then(|st| st.response_wire_body_bytes)
         .or(s.wire_body_size)
         .map(|b| b as i64)
-        .unwrap_or(resp_bytes.len() as i64);
+        .unwrap_or(resp_byte_len as i64);
     let content_compression = if resp_wire_body_size >= 0 && content_size > resp_wire_body_size {
         Some(content_size - resp_wire_body_size)
     } else {
@@ -883,6 +964,9 @@ pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<Strin
                     _ => 1,
                 },
                 data: frame.payload_preview.clone(),
+                byte_length: (frame.byte_length != frame.payload_preview.len())
+                    .then_some(frame.byte_length),
+                injected: frame.injected,
             }
         })
         .collect();
@@ -913,13 +997,9 @@ pub(super) fn session_to_har_entry(detail: &SessionDetail, pageref: Option<Strin
             Some(detail.client_addr.clone())
         },
         tls_version: detail.tls_version.clone(),
-        request_body_base64: if req_bytes.is_empty() {
-            None
-        } else {
-            Some(base64::engine::general_purpose::STANDARD.encode(&req_bytes))
-        },
+        request_body_base64: None,
         remapped_to: s.remapped_to.clone(),
-        websocket_frames: detail.websocket_frames.clone(),
+        websocket_frames: Vec::new(),
         sse_events: detail.sse_events.clone(),
         timings: detail.timings.clone(),
         transfer_stats: detail.transfer_stats.clone(),
@@ -1249,31 +1329,57 @@ pub(super) fn har_entry_to_session(entry: &HarEntry, fallback_id: u64) -> Sessio
         Vec::new()
     };
 
+    let req_bytes_len = req_bytes.len();
     let request_body_base64 = if req_bytes.is_empty() {
         String::new()
+    } else if let Some(b64) = ext
+        .and_then(|x| x.request_body_base64.as_deref())
+        .or_else(|| {
+            entry
+                .request
+                .post_data
+                .as_ref()
+                .filter(|pd| pd.comment.as_deref() == Some("base64"))
+                .map(|pd| pd.text.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| canonical_base64_decoded_len(s) == Some(req_bytes_len))
+    {
+        b64.to_string()
     } else {
         base64::engine::general_purpose::STANDARD.encode(&req_bytes)
     };
     let request_body_text = if req_bytes.is_empty() {
         None
     } else {
-        std::str::from_utf8(&req_bytes).ok().map(str::to_owned)
+        String::from_utf8(req_bytes).ok()
     };
 
     // Reconstruct Response Body
-    let resp_bytes: Vec<u8> = match &entry.response.content.text {
-        Some(txt) if !txt.is_empty() => {
-            let is_b64 = entry
+    let resp_b64_raw = entry
+        .response
+        .content
+        .text
+        .as_deref()
+        .filter(|_| {
+            entry
                 .response
                 .content
                 .encoding
                 .as_deref()
-                .is_some_and(|enc| enc.eq_ignore_ascii_case("base64"));
-            if is_b64 {
-                let cleaned: String = txt.chars().filter(|c| !c.is_whitespace()).collect();
-                base64::engine::general_purpose::STANDARD
-                    .decode(&cleaned)
-                    .unwrap_or_else(|_| txt.as_bytes().to_vec())
+                .is_some_and(|enc| enc.eq_ignore_ascii_case("base64"))
+        })
+        .map(str::trim);
+    let resp_bytes: Vec<u8> = match &entry.response.content.text {
+        Some(txt) if !txt.is_empty() => {
+            if let Some(trimmed) = resp_b64_raw {
+                let decoded = if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+                    let cleaned: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+                    base64::engine::general_purpose::STANDARD.decode(&cleaned)
+                } else {
+                    base64::engine::general_purpose::STANDARD.decode(trimmed)
+                };
+                decoded.unwrap_or_else(|_| txt.as_bytes().to_vec())
             } else {
                 txt.as_bytes().to_vec()
             }
@@ -1281,19 +1387,22 @@ pub(super) fn har_entry_to_session(entry: &HarEntry, fallback_id: u64) -> Sessio
         _ => Vec::new(),
     };
 
+    let resp_bytes_len = resp_bytes.len();
     let response_body_base64 = if resp_bytes.is_empty() {
         String::new()
+    } else if let Some(b64) = resp_b64_raw.filter(|s| canonical_base64_decoded_len(s) == Some(resp_bytes_len)) {
+        b64.to_string()
     } else {
         base64::engine::general_purpose::STANDARD.encode(&resp_bytes)
     };
     let response_body_text = if resp_bytes.is_empty() {
         None
     } else {
-        std::str::from_utf8(&resp_bytes).ok().map(str::to_owned)
+        String::from_utf8(resp_bytes).ok()
     };
 
-    let body_size = if !resp_bytes.is_empty() {
-        resp_bytes.len()
+    let body_size = if resp_bytes_len > 0 {
+        resp_bytes_len
     } else if entry.response.content.size > 0 {
         entry.response.content.size as usize
     } else if entry.response.body_size > 0 {
@@ -1365,10 +1474,10 @@ pub(super) fn har_entry_to_session(entry: &HarEntry, fallback_id: u64) -> Sessio
                         10 => "pong".to_string(),
                         _ => "text".to_string(),
                     },
-                    byte_length: msg.data.len(),
+                    byte_length: msg.byte_length.unwrap_or(msg.data.len()),
                     payload_preview: msg.data.clone(),
                     timestamp: ts,
-                    injected: false,
+                    injected: msg.injected,
                 }
             })
             .collect()
@@ -1383,7 +1492,7 @@ pub(super) fn har_entry_to_session(entry: &HarEntry, fallback_id: u64) -> Sessio
         .or_else(|| {
             reconstruct_transfer_stats_from_har(
                 entry,
-                req_bytes.len(),
+                req_bytes_len,
                 body_size,
                 &response_headers,
             )

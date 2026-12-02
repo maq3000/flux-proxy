@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import Editor, { type OnMount } from "@monaco-editor/react";
+import type { OnMount } from "@monaco-editor/react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -22,11 +22,13 @@ import {
 } from "../lib/contextMenuBuilders";
 import { PYTHON_SCRIPT_PRESETS } from "../lib/appDefaults";
 import { getMonacoThemeName } from "../lib/monaco";
+import { MONACO_MODEL_PATHS } from "../lib/monacoLimits";
 import type {
   PythonRunnerStatus,
   PythonScriptPreset,
   ScriptConsoleLogEvent,
 } from "../types/proxy";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
 interface ScriptingPanelProps {
@@ -482,8 +484,10 @@ export const ScriptingPanel: React.FC<ScriptingPanelProps> = ({
                   </span>
                 </div>
                 <div className="min-h-0 flex-1">
-                  <Editor
+                  <SafeMonacoEditor
                     height="100%"
+                    path={MONACO_MODEL_PATHS.pythonScript}
+                    payloadLabel="Python-скрипт"
                     language="python"
                     theme={monacoTheme}
                     value={code}

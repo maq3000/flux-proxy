@@ -1,5 +1,6 @@
 import React from "react";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -7,6 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useProxyStore } from "../stores/proxyStore";
 import type { SessionDetail } from "../types/proxy";
 import { ContextMenuProvider } from "./ui/ContextMenu";
 
@@ -121,10 +123,12 @@ function renderInspector(
 describe("SessionInspector", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    useProxyStore.setState({ sessions: [] });
   });
 
   afterEach(() => {
     cleanup();
+    useProxyStore.setState({ sessions: [] });
   });
 
   it("renders empty guidance state when no session is selected", () => {
@@ -282,5 +286,196 @@ describe("SessionInspector", () => {
     const malBar = malText.parentElement?.parentElement as HTMLDivElement;
     expect(malBar.style.boxShadow).toBe("");
     expect(malBar.style.backgroundColor).toBe("");
+  });
+
+  it("resets loadedRespEntry and loadedReqEntry caches when switching session.id ([CONC-07])", async () => {
+    const sessionA = makeDetail(
+      {
+        bodyOffloaded: true,
+        requestBodyOffloaded: true,
+        requestBodyBase64: "",
+        responseBodyBase64: "",
+        requestBodyText: null,
+        responseBodyText: null,
+      },
+      { id: 701, bodySize: 400_000, requestSize: 300_000 }
+    );
+    const sessionB = makeDetail(
+      {
+        bodyOffloaded: true,
+        requestBodyOffloaded: true,
+        requestBodyBase64: "",
+        responseBodyBase64: "",
+        requestBodyText: null,
+        responseBodyText: null,
+      },
+      { id: 702, bodySize: 450_000, requestSize: 350_000 }
+    );
+
+    mockBridge.loadSessionBody.mockImplementation(
+      async (id: number, isResponse: boolean) => ({
+        id,
+        isResponse,
+        bodyBase64: btoa(isResponse ? '{"loadedResp":701}' : '{"loadedReq":701}'),
+        bodyText: isResponse ? '{"loadedResp":701}' : '{"loadedReq":701}',
+        bodySize: 20,
+      })
+    );
+
+    const { rerender } = renderInspector({ detail: sessionA });
+
+    // Switch request to JSON and response to JSON, then load both offloaded bodies for #701
+    fireEvent.click(screen.getAllByRole("button", { name: /^JSON$/i })[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /^JSON$/i })[1]);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Загрузить тело запроса/i })
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: /Загрузить тело ответа/i })
+    );
+
+    await waitFor(() => {
+      expect(mockBridge.loadSessionBody).toHaveBeenCalledWith(701, false);
+      expect(mockBridge.loadSessionBody).toHaveBeenCalledWith(701, true);
+    });
+    await waitFor(() => {
+      const editors = screen.getAllByTestId("monaco-inspector-mock");
+      expect(editors.some((el) => el.textContent?.includes('"loadedReq": 701'))).toBe(true);
+      expect(editors.some((el) => el.textContent?.includes('"loadedResp": 701'))).toBe(true);
+    });
+
+    // Switch to session #702, then back to session #701 -> caches must be cleared
+    rerender(
+      <ContextMenuProvider>
+        <SessionInspector
+          detail={sessionB}
+          resolvedTheme="dark"
+          onSendToComposer={vi.fn()}
+          onReplaySession={vi.fn()}
+        />
+      </ContextMenuProvider>
+    );
+    rerender(
+      <ContextMenuProvider>
+        <SessionInspector
+          detail={sessionA}
+          resolvedTheme="dark"
+          onSendToComposer={vi.fn()}
+          onReplaySession={vi.fn()}
+        />
+      </ContextMenuProvider>
+    );
+
+    expect(
+      screen.getByRole("button", { name: /Загрузить тело запроса/i })
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: /Загрузить тело ответа/i })
+    ).toBeTruthy();
+  });
+
+  it("resets loadedRespEntry and loadedReqEntry caches when store sessions clear to empty ([CONC-07])", async () => {
+    const sessionA = makeDetail(
+      {
+        bodyOffloaded: true,
+        responseBodyBase64: "",
+        responseBodyText: null,
+      },
+      { id: 703, bodySize: 400_000 }
+    );
+    useProxyStore.setState({ sessions: [sessionA.summary] });
+
+    mockBridge.loadSessionBody.mockResolvedValueOnce({
+      id: 703,
+      isResponse: true,
+      bodyBase64: btoa('{"cached":703}'),
+      bodyText: '{"cached":703}',
+      bodySize: 14,
+    });
+
+    renderInspector({ detail: sessionA });
+
+    fireEvent.click(screen.getAllByRole("button", { name: /^JSON$/i })[1]);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Загрузить тело ответа/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen
+          .getAllByTestId("monaco-inspector-mock")
+          .some((el) => el.textContent?.includes('"cached": 703'))
+      ).toBe(true);
+    });
+
+    // Clearing global store sessions (true -> false) wipes hydrated response cache immediately
+    await act(async () => {
+      useProxyStore.setState({ sessions: [] });
+    });
+
+    expect(
+      screen.getByRole("button", { name: /Загрузить тело ответа/i })
+    ).toBeTruthy();
+  });
+
+  it("defers large JSON (> 512 KiB) formatting until Format JSON click and handles Ctrl+2 without sync blocking ([PERF-04])", async () => {
+    const compactJson = JSON.stringify({ payload: "x".repeat(540 * 1024) });
+    const largeDetail = makeDetail(
+      {
+        responseBodyText: compactJson,
+        responseBodyBase64: "",
+      },
+      {
+        id: 801,
+        contentType: "application/json",
+        bodySize: compactJson.length,
+      }
+    );
+
+    renderInspector({ detail: largeDetail });
+
+    expect(screen.getByRole("button", { name: "Format JSON" })).toBeTruthy();
+    expect(
+      screen.getByText(/показан без блокировки UI/i)
+    ).toBeTruthy();
+
+    const editors = screen.getAllByTestId("monaco-inspector-mock");
+    expect(editors[editors.length - 1].textContent).toBe(compactJson);
+
+    // Switch response pane to Headers, then press Ctrl+2 -> returns to JSON raw without crashing/sync format
+    fireEvent.click(screen.getAllByRole("button", { name: /^Headers$/i })[1]);
+    expect(screen.queryByRole("button", { name: "Format JSON" })).toBeNull();
+
+    fireEvent.keyDown(window, { key: "2", code: "Digit2", ctrlKey: true });
+    expect(screen.getByRole("button", { name: "Format JSON" })).toBeTruthy();
+
+    // Clicking Format JSON formats asynchronously
+    fireEvent.click(screen.getByRole("button", { name: "Format JSON" }));
+    await waitFor(() => {
+      const updated = screen.getAllByTestId("monaco-inspector-mock");
+      expect(updated[updated.length - 1].textContent).toContain('\n  "payload":');
+    });
+  });
+
+  it("formats medium JSON (> 128 KiB <= 512 KiB) asynchronously after main-thread yield ([PERF-04])", async () => {
+    const mediumCompact = JSON.stringify({ medium: "y".repeat(150 * 1024) });
+    const mediumDetail = makeDetail(
+      {
+        responseBodyText: mediumCompact,
+        responseBodyBase64: "",
+      },
+      {
+        id: 802,
+        contentType: "application/json",
+        bodySize: mediumCompact.length,
+      }
+    );
+
+    renderInspector({ detail: mediumDetail });
+
+    await waitFor(() => {
+      const updated = screen.getAllByTestId("monaco-inspector-mock");
+      expect(updated[updated.length - 1].textContent).toContain('\n  "medium":');
+    });
   });
 });

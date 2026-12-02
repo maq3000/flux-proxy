@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,23 @@ fn pid_name_cache() -> &'static DashMap<u32, (String, Instant)> {
     CACHE.get_or_init(DashMap::new)
 }
 
+/// Returns `true` only when `client_addr` has a non-zero port and belongs to this host
+/// (loopback or local host interface), meaning its owning PID can exist in the local OS TCP table.
+pub fn is_resolvable_local_client_addr(client_addr: SocketAddr) -> bool {
+    if client_addr.port() == 0 {
+        return false;
+    }
+    match client_addr.ip() {
+        IpAddr::V4(v4) if v4.is_loopback() => true,
+        IpAddr::V6(v6)
+            if v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) =>
+        {
+            true
+        }
+        _ => is_local_interface_ip(&client_addr),
+    }
+}
+
 /// Resolves an accepted loopback/local client TCP socket (`127.0.0.1:ephemeral_port` or `[::1]:port`)
 /// to its owning OS Process ID (PID) and executable name (`chrome.exe`, `node.exe`, `python`, `Postman`, etc.).
 pub fn resolve_client_process(
@@ -25,7 +42,7 @@ pub fn resolve_client_process(
     proxy_port: Option<u16>,
 ) -> Option<ClientProcessInfo> {
     // Only local / loopback client sockets exist in the local OS TCP table
-    if client_addr.port() == 0 || (!client_addr.ip().is_loopback() && !is_local_interface_ip(&client_addr)) {
+    if !is_resolvable_local_client_addr(client_addr) {
         return None;
     }
 
@@ -36,18 +53,19 @@ pub fn resolve_client_process(
     Some(ClientProcessInfo { pid, name })
 }
 
-/// Asynchronous non-blocking wrapper around [`resolve_client_process`].
-/// Executes OS process-table queries on Tokio's blocking thread pool with a short timeout
-/// so slow lookups (`GetExtendedTcpTable`, `/proc` scan, or `lsof`) never stall async worker threads.
-pub async fn resolve_client_process_async(
+async fn resolve_client_process_async_with<F>(
     client_addr: SocketAddr,
     proxy_port: Option<u16>,
-) -> Option<ClientProcessInfo> {
-    if client_addr.port() == 0 {
+    resolver: F,
+) -> Option<ClientProcessInfo>
+where
+    F: FnOnce(SocketAddr, Option<u16>) -> Option<ClientProcessInfo> + Send + 'static,
+{
+    if !is_resolvable_local_client_addr(client_addr) {
         return None;
     }
 
-    let handle = tokio::task::spawn_blocking(move || resolve_client_process(client_addr, proxy_port));
+    let handle = tokio::task::spawn_blocking(move || resolver(client_addr, proxy_port));
     match tokio::time::timeout(Duration::from_millis(250), handle).await {
         Ok(Ok(info)) => info,
         Ok(Err(_join_err)) => None,
@@ -56,6 +74,16 @@ pub async fn resolve_client_process_async(
             None
         }
     }
+}
+
+/// Asynchronous non-blocking wrapper around [`resolve_client_process`].
+/// Executes OS process-table queries on Tokio's blocking thread pool with a short timeout
+/// so slow lookups (`GetExtendedTcpTable`, `/proc` scan, or `lsof`) never stall async worker threads.
+pub async fn resolve_client_process_async(
+    client_addr: SocketAddr,
+    proxy_port: Option<u16>,
+) -> Option<ClientProcessInfo> {
+    resolve_client_process_async_with(client_addr, proxy_port, resolve_client_process).await
 }
 
 fn is_local_interface_ip(addr: &SocketAddr) -> bool {
@@ -583,5 +611,53 @@ mod tests {
             insert_pid_cache_entry(&cache, 1_000_000 + extra, format!("extra-{extra}.exe"), t_now);
             assert!(cache.len() <= PID_CACHE_MAX_ENTRIES);
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_client_process_async_with_skips_remote_and_zero_port_before_spawn_blocking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let remote_cases: &[SocketAddr] = &[
+            "192.168.1.55:54321".parse().unwrap(),
+            "203.0.113.42:54321".parse().unwrap(),
+            "[::ffff:192.168.1.55]:54321".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "[::1]:0".parse().unwrap(),
+        ];
+
+        for &addr in remote_cases {
+            let calls_clone = Arc::clone(&calls);
+            let res = resolve_client_process_async_with(addr, Some(8888), move |_a, _p| {
+                calls_clone.fetch_add(1, Ordering::SeqCst);
+                Some(ClientProcessInfo {
+                    pid: 42,
+                    name: "should-not-run".to_string(),
+                })
+            })
+            .await;
+            assert!(res.is_none(), "expected None for {addr}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "spawn_blocking resolver must not run for {addr}"
+            );
+        }
+
+        let local_addr: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert!(is_resolvable_local_client_addr(local_addr));
+        let calls_clone = Arc::clone(&calls);
+        let res = resolve_client_process_async_with(local_addr, Some(8888), move |_a, _p| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            Some(ClientProcessInfo {
+                pid: 777,
+                name: "loopback-app".to_string(),
+            })
+        })
+        .await
+        .expect("loopback socket must dispatch resolver");
+        assert_eq!(res.pid, 777);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

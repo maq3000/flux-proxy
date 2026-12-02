@@ -1,5 +1,4 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
 import { Check, Code2, Copy, WrapText, X } from "lucide-react";
 import {
   CODE_GENERATOR_TARGETS,
@@ -10,7 +9,10 @@ import {
   type CodeGenRequest,
   type CodeLanguageGroupId,
 } from "../lib/codeGenerators";
+import { formatBytes } from "../lib/formatters";
 import { getMonacoThemeName } from "../lib/monaco";
+import { MONACO_MODEL_PATHS } from "../lib/monacoLimits";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
 interface CodeSnippetModalProps {
@@ -322,8 +324,10 @@ export const CodeSnippetModal: React.FC<CodeSnippetModalProps> = ({
       {/* Read-Only Monaco Editor */}
       <div className="min-h-0 flex-1 overflow-hidden bg-canvas">
         {open && request && (
-          <Editor
+          <SafeMonacoEditor
             height="100%"
+            path={MONACO_MODEL_PATHS.codeSnippet}
+            payloadLabel="сгенерированный код"
             language={activeTarget.monacoLanguage}
             theme={monacoTheme}
             value={generatedCode}
@@ -348,6 +352,19 @@ export const CodeSnippetModal: React.FC<CodeSnippetModalProps> = ({
           <span className="text-fg">{activeTarget.fullLabel}</span>
           <span aria-hidden="true">•</span>
           <span>{lineCount} lines</span>
+          {request?.bodyOffloaded && (
+            <>
+              <span aria-hidden="true">•</span>
+              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-sans text-[10px] font-medium text-amber-300">
+                Offloaded-тело запроса (
+                {typeof request.offloadedBodySizeBytes === "number" &&
+                request.offloadedBodySizeBytes > 0
+                  ? formatBytes(request.offloadedBodySizeBytes)
+                  : "> 2 MB"}
+                ) не загружается в сниппет
+              </span>
+            </>
+          )}
           {request?.isBinaryBody && (
             <>
               <span aria-hidden="true">•</span>

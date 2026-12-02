@@ -44,7 +44,10 @@ vi.mock("../lib/tauriBridge", () => ({
   proxyBridge: mockProxyBridge,
 }));
 
-import { useProxySessions } from "./useProxySessions";
+import {
+  reconcileBootstrapSessions,
+  useProxySessions,
+} from "./useProxySessions";
 
 function makeSessionSummary(
   id: number,
@@ -136,7 +139,10 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
 
   it("validates port ranges, restarts on valid port changes, and supports stopped preview port updates", async () => {
     const { result } = renderHook(() => useProxySessions());
-    await waitFor(() => expect(listeners.batches.size).toBe(1));
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    });
 
     // Invalid ports are rejected with toast without touching proxyBridge
     for (const badPort of [0, -1, 65536, 8080.5]) {
@@ -180,7 +186,10 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
 
   it("rolls back to previous port when new port fails to bind, and handles double failure cleanly", async () => {
     const { result } = renderHook(() => useProxySessions());
-    await waitFor(() => expect(listeners.batches.size).toBe(1));
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    });
 
     mockProxyBridge.startProxy.mockImplementation(
       async (_host?: string, port = 8888) => {
@@ -223,7 +232,11 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     );
 
     const { result } = renderHook(() => useProxySessions());
-    await waitFor(() => expect(listeners.batches.size).toBe(1));
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(result.current.toastMessage).toContain("оставлен 8888");
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    });
 
     expect(result.current.status.port).toBe(8888);
     expect(result.current.toastMessage).toContain("оставлен 8888");
@@ -244,6 +257,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
       expect(listeners.breakpoints.size).toBe(1);
       expect(listeners.status.size).toBe(1);
       expect(listeners.stats.size).toBe(1);
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
     });
 
     // Emitting a session batch should append exactly once (no duplicate StrictMode listeners)
@@ -258,15 +272,21 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     expect(result.current.sessions).toHaveLength(1);
     expect(result.current.sessions[0].id).toBe(101);
 
-    // Unmounting clears all 5 active IPC subscriptions
+    // Unmounting clears all 5 active IPC subscriptions (both StrictMode mount #1 immediate abort cleanup and mount #2 unmount)
     unmount();
     expect(listeners.batches.size).toBe(0);
     expect(listeners.removed.size).toBe(0);
     expect(listeners.breakpoints.size).toBe(0);
     expect(listeners.status.size).toBe(0);
     expect(listeners.stats.size).toBe(0);
-    expect(unlistenSpies.batches).toHaveBeenCalledTimes(1);
-    expect(unlistenSpies.status).toHaveBeenCalledTimes(1);
+    expect(unlistenSpies.batches).toHaveBeenCalledTimes(
+      mockProxyBridge.subscribeSessionBatches.mock.calls.length
+    );
+    expect(unlistenSpies.status).toHaveBeenCalledTimes(
+      mockProxyBridge.subscribeStatusChanged.mock.calls.length
+    );
+    expect(mockProxyBridge.subscribeSessionBatches).toHaveBeenCalledTimes(2);
+    expect(mockProxyBridge.subscribeStatusChanged).toHaveBeenCalledTimes(2);
   });
 
   it("cleans up a late-resolving subscription immediately if unmounted mid-bootstrap", async () => {
@@ -355,7 +375,10 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     });
 
     const { result } = renderHook(() => useProxySessions());
-    await waitFor(() => expect(listeners.batches.size).toBe(1));
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    });
 
     // Empty selection
     await act(async () => {
@@ -417,7 +440,10 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
 
   it("deduplicates duplicate session IDs even when flushed into an initially empty sessions list (BUG-02)", async () => {
     const { result } = renderHook(() => useProxySessions());
-    await waitFor(() => expect(listeners.batches.size).toBe(1));
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    });
     expect(result.current.sessions).toHaveLength(0);
 
     const inFlight = makeSessionSummary(1, { status: 0 });
@@ -444,7 +470,10 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     mockState.sessions = [makeSessionSummary(1, { status: 0 })];
 
     const { result } = renderHook(() => useProxySessions());
-    await waitFor(() => expect(listeners.batches.size).toBe(1));
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    });
     await waitFor(() => expect(result.current.selectedId).toBe(1));
     await waitFor(() =>
       expect(mockProxyBridge.getSessionDetail).toHaveBeenCalledWith(1)
@@ -514,6 +543,9 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
       expect(listeners.breakpoints.size).toBe(1);
       expect(listeners.status.size).toBe(1);
       expect(listeners.stats.size).toBe(1);
+      expect(mockProxyBridge.setBindConfiguration).toHaveBeenCalledTimes(2);
+      expect(result.current.status.bindMode).toBe("loopback");
+      expect(result.current.toastMessage).toContain("127.0.0.1");
     });
 
     expect(mockProxyBridge.setBindConfiguration).toHaveBeenNthCalledWith(
@@ -702,5 +734,184 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
       DEFAULT_SANITIZATION_OPTIONS,
       true
     );
+  });
+
+  it("registers all 5 IPC subscriptions strictly before getSessions and proxy startup/reconfig ([CONC-03])", async () => {
+    window.localStorage.setItem("fluxproxy.proxyPort.v1", JSON.stringify(9095));
+    window.localStorage.setItem("fluxproxy.bindMode.v1", JSON.stringify("all"));
+
+    const { result } = renderHook(() => useProxySessions());
+
+    await waitFor(() => {
+      expect(mockProxyBridge.startProxy).toHaveBeenCalledWith(undefined, 9095);
+      expect(result.current.status.port).toBe(9095);
+    });
+
+    const subOrders = [
+      mockProxyBridge.subscribeSessionBatches.mock.invocationCallOrder[0],
+      mockProxyBridge.subscribeSessionsRemoved.mock.invocationCallOrder[0],
+      mockProxyBridge.subscribeBreakpointsChanged.mock.invocationCallOrder[0],
+      mockProxyBridge.subscribeStatusChanged.mock.invocationCallOrder[0],
+      mockProxyBridge.subscribeStorageStatsChanged.mock.invocationCallOrder[0],
+    ];
+    const initRpcOrders = [
+      mockProxyBridge.setSessionRetentionLimit.mock.invocationCallOrder[0],
+      mockProxyBridge.updateFilterBackendConfig.mock.invocationCallOrder[0],
+      mockProxyBridge.getSessions.mock.invocationCallOrder[0],
+      mockProxyBridge.getStatus.mock.invocationCallOrder[0],
+      mockProxyBridge.getMemoryStorageStats.mock.invocationCallOrder[0],
+      mockProxyBridge.setBindConfiguration.mock.invocationCallOrder[0],
+      mockProxyBridge.stopProxy.mock.invocationCallOrder[0],
+      mockProxyBridge.startProxy.mock.invocationCallOrder[0],
+    ];
+
+    expect(Math.max(...subOrders)).toBeLessThan(Math.min(...initRpcOrders));
+  });
+
+  it("buffers and reconciles batches, removals, breakpoints, status, and storage stats emitted while getSessions() is pending ([CONC-03])", async () => {
+    let resolveSessions!: (sessions: SessionSummary[]) => void;
+    mockProxyBridge.getSessions.mockImplementationOnce(
+      () =>
+        new Promise<SessionSummary[]>((resolve) => {
+          resolveSessions = resolve;
+        })
+    );
+
+    const { result } = renderHook(() => useProxySessions());
+
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+      expect(listeners.removed.size).toBe(1);
+      expect(listeners.breakpoints.size).toBe(1);
+      expect(listeners.status.size).toBe(1);
+      expect(listeners.stats.size).toBe(1);
+      expect(mockProxyBridge.getSessions).toHaveBeenCalledTimes(1);
+    });
+
+    // While getSessions() is still in flight, emit early IPC updates
+    await act(async () => {
+      for (const cb of listeners.batches) {
+        cb([
+          makeSessionSummary(10, { status: 201 }),
+          makeSessionSummary(1, { status: 0 }),
+        ]);
+        cb([makeSessionSummary(11, { status: 202 })]);
+      }
+      for (const cb of listeners.removed) {
+        cb([2, 10]);
+      }
+      for (const cb of listeners.breakpoints) {
+        cb([
+          {
+            breakpointId: "bp-early",
+            sessionId: 11,
+            stage: "request",
+            createdAt: "2026-11-19T12:00:01.000Z",
+            timeoutSecs: 60,
+            scheme: "https",
+            method: "POST",
+            url: "https://api.example.com/v1/early",
+            host: "api.example.com",
+            path: "/v1/early",
+            requestHeaders: [],
+            requestBodyBase64: "",
+            requestBodyText: null,
+            responseStatus: null,
+            responseHeaders: [],
+            responseBodyBase64: "",
+            responseBodyText: null,
+          },
+        ]);
+      }
+      for (const cb of listeners.status) {
+        cb({
+          ...mockState.status,
+          activeSessions: 3,
+        });
+      }
+      for (const cb of listeners.stats) {
+        cb({
+          ramSessions: 2,
+          archivedSessions: 5,
+          sqliteSizeBytes: 2048,
+          droppedSessionsCount: 0,
+          sessionRetentionLimit: 10_000,
+          dropNonMatching: false,
+        });
+      }
+    });
+
+    // Still bootstrapping: snapshot has not been committed yet
+    expect(result.current.sessions).toHaveLength(0);
+
+    // Resolve snapshot containing completed #1 and removed #2
+    await act(async () => {
+      resolveSessions([
+        makeSessionSummary(1, { status: 200 }),
+        makeSessionSummary(2, { status: 200 }),
+      ]);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(result.current.sessions).toHaveLength(2);
+    });
+
+    expect(result.current.sessions.map((s) => [s.id, s.status])).toEqual([
+      [1, 200],
+      [11, 202],
+    ]);
+    expect(result.current.pausedBreakpoints).toHaveLength(1);
+    expect(result.current.pausedBreakpoints[0].breakpointId).toBe("bp-early");
+    expect(result.current.status.activeSessions).toBe(3);
+    expect(result.current.storageStats.archivedSessions).toBe(5);
+
+    // Live updates emitted after bootstrap continue flushing normally
+    await act(async () => {
+      for (const cb of listeners.batches) {
+        cb([makeSessionSummary(12, { status: 204 })]);
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(result.current.sessions.map((s) => s.id)).toEqual([1, 11, 12]);
+  });
+
+  it("reconcileBootstrapSessions enforces seq bounds, stale overlap protection, removals, and retentionLimit ([CONC-03])", () => {
+    const initial = [
+      makeSessionSummary(1, { status: 200 }),
+      makeSessionSummary(2, { status: 200 }),
+    ];
+
+    const reconciled = reconcileBootstrapSessions(
+      initial,
+      [
+        // Pre-request seq should be skipped
+        { kind: "batch", seq: 1, items: [makeSessionSummary(99, { status: 200 })] },
+        // Overlap-window stale in-flight status:0 must not overwrite completed snapshot #1
+        { kind: "batch", seq: 3, items: [makeSessionSummary(1, { status: 0 })] },
+        // Overlap-window new completed session #3 is kept
+        { kind: "batch", seq: 4, items: [makeSessionSummary(3, { status: 201 })] },
+        // Remove #2 from snapshot
+        { kind: "removed", seq: 5, ids: [2] },
+        // Post-snapshot batch updates #1 and adds #4
+        {
+          kind: "batch",
+          seq: 6,
+          items: [
+            makeSessionSummary(1, { status: 502 }),
+            makeSessionSummary(4, { status: 202 }),
+          ],
+        },
+      ],
+      2,
+      4,
+      2
+    );
+
+    expect(reconciled.map((s) => [s.id, s.status])).toEqual([
+      [3, 201],
+      [4, 202],
+    ]);
   });
 });

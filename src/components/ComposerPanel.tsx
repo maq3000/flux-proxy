@@ -6,7 +6,6 @@ import React, {
   useRef,
   useState,
 } from "react";
-import Editor from "@monaco-editor/react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -50,6 +49,12 @@ import {
 } from "../lib/curlParser";
 import { formatBytes, formatDuration, tryFormatJson } from "../lib/formatters";
 import { getMonacoThemeName } from "../lib/monaco";
+import {
+  exceedsMonacoRenderLimit,
+  getUtf8ByteLength,
+  MAX_SYNC_JSON_FORMAT_BYTES,
+  MONACO_MODEL_PATHS,
+} from "../lib/monacoLimits";
 import { getSectionMeta } from "../lib/sectionRegistry";
 import { proxyBridge } from "../lib/tauriBridge";
 import type {
@@ -57,6 +62,7 @@ import type {
   HeaderPair,
   SessionDetail,
 } from "../types/proxy";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
 interface ComposerPanelProps {
@@ -147,6 +153,18 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
     () => (curlInput.trim().length > 0 ? parseCurlCommand(curlInput) : null),
     [curlInput]
   );
+
+  const composerResponseText = useMemo(() => {
+    if (!lastResponse) return "";
+    const raw = lastResponse.responseBodyText ?? "";
+    if (exceedsMonacoRenderLimit(raw, lastResponse.summary.bodySize)) {
+      return "";
+    }
+    if (getUtf8ByteLength(raw) > MAX_SYNC_JSON_FORMAT_BYTES) {
+      return raw;
+    }
+    return tryFormatJson(raw).formatted || raw;
+  }, [lastResponse]);
 
   useEffect(() => {
     const dialog = curlDialogRef.current;
@@ -869,8 +887,10 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                   </button>
                 </div>
               ) : (
-                <Editor
+                <SafeMonacoEditor
                   height="100%"
+                  path={MONACO_MODEL_PATHS.composerRequestBody}
+                  payloadLabel="тело запроса Composer"
                   language="json"
                   theme={monacoTheme}
                   value={body}
@@ -940,15 +960,14 @@ export const ComposerPanel: React.FC<ComposerPanelProps> = ({
                   </span>
                 </div>
                 <div className="min-h-0 flex-1 overflow-hidden">
-                  <Editor
+                  <SafeMonacoEditor
                     height="100%"
+                    path={MONACO_MODEL_PATHS.composerResponseBody}
+                    declaredSizeBytes={lastResponse.summary.bodySize}
+                    payloadLabel="ответ Composer"
                     language="json"
                     theme={monacoTheme}
-                    value={
-                      tryFormatJson(lastResponse.responseBodyText).formatted ||
-                      lastResponse.responseBodyText ||
-                      ""
-                    }
+                    value={composerResponseText}
                     options={{
                       readOnly: true,
                       minimap: { enabled: false },

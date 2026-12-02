@@ -1,5 +1,4 @@
 import React, { useEffect, useId, useState } from "react";
-import Editor from "@monaco-editor/react";
 import { Clock, Plus, Save, Sliders, Trash2 } from "lucide-react";
 import { useContextMenu } from "../hooks/useContextMenu";
 import {
@@ -8,11 +7,13 @@ import {
   copyTextToClipboard,
 } from "../lib/contextMenuBuilders";
 import { getMonacoThemeName } from "../lib/monaco";
+import { MONACO_MODEL_PATHS } from "../lib/monacoLimits";
 import type {
   AutoResponderRule,
   RuleActionType,
   RuleMatchTarget,
 } from "../types/proxy";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
 interface AutoResponderPanelProps {
@@ -235,7 +236,6 @@ export const AutoResponderPanel: React.FC<AutoResponderPanelProps> = ({
       {/* Right Rule Inspector & Monaco Mock Payload Editor */}
       {activeRule ? (
         <RuleDetailForm
-          key={activeRule.id}
           rule={activeRule}
           monacoTheme={monacoTheme}
           onSave={onUpsertRule}
@@ -444,8 +444,10 @@ const RuleDetailForm: React.FC<{
           <span className="font-mono">Content-Type: application/json</span>
         </div>
         <div className="flex-1 overflow-hidden">
-          <Editor
+          <SafeMonacoEditor
             height="100%"
+            path={MONACO_MODEL_PATHS.autoResponderBody}
+            payloadLabel="тело ответа AutoResponder"
             language="json"
             theme={monacoTheme}
             value={draft.responseBody}

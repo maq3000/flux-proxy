@@ -2559,3 +2559,18 @@ async fn sec01_upstream_proxy_chaining_blocks_remote_http_connect_and_ws_ssrf() 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+#[test]
+fn should_resolve_client_process_skips_remote_lan_and_zero_port_peers() {
+    assert!(!should_resolve_client_process("192.168.1.55:54321".parse().unwrap()));
+    assert!(!should_resolve_client_process("203.0.113.42:54321".parse().unwrap()));
+    assert!(!should_resolve_client_process("[2001:db8::1]:54321".parse().unwrap()));
+    assert!(!should_resolve_client_process("[::ffff:192.168.1.55]:54321".parse().unwrap()));
+    assert!(!should_resolve_client_process("[::ffff:0:127.0.0.1]:54321".parse().unwrap()));
+    assert!(!should_resolve_client_process("127.0.0.1:0".parse().unwrap()));
+    assert!(!should_resolve_client_process("[::1]:0".parse().unwrap()));
+
+    assert!(should_resolve_client_process("127.0.0.1:54321".parse().unwrap()));
+    assert!(should_resolve_client_process("[::1]:54321".parse().unwrap()));
+    assert!(should_resolve_client_process("[::ffff:127.0.0.1]:54321".parse().unwrap()));
+}
+

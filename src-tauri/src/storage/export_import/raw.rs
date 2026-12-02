@@ -86,9 +86,14 @@ pub fn decode_detail_body_bytes(detail: &SessionDetail, is_response: bool) -> Ve
     };
 
     if !b64.is_empty() {
-        let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
-        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&cleaned) {
-            return decoded;
+        let decoded = if b64.bytes().any(|b| b.is_ascii_whitespace()) {
+            let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+            base64::engine::general_purpose::STANDARD.decode(&cleaned)
+        } else {
+            base64::engine::general_purpose::STANDARD.decode(b64)
+        };
+        if let Ok(bytes) = decoded {
+            return bytes;
         }
     }
 

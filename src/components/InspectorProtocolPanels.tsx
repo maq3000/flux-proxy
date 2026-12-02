@@ -1,5 +1,5 @@
 import React, { useId, useMemo, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   AlertTriangle,
   ArrowDown,
@@ -29,12 +29,9 @@ import {
   detectTextWizardTab,
 } from "../lib/contextMenuBuilders";
 import { formatBytes, tryFormatJson } from "../lib/formatters";
-import {
-  exceedsMonacoRenderLimit,
-  MONACO_MODEL_PATHS,
-} from "../lib/monacoLimits";
+import { MONACO_MODEL_PATHS } from "../lib/monacoLimits";
 import { textToHex } from "../lib/textWizard";
-import { MonacoSizeGuardNotice } from "./MonacoSizeGuardNotice";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import {
   analyzeAuth,
   analyzeCaching,
@@ -61,6 +58,7 @@ export const SseInspectorPanel: React.FC<{
   onNotify?: (msg: string) => void;
 }> = ({ detail, monacoTheme, onOpenTextWizard, onNotify }) => {
   const captionId = useId();
+  const sseScrollRef = useRef<HTMLDivElement>(null);
   const { openContextMenu } = useContextMenu();
   const [selectedIdx, setSelectedIdx] = useState<number>(1);
   const [copiedStream, setCopiedStream] = useState(false);
@@ -70,10 +68,37 @@ export const SseInspectorPanel: React.FC<{
     [detail.responseBodyText, detail.sseEvents]
   );
 
-  const selectedEvent =
-    analysis.events.find((e) => e.index === selectedIdx) ??
-    analysis.events[0] ??
-    null;
+  const selectedEvent = useMemo(() => {
+    const events = analysis.events;
+    if (events.length === 0) return null;
+    if (
+      selectedIdx >= 1 &&
+      selectedIdx <= events.length &&
+      events[selectedIdx - 1]?.index === selectedIdx
+    ) {
+      return events[selectedIdx - 1];
+    }
+    return events.find((e) => e.index === selectedIdx) ?? events[0] ?? null;
+  }, [analysis.events, selectedIdx]);
+
+  const sseVirtualizer = useVirtualizer({
+    count: analysis.events.length,
+    getScrollElement: () => sseScrollRef.current,
+    estimateSize: () => 28,
+    overscan: 12,
+    initialRect: { width: 640, height: 320 },
+  });
+  const virtualSseItems = sseVirtualizer.getVirtualItems();
+  const ssePaddingTop =
+    virtualSseItems.length > 0 ? virtualSseItems[0].start : 0;
+  const ssePaddingBottom =
+    virtualSseItems.length > 0
+      ? Math.max(
+          0,
+          sseVirtualizer.getTotalSize() -
+            virtualSseItems[virtualSseItems.length - 1].end
+        )
+      : 0;
 
   const fullSseStreamText = useMemo(() => {
     if (detail.responseBodyText && detail.responseBodyText.trim()) {
@@ -199,10 +224,11 @@ export const SseInspectorPanel: React.FC<{
       {/* Split Timeline Table + Selected Chunk JSON Viewer */}
       <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-hairline lg:grid-cols-12 lg:divide-x lg:divide-y-0">
         <div
+          ref={sseScrollRef}
           tabIndex={0}
           role="region"
           aria-labelledby={captionId}
-          className="filter-table-wrapper lg:col-span-7"
+          className="filter-table-wrapper min-h-0 lg:col-span-7"
         >
           <table
             className="filter-data-table font-mono text-xs tabular-nums"
@@ -228,11 +254,22 @@ export const SseInspectorPanel: React.FC<{
               </tr>
             </thead>
             <tbody>
-              {analysis.events.map((ev) => {
+              {ssePaddingTop > 0 && (
+                <tr aria-hidden="true" data-virtual-spacer="true">
+                  <td
+                    colSpan={5}
+                    style={{ height: `${ssePaddingTop}px`, padding: 0, border: 0 }}
+                  />
+                </tr>
+              )}
+              {virtualSseItems.map((virtualRow) => {
+                const ev = analysis.events[virtualRow.index];
+                if (!ev) return null;
                 const isSelected = selectedEvent?.index === ev.index;
                 return (
                   <tr
                     key={ev.index}
+                    data-index={virtualRow.index}
                     onClick={() => setSelectedIdx(ev.index)}
                     onContextMenu={(e) => handleSseRowContextMenu(e, ev)}
                     className={`cursor-pointer border-b border-hairline/50 transition-colors ${
@@ -280,6 +317,18 @@ export const SseInspectorPanel: React.FC<{
                   </tr>
                 );
               })}
+              {ssePaddingBottom > 0 && (
+                <tr aria-hidden="true" data-virtual-spacer="true">
+                  <td
+                    colSpan={5}
+                    style={{
+                      height: `${ssePaddingBottom}px`,
+                      padding: 0,
+                      border: 0,
+                    }}
+                  />
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -299,18 +348,12 @@ export const SseInspectorPanel: React.FC<{
                   ? JSON.stringify(selectedEvent.parsedJson, null, 2)
                   : selectedEvent.data
                 : "";
-              if (exceedsMonacoRenderLimit(sseText, selectedEvent?.byteLength)) {
-                return (
-                  <MonacoSizeGuardNotice
-                    payloadLabel="SSE событие"
-                    sizeBytes={selectedEvent?.byteLength}
-                  />
-                );
-              }
               return (
-                <Editor
+                <SafeMonacoEditor
                   height="100%"
                   path={MONACO_MODEL_PATHS.inspectorSseEvent}
+                  declaredSizeBytes={selectedEvent?.byteLength}
+                  payloadLabel="SSE событие"
                   language={selectedEvent?.parsedJson ? "json" : "plaintext"}
                   theme={monacoTheme}
                   value={sseText}
@@ -388,8 +431,31 @@ export const WebSocketFramesPanel: React.FC<{
   const modeGroupName = useId();
   const payloadId = useId();
   const payloadErrId = useId();
+  const wsScrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const { openContextMenu } = useContextMenu();
+
+  const wsVirtualizer = useVirtualizer({
+    count: frames.length,
+    getScrollElement: () => wsScrollRef.current,
+    estimateSize: () => 32,
+    overscan: 12,
+    initialRect: { width: 640, height: 320 },
+    measureElement: (el) => {
+      const h = el.getBoundingClientRect().height;
+      return h > 0 ? h : 32;
+    },
+  });
+  const virtualWsItems = wsVirtualizer.getVirtualItems();
+  const wsPaddingTop = virtualWsItems.length > 0 ? virtualWsItems[0].start : 0;
+  const wsPaddingBottom =
+    virtualWsItems.length > 0
+      ? Math.max(
+          0,
+          wsVirtualizer.getTotalSize() -
+            virtualWsItems[virtualWsItems.length - 1].end
+        )
+      : 0;
 
   const [mode, setMode] = useState<WsPayloadMode>("text");
   const [payload, setPayload] = useState("");
@@ -598,45 +664,58 @@ export const WebSocketFramesPanel: React.FC<{
       </div>
 
       {/* Frames Table */}
-      <div className="min-h-0 flex-1 overflow-auto">
-        {frames.length === 0 ? (
-          <div className="flex h-full min-h-[96px] items-center justify-center p-6 text-xs text-subtle">
-            Нет перехваченных WebSocket-кадров в этой сессии.
-          </div>
-        ) : (
-          <div
-            tabIndex={0}
-            role="region"
-            aria-labelledby={captionId}
-            className="filter-table-wrapper p-2 select-text"
+      {frames.length === 0 ? (
+        <div className="flex min-h-[96px] flex-1 items-center justify-center p-6 text-xs text-subtle">
+          Нет перехваченных WebSocket-кадров в этой сессии.
+        </div>
+      ) : (
+        <div
+          ref={wsScrollRef}
+          tabIndex={0}
+          role="region"
+          aria-labelledby={captionId}
+          className="filter-table-wrapper min-h-0 flex-1 p-2 select-text"
+        >
+          <table
+            className="filter-data-table font-mono text-xs tabular-nums"
+            style={
+              {
+                "--label-2": '"Направление"',
+                "--label-3": '"Opcode"',
+                "--label-4": '"Размер"',
+                "--label-5": '"Payload"',
+              } as React.CSSProperties
+            }
           >
-            <table
-              className="filter-data-table font-mono text-xs tabular-nums"
-              style={
-                {
-                  "--label-2": '"Направление"',
-                  "--label-3": '"Opcode"',
-                  "--label-4": '"Размер"',
-                  "--label-5": '"Payload"',
-                } as React.CSSProperties
-              }
-            >
-              <caption id={captionId} className="sr-only">
-                Перехваченные кадры WebSocket
-              </caption>
-              <thead>
-                <tr className="border-b border-hairline text-left text-[10px] uppercase text-subtle">
-                  <th className="px-2 py-1.5">#</th>
-                  <th className="px-2 py-1.5">Dir</th>
-                  <th className="px-2 py-1.5">Opcode</th>
-                  <th className="px-2 py-1.5 text-right">Bytes</th>
-                  <th className="px-2 py-1.5">Payload Preview</th>
+            <caption id={captionId} className="sr-only">
+              Перехваченные кадры WebSocket
+            </caption>
+            <thead>
+              <tr className="border-b border-hairline text-left text-[10px] uppercase text-subtle">
+                <th className="px-2 py-1.5">#</th>
+                <th className="px-2 py-1.5">Dir</th>
+                <th className="px-2 py-1.5">Opcode</th>
+                <th className="px-2 py-1.5 text-right">Bytes</th>
+                <th className="px-2 py-1.5">Payload Preview</th>
+              </tr>
+            </thead>
+            <tbody>
+              {wsPaddingTop > 0 && (
+                <tr aria-hidden="true" data-virtual-spacer="true">
+                  <td
+                    colSpan={5}
+                    style={{ height: `${wsPaddingTop}px`, padding: 0, border: 0 }}
+                  />
                 </tr>
-              </thead>
-              <tbody>
-                {frames.map((f) => (
+              )}
+              {virtualWsItems.map((virtualRow) => {
+                const f = frames[virtualRow.index];
+                if (!f) return null;
+                return (
                   <tr
                     key={`${f.index}-${f.timestamp}`}
+                    data-index={virtualRow.index}
+                    ref={wsVirtualizer.measureElement}
                     onContextMenu={(e) => handleWsRowContextMenu(e, f)}
                     className="border-b border-hairline/50 hover:bg-hover/40"
                   >
@@ -673,12 +752,24 @@ export const WebSocketFramesPanel: React.FC<{
                       {f.payloadPreview}
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+                );
+              })}
+              {wsPaddingBottom > 0 && (
+                <tr aria-hidden="true" data-virtual-spacer="true">
+                  <td
+                    colSpan={5}
+                    style={{
+                      height: `${wsPaddingBottom}px`,
+                      padding: 0,
+                      border: 0,
+                    }}
+                  />
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {/* Live Injection Panel (only for open WS connections) */}
       {canInject && (
@@ -1140,24 +1231,21 @@ export const ProtobufGrpcPanel: React.FC<{
         <div className="p-4 text-xs text-rose-300">{analysis.error}</div>
       ) : viewMode === "json" ? (
         <div className="flex-1 overflow-hidden">
-          {exceedsMonacoRenderLimit(analysis.jsonProjection) ? (
-            <MonacoSizeGuardNotice payloadLabel="Protobuf JSON" />
-          ) : (
-            <Editor
-              height="100%"
-              path={MONACO_MODEL_PATHS.inspectorProtobufJson}
-              language="json"
-              theme={monacoTheme}
-              value={analysis.jsonProjection}
-              options={{
-                readOnly: true,
-                minimap: { enabled: false },
-                fontSize: 12,
-                wordWrap: "on",
-                scrollBeyondLastLine: false,
-              }}
-            />
-          )}
+          <SafeMonacoEditor
+            height="100%"
+            path={MONACO_MODEL_PATHS.inspectorProtobufJson}
+            payloadLabel="Protobuf JSON"
+            language="json"
+            theme={monacoTheme}
+            value={analysis.jsonProjection}
+            options={{
+              readOnly: true,
+              minimap: { enabled: false },
+              fontSize: 12,
+              wordWrap: "on",
+              scrollBeyondLastLine: false,
+            }}
+          />
         </div>
       ) : (
         <div

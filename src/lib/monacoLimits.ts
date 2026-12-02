@@ -8,6 +8,8 @@
  */
 
 export const MAX_MONACO_RENDER_BYTES = 2 * 1024 * 1024;
+export const MAX_SYNC_JSON_FORMAT_BYTES = 128 * 1024;
+export const MAX_DEFERRED_JSON_FORMAT_BYTES = 512 * 1024;
 
 export const MONACO_MODEL_PATHS = {
   inspectorRequestRaw: "inmemory://fluxproxy/inspector/request/raw.http",
@@ -22,6 +24,11 @@ export const MONACO_MODEL_PATHS = {
   diffModified: "inmemory://fluxproxy/diff/modified",
   breakpointBody: "inmemory://fluxproxy/breakpoints/active-body",
   openApiSpec: "inmemory://fluxproxy/openapi/spec",
+  codeSnippet: "inmemory://fluxproxy/code-snippet/generated",
+  composerRequestBody: "inmemory://fluxproxy/composer/request/body.json",
+  composerResponseBody: "inmemory://fluxproxy/composer/response/body.json",
+  autoResponderBody: "inmemory://fluxproxy/autoresponder/active-rule-body.json",
+  pythonScript: "inmemory://fluxproxy/scripting/fluxproxy_script.py",
 } as const;
 
 const utf8Encoder = new TextEncoder();

@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
 import {
   Panel,
   PanelGroup,
@@ -63,20 +62,23 @@ import { hexToRgba, sanitizeMarkedColor } from "../lib/sessionDiff";
 import { getMonacoThemeName } from "../lib/monaco";
 import {
   estimateBase64ByteLength,
-  exceedsMonacoRenderLimit,
   getUtf8ByteLength,
+  MAX_DEFERRED_JSON_FORMAT_BYTES,
   MAX_MONACO_RENDER_BYTES,
+  MAX_SYNC_JSON_FORMAT_BYTES,
   MONACO_MODEL_PATHS,
 } from "../lib/monacoLimits";
-import { MonacoSizeGuardNotice } from "./MonacoSizeGuardNotice";
 import {
-  analyzeAuth,
-  analyzeCaching,
+  hasAuthSignals,
+  hasCachingSignals,
   hasMultipartOrFormPayload,
   hasProtobufOrGrpcContentType,
   isSseSession,
 } from "../lib/protocolInspectors";
 import { proxyBridge } from "../lib/tauriBridge";
+import { yieldToMainThread } from "../lib/yieldToMain";
+import { useProxyStore } from "../stores/proxyStore";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import {
   FLUX_PANEL_AUTOSAVE_IDS,
   FLUX_PANEL_LAYOUT_RESET_EVENT,
@@ -177,6 +179,157 @@ const RESPONSE_TABS: { id: InspectorTab; label: string }[] = [
   { id: "image", label: "Image" },
   { id: "hex", label: "Hex" },
 ];
+
+function isLikelyJsonBody(
+  bodyText: string | null | undefined,
+  contentType: string | null | undefined,
+  headers: HeaderPair[],
+  isOffloaded: boolean
+): boolean {
+  const ctLower = (
+    contentType ||
+    headers.find((h) => h.name.toLowerCase() === "content-type")?.value ||
+    ""
+  ).toLowerCase();
+  if (ctLower.includes("json")) {
+    return true;
+  }
+  if (isOffloaded || !bodyText) return false;
+  const trimmed = bodyText.trim();
+  if (!trimmed) return false;
+  if (getUtf8ByteLength(trimmed) <= MAX_SYNC_JSON_FORMAT_BYTES) {
+    try {
+      JSON.parse(trimmed);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  );
+}
+
+function useFormattedJsonBody(params: {
+  enabled: boolean;
+  text: string | null | undefined;
+  sizeBytes: number;
+  emptyFallback: string;
+}): {
+  value: string;
+  isFormatting: boolean;
+  isDeferredManual: boolean;
+  triggerManualFormat: () => void;
+} {
+  const { enabled, text, sizeBytes, emptyFallback } = params;
+  const rawText = text ?? "";
+  const hasContent = rawText.trim().length > 0;
+  const textBytes = useMemo(
+    () => (enabled && hasContent ? getUtf8ByteLength(rawText) : 0),
+    [enabled, hasContent, rawText]
+  );
+  const totalBytes = Math.max(sizeBytes, textBytes);
+  const oversized = totalBytes > MAX_MONACO_RENDER_BYTES;
+
+  const [asyncFormatted, setAsyncFormatted] = useState<{
+    source: string;
+    value: string;
+  } | null>(null);
+  const [isDeferredFormatting, setIsDeferredFormatting] = useState(false);
+  const manualFormatTokenRef = useRef(0);
+
+  useEffect(() => {
+    manualFormatTokenRef.current += 1;
+    setIsDeferredFormatting(false);
+    return () => {
+      manualFormatTokenRef.current += 1;
+    };
+  }, [enabled, oversized, rawText]);
+
+  const syncValue = useMemo(() => {
+    if (!enabled || oversized) return "";
+    if (!hasContent) return emptyFallback;
+    if (textBytes <= MAX_SYNC_JSON_FORMAT_BYTES) {
+      return tryFormatJson(rawText).formatted || emptyFallback;
+    }
+    return rawText;
+  }, [emptyFallback, enabled, hasContent, oversized, rawText, textBytes]);
+
+  useEffect(() => {
+    if (
+      !enabled ||
+      oversized ||
+      !hasContent ||
+      textBytes <= MAX_SYNC_JSON_FORMAT_BYTES ||
+      textBytes > MAX_DEFERRED_JSON_FORMAT_BYTES
+    ) {
+      setIsDeferredFormatting(false);
+      return;
+    }
+    if (asyncFormatted?.source === rawText) {
+      setIsDeferredFormatting(false);
+      return;
+    }
+    let cancelled = false;
+    setIsDeferredFormatting(true);
+    void (async () => {
+      await yieldToMainThread();
+      if (cancelled) return;
+      const formatted = tryFormatJson(rawText).formatted || emptyFallback;
+      if (!cancelled) {
+        setAsyncFormatted({ source: rawText, value: formatted });
+        setIsDeferredFormatting(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [asyncFormatted?.source, emptyFallback, enabled, hasContent, oversized, rawText, textBytes]);
+
+  useEffect(() => {
+    if (asyncFormatted && asyncFormatted.source !== rawText) {
+      setAsyncFormatted(null);
+    }
+  }, [asyncFormatted, rawText]);
+
+  const triggerManualFormat = useCallback(() => {
+    if (!enabled || oversized || !hasContent || isDeferredFormatting) return;
+    const token = ++manualFormatTokenRef.current;
+    setIsDeferredFormatting(true);
+    void (async () => {
+      await yieldToMainThread();
+      if (manualFormatTokenRef.current !== token) return;
+      const formatted = tryFormatJson(rawText).formatted || emptyFallback;
+      if (manualFormatTokenRef.current !== token) return;
+      setAsyncFormatted({ source: rawText, value: formatted });
+      setIsDeferredFormatting(false);
+    })();
+  }, [emptyFallback, enabled, hasContent, isDeferredFormatting, oversized, rawText]);
+
+  if (!enabled || oversized) {
+    return {
+      value: "",
+      isFormatting: false,
+      isDeferredManual: false,
+      triggerManualFormat,
+    };
+  }
+
+  const resolvedValue =
+    asyncFormatted?.source === rawText ? asyncFormatted.value : syncValue;
+  const isDeferredManual =
+    hasContent &&
+    textBytes > MAX_DEFERRED_JSON_FORMAT_BYTES &&
+    asyncFormatted?.source !== rawText;
+
+  return {
+    value: resolvedValue,
+    isFormatting: isDeferredFormatting,
+    isDeferredManual,
+    triggerManualFormat,
+  };
+}
 
 export const SessionInspector: React.FC<SessionInspectorProps> = ({
   detail,
@@ -302,6 +455,45 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
   const reqLoadTokenRef = useRef(0);
 
   const activeDetailId = detail?.summary.id ?? null;
+  const hasSessions = useProxyStore((s) => s.sessions.length > 0);
+  const prevHasSessionsRef = useRef<boolean>(hasSessions);
+
+  // Release cached lazy bodies whenever the selected session switches (`CONC-07`)
+  useEffect(() => {
+    respLoadTokenRef.current += 1;
+    reqLoadTokenRef.current += 1;
+    setLoadingRespState(null);
+    setLoadingReqState(null);
+    setRespBodyErrorEntry(null);
+    setReqBodyErrorEntry(null);
+    setLoadedRespEntry((prev) =>
+      activeDetailId !== null && prev?.sessionId === activeDetailId ? prev : null
+    );
+    setLoadedReqEntry((prev) =>
+      activeDetailId !== null && prev?.sessionId === activeDetailId ? prev : null
+    );
+    setExtraWsFramesEntry((prev) =>
+      activeDetailId !== null && prev?.sessionId === activeDetailId ? prev : null
+    );
+  }, [activeDetailId]);
+
+  // Clear lazy body cache when all sessions are cleared (`Clear`, `CONC-07`)
+  useEffect(() => {
+    const hadSessions = prevHasSessionsRef.current;
+    prevHasSessionsRef.current = hasSessions;
+    if (hadSessions && !hasSessions) {
+      respLoadTokenRef.current += 1;
+      reqLoadTokenRef.current += 1;
+      setLoadedRespEntry(null);
+      setLoadedReqEntry(null);
+      setLoadingRespState(null);
+      setLoadingReqState(null);
+      setRespBodyErrorEntry(null);
+      setReqBodyErrorEntry(null);
+      setExtraWsFramesEntry(null);
+    }
+  }, [hasSessions]);
+
   const loadingRespBody =
     activeDetailId !== null &&
     loadingRespState !== null &&
@@ -500,23 +692,23 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
           break;
         case 2: {
           if (isRequestPane) {
-            const hasReqJson =
-              tryFormatJson(effectiveDetail.requestBodyText).valid ||
-              (Boolean(effectiveDetail.requestBodyOffloaded) &&
-                effectiveDetail.requestHeaders.some(
-                  (h) =>
-                    h.name.toLowerCase() === "content-type" &&
-                    h.value.toLowerCase().includes("json")
-                ));
-            nextTab = hasReqJson ? "json" : "raw";
+            nextTab = isLikelyJsonBody(
+              effectiveDetail.requestBodyText,
+              null,
+              effectiveDetail.requestHeaders,
+              Boolean(effectiveDetail.requestBodyOffloaded)
+            )
+              ? "json"
+              : "raw";
           } else {
-            const hasRespJson =
-              tryFormatJson(effectiveDetail.responseBodyText).valid ||
-              (Boolean(effectiveDetail.bodyOffloaded) &&
-                effectiveDetail.summary.contentType
-                  .toLowerCase()
-                  .includes("json"));
-            nextTab = hasRespJson ? "json" : "raw";
+            nextTab = isLikelyJsonBody(
+              effectiveDetail.responseBodyText,
+              effectiveDetail.summary.contentType,
+              effectiveDetail.responseHeaders,
+              Boolean(effectiveDetail.bodyOffloaded)
+            )
+              ? "json"
+              : "raw";
           }
           break;
         }
@@ -586,14 +778,77 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
     [effectiveDetail]
   );
 
-  const authSummary = useMemo(
-    () => (effectiveDetail ? analyzeAuth(effectiveDetail) : null),
+  const hasAuthBadge = useMemo(
+    () => (effectiveDetail ? hasAuthSignals(effectiveDetail) : false),
     [effectiveDetail]
   );
-  const cacheSummary = useMemo(
-    () => (effectiveDetail ? analyzeCaching(effectiveDetail) : null),
+  const hasCacheBadge = useMemo(
+    () => (effectiveDetail ? hasCachingSignals(effectiveDetail) : false),
     [effectiveDetail]
   );
+
+  const reqBodyDeclaredBytes = useMemo(() => {
+    if (!effectiveDetail) return 0;
+    return Math.max(
+      estimateBase64ByteLength(effectiveDetail.requestBodyBase64),
+      getUtf8ByteLength(effectiveDetail.requestBodyText)
+    );
+  }, [effectiveDetail]);
+
+  const respBodyDeclaredBytes = useMemo(() => {
+    if (!effectiveDetail) return 0;
+    return Math.max(
+      effectiveDetail.summary.bodySize,
+      estimateBase64ByteLength(effectiveDetail.responseBodyBase64),
+      getUtf8ByteLength(effectiveDetail.responseBodyText)
+    );
+  }, [effectiveDetail]);
+
+  const rawReqValue = useMemo(() => {
+    if (
+      !effectiveDetail ||
+      reqTab !== "raw" ||
+      effectiveDetail.requestBodyOffloaded ||
+      reqBodyDeclaredBytes > MAX_MONACO_RENDER_BYTES
+    ) {
+      return "";
+    }
+    return buildRawHttpRequest(effectiveDetail);
+  }, [effectiveDetail, reqBodyDeclaredBytes, reqTab]);
+
+  const rawRespValue = useMemo(() => {
+    if (
+      !effectiveDetail ||
+      respTab !== "raw" ||
+      effectiveDetail.bodyOffloaded ||
+      respBodyDeclaredBytes > MAX_MONACO_RENDER_BYTES
+    ) {
+      return "";
+    }
+    return buildRawHttpResponse(effectiveDetail);
+  }, [effectiveDetail, respBodyDeclaredBytes, respTab]);
+
+  const reqJsonState = useFormattedJsonBody({
+    enabled: Boolean(
+      effectiveDetail &&
+        reqTab === "json" &&
+        !effectiveDetail.requestBodyOffloaded
+    ),
+    text: effectiveDetail?.requestBodyText,
+    sizeBytes: reqBodyDeclaredBytes,
+    emptyFallback: "// Empty or non-JSON request body",
+  });
+
+  const respJsonState = useFormattedJsonBody({
+    enabled: Boolean(
+      effectiveDetail &&
+        respTab === "json" &&
+        !effectiveDetail.bodyOffloaded
+    ),
+    text: effectiveDetail?.responseBodyText,
+    sizeBytes: respBodyDeclaredBytes,
+    emptyFallback: "// Empty response payload",
+  });
 
   const hasReqMultipart = useMemo(
     () =>
@@ -1396,7 +1651,7 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                     ? ` (${queryParams.length})`
                     : t.id === "cookies" && reqCookies.length > 0
                       ? ` (${reqCookies.length})`
-                      : t.id === "auth" && authSummary?.hasAuth
+                      : t.id === "auth" && hasAuthBadge
                         ? " •"
                         : t.id === "multipart" && hasReqMultipart
                           ? " •"
@@ -1545,53 +1800,31 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   error={reqBodyError}
                   onLoad={() => void handleLoadRequestBody()}
                 />
-              ) : (() => {
-                const reqBodyBytes = Math.max(
-                  estimateBase64ByteLength(effectiveDetail.requestBodyBase64),
-                  getUtf8ByteLength(effectiveDetail.requestBodyText)
-                );
-                const rawReqValue =
-                  reqBodyBytes > MAX_MONACO_RENDER_BYTES
-                    ? null
-                    : buildRawHttpRequest(effectiveDetail);
-                if (
-                  rawReqValue === null ||
-                  exceedsMonacoRenderLimit(rawReqValue, reqBodyBytes)
-                ) {
-                  return (
-                    <MonacoSizeGuardNotice
-                      payloadLabel="сырой запрос"
-                      sizeBytes={Math.max(
-                        reqBodyBytes,
-                        getUtf8ByteLength(rawReqValue)
-                      )}
-                      onOpenHexViewer={() => setReqTab("hex")}
-                      onSaveToDisk={
-                        onSaveBodyFile
-                          ? () => onSaveBodyFile(summary.id, false)
-                          : undefined
-                      }
-                    />
-                  );
-                }
-                return (
-                  <Editor
-                    height="100%"
-                    path={MONACO_MODEL_PATHS.inspectorRequestRaw}
-                    language="http"
-                    theme={monacoTheme}
-                    loading={<EditorLoadingIndicator />}
-                    value={rawReqValue}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      wordWrap: "on",
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                );
-              })())}
+              ) : (
+                <SafeMonacoEditor
+                  height="100%"
+                  path={MONACO_MODEL_PATHS.inspectorRequestRaw}
+                  declaredSizeBytes={reqBodyDeclaredBytes}
+                  payloadLabel="сырой запрос"
+                  onOpenHexViewer={() => setReqTab("hex")}
+                  onSaveToDisk={
+                    onSaveBodyFile
+                      ? () => onSaveBodyFile(summary.id, false)
+                      : undefined
+                  }
+                  language="http"
+                  theme={monacoTheme}
+                  loading={<EditorLoadingIndicator />}
+                  value={rawReqValue}
+                  options={{
+                    readOnly: true,
+                    minimap: { enabled: false },
+                    fontSize: 12,
+                    wordWrap: "on",
+                    scrollBeyondLastLine: false,
+                  }}
+                />
+              ))}
             {reqTab === "json" &&
               (isReqOffloaded ? (
                 <OffloadedBodyNotice
@@ -1600,54 +1833,53 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   error={reqBodyError}
                   onLoad={() => void handleLoadRequestBody()}
                 />
-              ) : (() => {
-                const reqBodyBytes = Math.max(
-                  estimateBase64ByteLength(effectiveDetail.requestBodyBase64),
-                  getUtf8ByteLength(effectiveDetail.requestBodyText)
-                );
-                const reqJsonValue =
-                  reqBodyBytes > MAX_MONACO_RENDER_BYTES
-                    ? null
-                    : tryFormatJson(effectiveDetail.requestBodyText).formatted ||
-                      "// Empty or non-JSON request body";
-                if (
-                  reqJsonValue === null ||
-                  exceedsMonacoRenderLimit(reqJsonValue, reqBodyBytes)
-                ) {
-                  return (
-                    <MonacoSizeGuardNotice
-                      payloadLabel="JSON запроса"
-                      sizeBytes={Math.max(
-                        reqBodyBytes,
-                        getUtf8ByteLength(reqJsonValue)
+              ) : (
+                <div className="flex h-full flex-col overflow-hidden">
+                  {(reqJsonState.isFormatting || reqJsonState.isDeferredManual) && (
+                    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3 py-1 text-[11px] text-muted">
+                      <span>
+                        {reqJsonState.isFormatting
+                          ? "Форматирование крупного JSON…"
+                          : `Крупный JSON (${formatBytes(reqBodyDeclaredBytes)}) показан без блокировки UI`}
+                      </span>
+                      {reqJsonState.isDeferredManual && !reqJsonState.isFormatting && (
+                        <button
+                          type="button"
+                          onClick={reqJsonState.triggerManualFormat}
+                          className="rounded border border-accent/45 bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent hover:bg-accent/20"
+                        >
+                          Format JSON
+                        </button>
                       )}
+                    </div>
+                  )}
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    <SafeMonacoEditor
+                      height="100%"
+                      path={MONACO_MODEL_PATHS.inspectorRequestJson}
+                      declaredSizeBytes={reqBodyDeclaredBytes}
+                      payloadLabel="JSON запроса"
                       onOpenHexViewer={() => setReqTab("hex")}
                       onSaveToDisk={
                         onSaveBodyFile
                           ? () => onSaveBodyFile(summary.id, false)
                           : undefined
                       }
+                      language="json"
+                      theme={monacoTheme}
+                      loading={<EditorLoadingIndicator />}
+                      value={reqJsonState.value}
+                      options={{
+                        readOnly: true,
+                        minimap: { enabled: false },
+                        fontSize: 12,
+                        wordWrap: "on",
+                        scrollBeyondLastLine: false,
+                      }}
                     />
-                  );
-                }
-                return (
-                  <Editor
-                    height="100%"
-                    path={MONACO_MODEL_PATHS.inspectorRequestJson}
-                    language="json"
-                    theme={monacoTheme}
-                    loading={<EditorLoadingIndicator />}
-                    value={reqJsonValue}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      wordWrap: "on",
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                );
-              })())}
+                  </div>
+                </div>
+              ))}
             {reqTab === "xml" &&
               (isReqOffloaded ? (
                 <OffloadedBodyNotice
@@ -1656,49 +1888,34 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   error={reqBodyError}
                   onLoad={() => void handleLoadRequestBody()}
                 />
-              ) : (() => {
-                const reqBodyBytes = Math.max(
-                  estimateBase64ByteLength(effectiveDetail.requestBodyBase64),
-                  getUtf8ByteLength(effectiveDetail.requestBodyText)
-                );
-                const reqXmlValue =
-                  effectiveDetail.requestBodyText ||
-                  "<!-- Empty request body -->";
-                if (exceedsMonacoRenderLimit(reqXmlValue, reqBodyBytes)) {
-                  return (
-                    <MonacoSizeGuardNotice
-                      payloadLabel="XML запроса"
-                      sizeBytes={Math.max(
-                        reqBodyBytes,
-                        getUtf8ByteLength(reqXmlValue)
-                      )}
-                      onOpenHexViewer={() => setReqTab("hex")}
-                      onSaveToDisk={
-                        onSaveBodyFile
-                          ? () => onSaveBodyFile(summary.id, false)
-                          : undefined
-                      }
-                    />
-                  );
-                }
-                return (
-                  <Editor
-                    height="100%"
-                    path={MONACO_MODEL_PATHS.inspectorRequestXml}
-                    language="xml"
-                    theme={monacoTheme}
-                    loading={<EditorLoadingIndicator />}
-                    value={reqXmlValue}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      wordWrap: "on",
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                );
-              })())}
+              ) : (
+                <SafeMonacoEditor
+                  height="100%"
+                  path={MONACO_MODEL_PATHS.inspectorRequestXml}
+                  declaredSizeBytes={reqBodyDeclaredBytes}
+                  payloadLabel="XML запроса"
+                  onOpenHexViewer={() => setReqTab("hex")}
+                  onSaveToDisk={
+                    onSaveBodyFile
+                      ? () => onSaveBodyFile(summary.id, false)
+                      : undefined
+                  }
+                  language="xml"
+                  theme={monacoTheme}
+                  loading={<EditorLoadingIndicator />}
+                  value={
+                    effectiveDetail.requestBodyText ||
+                    "<!-- Empty request body -->"
+                  }
+                  options={{
+                    readOnly: true,
+                    minimap: { enabled: false },
+                    fontSize: 12,
+                    wordWrap: "on",
+                    scrollBeyondLastLine: false,
+                  }}
+                />
+              ))}
             {reqTab === "hex" &&
               (isReqOffloaded ? (
                 <OffloadedBodyNotice
@@ -1760,9 +1977,9 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                 const badge =
                   t.id === "cookies" && respCookies.length > 0
                     ? ` (${respCookies.length})`
-                    : t.id === "caching" && cacheSummary?.hasCacheSignals
+                    : t.id === "caching" && hasCacheBadge
                       ? " •"
-                      : t.id === "auth" && authSummary?.hasAuth
+                      : t.id === "auth" && hasAuthBadge
                         ? " •"
                         : t.id === "sse" && isSse
                           ? ` (${effectiveDetail.sseEvents?.length || "•"})`
@@ -1938,54 +2155,31 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   error={respBodyError}
                   onLoad={() => void handleLoadResponseBody()}
                 />
-              ) : (() => {
-                const respBodyBytes = Math.max(
-                  summary.bodySize,
-                  estimateBase64ByteLength(effectiveDetail.responseBodyBase64),
-                  getUtf8ByteLength(effectiveDetail.responseBodyText)
-                );
-                const rawRespValue =
-                  respBodyBytes > MAX_MONACO_RENDER_BYTES
-                    ? null
-                    : buildRawHttpResponse(effectiveDetail);
-                if (
-                  rawRespValue === null ||
-                  exceedsMonacoRenderLimit(rawRespValue, respBodyBytes)
-                ) {
-                  return (
-                    <MonacoSizeGuardNotice
-                      payloadLabel="сырой ответ"
-                      sizeBytes={Math.max(
-                        respBodyBytes,
-                        getUtf8ByteLength(rawRespValue)
-                      )}
-                      onOpenHexViewer={() => setRespTab("hex")}
-                      onSaveToDisk={
-                        onSaveBodyFile
-                          ? () => onSaveBodyFile(summary.id, true)
-                          : undefined
-                      }
-                    />
-                  );
-                }
-                return (
-                  <Editor
-                    height="100%"
-                    path={MONACO_MODEL_PATHS.inspectorResponseRaw}
-                    language="http"
-                    theme={monacoTheme}
-                    loading={<EditorLoadingIndicator />}
-                    value={rawRespValue}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      wordWrap: "on",
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                );
-              })())}
+              ) : (
+                <SafeMonacoEditor
+                  height="100%"
+                  path={MONACO_MODEL_PATHS.inspectorResponseRaw}
+                  declaredSizeBytes={respBodyDeclaredBytes}
+                  payloadLabel="сырой ответ"
+                  onOpenHexViewer={() => setRespTab("hex")}
+                  onSaveToDisk={
+                    onSaveBodyFile
+                      ? () => onSaveBodyFile(summary.id, true)
+                      : undefined
+                  }
+                  language="http"
+                  theme={monacoTheme}
+                  loading={<EditorLoadingIndicator />}
+                  value={rawRespValue}
+                  options={{
+                    readOnly: true,
+                    minimap: { enabled: false },
+                    fontSize: 12,
+                    wordWrap: "on",
+                    scrollBeyondLastLine: false,
+                  }}
+                />
+              ))}
             {respTab === "json" &&
               (isRespOffloaded ? (
                 <OffloadedBodyNotice
@@ -1995,55 +2189,55 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   error={respBodyError}
                   onLoad={() => void handleLoadResponseBody()}
                 />
-              ) : (() => {
-                const respBodyBytes = Math.max(
-                  summary.bodySize,
-                  estimateBase64ByteLength(effectiveDetail.responseBodyBase64),
-                  getUtf8ByteLength(effectiveDetail.responseBodyText)
-                );
-                const respJsonValue =
-                  respBodyBytes > MAX_MONACO_RENDER_BYTES
-                    ? null
-                    : tryFormatJson(effectiveDetail.responseBodyText)
-                        .formatted || "// Empty response payload";
-                if (
-                  respJsonValue === null ||
-                  exceedsMonacoRenderLimit(respJsonValue, respBodyBytes)
-                ) {
-                  return (
-                    <MonacoSizeGuardNotice
+              ) : (
+                <div className="flex h-full flex-col overflow-hidden">
+                  {(respJsonState.isFormatting ||
+                    respJsonState.isDeferredManual) && (
+                    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3 py-1 text-[11px] text-muted">
+                      <span>
+                        {respJsonState.isFormatting
+                          ? "Форматирование крупного JSON…"
+                          : `Крупный JSON (${formatBytes(respBodyDeclaredBytes)}) показан без блокировки UI`}
+                      </span>
+                      {respJsonState.isDeferredManual &&
+                        !respJsonState.isFormatting && (
+                          <button
+                            type="button"
+                            onClick={respJsonState.triggerManualFormat}
+                            className="rounded border border-accent/45 bg-accent/10 px-2 py-0.5 text-[10px] font-medium text-accent hover:bg-accent/20"
+                          >
+                            Format JSON
+                          </button>
+                        )}
+                    </div>
+                  )}
+                  <div className="min-h-0 flex-1 overflow-hidden">
+                    <SafeMonacoEditor
+                      height="100%"
+                      path={MONACO_MODEL_PATHS.inspectorResponseJson}
+                      declaredSizeBytes={respBodyDeclaredBytes}
                       payloadLabel="JSON ответа"
-                      sizeBytes={Math.max(
-                        respBodyBytes,
-                        getUtf8ByteLength(respJsonValue)
-                      )}
                       onOpenHexViewer={() => setRespTab("hex")}
                       onSaveToDisk={
                         onSaveBodyFile
                           ? () => onSaveBodyFile(summary.id, true)
                           : undefined
                       }
+                      language="json"
+                      theme={monacoTheme}
+                      loading={<EditorLoadingIndicator />}
+                      value={respJsonState.value}
+                      options={{
+                        readOnly: true,
+                        minimap: { enabled: false },
+                        fontSize: 12,
+                        wordWrap: "on",
+                        scrollBeyondLastLine: false,
+                      }}
                     />
-                  );
-                }
-                return (
-                  <Editor
-                    height="100%"
-                    path={MONACO_MODEL_PATHS.inspectorResponseJson}
-                    language="json"
-                    theme={monacoTheme}
-                    loading={<EditorLoadingIndicator />}
-                    value={respJsonValue}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      wordWrap: "on",
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                );
-              })())}
+                  </div>
+                </div>
+              ))}
             {respTab === "xml" &&
               (isRespOffloaded ? (
                 <OffloadedBodyNotice
@@ -2053,50 +2247,34 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   error={respBodyError}
                   onLoad={() => void handleLoadResponseBody()}
                 />
-              ) : (() => {
-                const respBodyBytes = Math.max(
-                  summary.bodySize,
-                  estimateBase64ByteLength(effectiveDetail.responseBodyBase64),
-                  getUtf8ByteLength(effectiveDetail.responseBodyText)
-                );
-                const respXmlValue =
-                  effectiveDetail.responseBodyText ||
-                  "<!-- Empty response payload -->";
-                if (exceedsMonacoRenderLimit(respXmlValue, respBodyBytes)) {
-                  return (
-                    <MonacoSizeGuardNotice
-                      payloadLabel="XML ответа"
-                      sizeBytes={Math.max(
-                        respBodyBytes,
-                        getUtf8ByteLength(respXmlValue)
-                      )}
-                      onOpenHexViewer={() => setRespTab("hex")}
-                      onSaveToDisk={
-                        onSaveBodyFile
-                          ? () => onSaveBodyFile(summary.id, true)
-                          : undefined
-                      }
-                    />
-                  );
-                }
-                return (
-                  <Editor
-                    height="100%"
-                    path={MONACO_MODEL_PATHS.inspectorResponseXml}
-                    language="xml"
-                    theme={monacoTheme}
-                    loading={<EditorLoadingIndicator />}
-                    value={respXmlValue}
-                    options={{
-                      readOnly: true,
-                      minimap: { enabled: false },
-                      fontSize: 12,
-                      wordWrap: "on",
-                      scrollBeyondLastLine: false,
-                    }}
-                  />
-                );
-              })())}
+              ) : (
+                <SafeMonacoEditor
+                  height="100%"
+                  path={MONACO_MODEL_PATHS.inspectorResponseXml}
+                  declaredSizeBytes={respBodyDeclaredBytes}
+                  payloadLabel="XML ответа"
+                  onOpenHexViewer={() => setRespTab("hex")}
+                  onSaveToDisk={
+                    onSaveBodyFile
+                      ? () => onSaveBodyFile(summary.id, true)
+                      : undefined
+                  }
+                  language="xml"
+                  theme={monacoTheme}
+                  loading={<EditorLoadingIndicator />}
+                  value={
+                    effectiveDetail.responseBodyText ||
+                    "<!-- Empty response payload -->"
+                  }
+                  options={{
+                    readOnly: true,
+                    minimap: { enabled: false },
+                    fontSize: 12,
+                    wordWrap: "on",
+                    scrollBeyondLastLine: false,
+                  }}
+                />
+              ))}
             {respTab === "image" &&
               (isRespOffloaded ? (
                 <OffloadedBodyNotice

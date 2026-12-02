@@ -34,6 +34,8 @@ const METHODS_WITHOUT_REQUEST_BODY = new Set<HttpMethodLower>([
   "options",
   "trace",
 ]);
+export const OPENAPI_METHODS_WITHOUT_REQUEST_BODY: ReadonlySet<HttpMethodLower> =
+  METHODS_WITHOUT_REQUEST_BODY;
 
 const MAX_SCHEMA_DEPTH = 12;
 const MAX_ARRAY_SCHEMA_SAMPLE = 50;
@@ -280,6 +282,41 @@ function sanitizeStringLiteral(value: string): string {
     "$1<REDACTED>"
   );
   return sanitized;
+}
+
+function pruneExampleValue(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined) return value;
+  if (depth >= 8) return value;
+
+  if (typeof value === "string") {
+    if (value.length > MAX_EXAMPLE_STRING_LEN) {
+      return `${value.slice(0, MAX_EXAMPLE_STRING_LEN)}...`;
+    }
+    return value;
+  }
+
+  if (typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, MAX_EXAMPLE_ARRAY_ITEMS)
+      .map((item) => pruneExampleValue(item, depth + 1));
+  }
+
+  if (typeof value === "object") {
+    const input = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(input).sort()) {
+      const v = input[key];
+      if (v === undefined) continue;
+      out[key] = pruneExampleValue(v, depth + 1);
+    }
+    return out;
+  }
+
+  return value;
 }
 
 function redactExampleValue(value: unknown, depth = 0): unknown {
@@ -789,7 +826,9 @@ function parseSessionUrl(detail: SessionDetail): URL | null {
   }
 }
 
-function isIncludedSession(detail: SessionDetail): HttpMethodLower | null {
+export function isIncludedOpenApiSession(
+  detail: SessionDetail
+): HttpMethodLower | null {
   if (detail.summary.tlsBypassed) return null;
   const scheme = (detail.summary.scheme || "").toLowerCase();
   if (scheme === "ws" || scheme === "wss") return null;
@@ -1305,43 +1344,51 @@ function formatExampleForOutput(
   example: unknown,
   redactSensitive: boolean
 ): unknown {
-  if (!redactSensitive) return example;
+  if (!redactSensitive) return pruneExampleValue(example);
   return redactExampleValue(example);
 }
 
-export function buildOpenApiDocument(
-  sessions: SessionDetail[],
-  options: OpenApiGeneratorOptions = {}
-): OpenApiGenerationResult {
-  const title = (options.title ?? "").trim() || "FluxProxy Captured API";
-  const version = (options.version ?? "").trim() || "1.0.0";
-  const description = options.description?.trim();
-  const format: OpenApiFormat = options.format ?? "yaml";
-  const includeExamples = options.includeExamples ?? false;
-  const redactSensitiveExamples = options.redactSensitiveExamples ?? true;
-  const groupByTags = options.groupByTags ?? true;
+export interface OpenApiAccumulator {
+  addSession: (detail: SessionDetail) => void;
+  getDominantHost: () => string | null;
+  finalize: (options?: OpenApiGeneratorOptions) => OpenApiGenerationResult;
+}
+
+export function createOpenApiAccumulator(accOptions?: {
+  redactSensitiveExamples?: boolean;
+}): OpenApiAccumulator {
+  const redactOnIngest = accOptions?.redactSensitiveExamples ?? true;
 
   const serverCounts = new Map<string, number>();
+  const hostCounts = new Map<string, number>();
   const pathGroups = new Map<string, PathGroupAccumulator>();
   const securityRegistry = new Map<string, OpenApiSecurityScheme>();
 
+  let totalSessionsInput = 0;
   let includedSessions = 0;
   let skippedSessions = 0;
 
-  for (const detail of sessions) {
-    const method = isIncludedSession(detail);
+  const addSession = (detail: SessionDetail) => {
+    totalSessionsInput += 1;
+
+    const method = isIncludedOpenApiSession(detail);
     if (!method) {
       skippedSessions += 1;
-      continue;
+      return;
     }
 
     const parsedUrl = parseSessionUrl(detail);
     if (!parsedUrl) {
       skippedSessions += 1;
-      continue;
+      return;
     }
 
     includedSessions += 1;
+    const summaryHost = detail.summary.host?.trim();
+    if (summaryHost) {
+      hostCounts.set(summaryHost, (hostCounts.get(summaryHost) ?? 0) + 1);
+    }
+
     const serverOrigin = `${parsedUrl.protocol}//${parsedUrl.host}`;
     serverCounts.set(serverOrigin, (serverCounts.get(serverOrigin) ?? 0) + 1);
 
@@ -1376,7 +1423,7 @@ export function buildOpenApiDocument(
         method,
         pathParams: normalizedPath.params.map((p) => ({
           schema: cloneSchema(p.schema),
-          sampleValue: p.sampleValue,
+          sampleValue: formatExampleForOutput(p.sampleValue, redactOnIngest),
         })),
         queryParams: new Map(),
         requestSessionCount: 0,
@@ -1397,12 +1444,18 @@ export function buildOpenApiDocument(
             incoming.schema
           );
           if (existingSlot.sampleValue === undefined) {
-            existingSlot.sampleValue = incoming.sampleValue;
+            existingSlot.sampleValue = formatExampleForOutput(
+              incoming.sampleValue,
+              redactOnIngest
+            );
           }
         } else {
           opAcc.pathParams[i] = {
             schema: cloneSchema(incoming.schema),
-            sampleValue: incoming.sampleValue,
+            sampleValue: formatExampleForOutput(
+              incoming.sampleValue,
+              redactOnIngest
+            ),
           };
         }
       }
@@ -1444,23 +1497,19 @@ export function buildOpenApiDocument(
           );
         }
         qSchema = { type: "array", items: itemSchema };
-        if (includeExamples) {
-          qExample =
-            redactSensitiveExamples && isSensitiveFieldName(qName)
-              ? ["<REDACTED>"]
-              : vals
-                  .slice(0, MAX_EXAMPLE_ARRAY_ITEMS)
-                  .map((v) => parseScalarExampleValue(v, itemSchema));
-        }
+        qExample =
+          redactOnIngest && isSensitiveFieldName(qName)
+            ? ["<REDACTED>"]
+            : vals
+                .slice(0, MAX_EXAMPLE_ARRAY_ITEMS)
+                .map((v) => parseScalarExampleValue(v, itemSchema));
       } else {
         const rawVal = vals[0] ?? "";
         qSchema = inferScalarSchemaFromString(rawVal);
-        if (includeExamples) {
-          qExample =
-            redactSensitiveExamples && isSensitiveFieldName(qName)
-              ? "<REDACTED>"
-              : parseScalarExampleValue(rawVal, qSchema);
-        }
+        qExample =
+          redactOnIngest && isSensitiveFieldName(qName)
+            ? "<REDACTED>"
+            : parseScalarExampleValue(rawVal, qSchema);
       }
 
       const existingQuery = opAcc.queryParams.get(qName);
@@ -1495,7 +1544,10 @@ export function buildOpenApiDocument(
         if (!existingMedia) {
           opAcc.requestMedia.set(reqBodyInfo.mediaType, {
             schema: reqBodyInfo.schema,
-            example: reqBodyInfo.example,
+            example:
+              reqBodyInfo.example !== undefined
+                ? formatExampleForOutput(reqBodyInfo.example, redactOnIngest)
+                : undefined,
           });
         } else {
           existingMedia.schema = mergeJsonSchemas(
@@ -1506,7 +1558,10 @@ export function buildOpenApiDocument(
             existingMedia.example === undefined &&
             reqBodyInfo.example !== undefined
           ) {
-            existingMedia.example = reqBodyInfo.example;
+            existingMedia.example = formatExampleForOutput(
+              reqBodyInfo.example,
+              redactOnIngest
+            );
           }
         }
       }
@@ -1543,7 +1598,10 @@ export function buildOpenApiDocument(
         if (!existingMedia) {
           respAcc.media.set(respBodyInfo.mediaType, {
             schema: respBodyInfo.schema,
-            example: respBodyInfo.example,
+            example:
+              respBodyInfo.example !== undefined
+                ? formatExampleForOutput(respBodyInfo.example, redactOnIngest)
+                : undefined,
           });
         } else {
           existingMedia.schema = mergeJsonSchemas(
@@ -1554,207 +1612,248 @@ export function buildOpenApiDocument(
             existingMedia.example === undefined &&
             respBodyInfo.example !== undefined
           ) {
-            existingMedia.example = respBodyInfo.example;
+            existingMedia.example = formatExampleForOutput(
+              respBodyInfo.example,
+              redactOnIngest
+            );
           }
         }
       }
     }
-  }
+  };
 
-  // Deterministic servers: frequency descending, then lexicographically
-  const servers: Array<{ url: string }> =
-    serverCounts.size > 0
-      ? Array.from(serverCounts.entries())
-          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-          .map(([url]) => ({ url }))
-      : [{ url: "/" }];
+  const getDominantHost = (): string | null => {
+    if (hostCounts.size === 0) return null;
+    return (
+      Array.from(hostCounts.entries()).sort(
+        (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+      )[0]?.[0] ?? null
+    );
+  };
 
-  // Finalize canonical paths and sort deterministically
-  const materializedPaths: Array<{
-    path: string;
-    group: PathGroupAccumulator;
-  }> = Array.from(pathGroups.values())
-    .map((group) => ({
-      path: buildTemplateFromStructural(group.structuralKey, group.paramNames),
-      group,
-    }))
-    .sort((a, b) => a.path.localeCompare(b.path));
+  const finalize = (
+    options: OpenApiGeneratorOptions = {}
+  ): OpenApiGenerationResult => {
+    const title = (options.title ?? "").trim() || "FluxProxy Captured API";
+    const version = (options.version ?? "").trim() || "1.0.0";
+    const description = options.description?.trim();
+    const format: OpenApiFormat = options.format ?? "yaml";
+    const includeExamples = options.includeExamples ?? false;
+    const redactSensitiveExamples =
+      options.redactSensitiveExamples ?? redactOnIngest;
+    const groupByTags = options.groupByTags ?? true;
 
-  const paths: OpenApiDocument["paths"] = {};
-  const usedOperationIds = new Set<string>();
-  let operationsCount = 0;
+    // Deterministic servers: frequency descending, then lexicographically
+    const servers: Array<{ url: string }> =
+      serverCounts.size > 0
+        ? Array.from(serverCounts.entries())
+            .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+            .map(([url]) => ({ url }))
+        : [{ url: "/" }];
 
-  for (const { path, group } of materializedPaths) {
-    const pathItem: Partial<Record<HttpMethodLower, OpenApiOperation>> = {};
+    // Finalize canonical paths and sort deterministically
+    const materializedPaths: Array<{
+      path: string;
+      group: PathGroupAccumulator;
+    }> = Array.from(pathGroups.values())
+      .map((group) => ({
+        path: buildTemplateFromStructural(group.structuralKey, group.paramNames),
+        group,
+      }))
+      .sort((a, b) => a.path.localeCompare(b.path));
 
-    for (const method of OPENAPI_HTTP_METHOD_ORDER) {
-      const opAcc = group.operations.get(method);
-      if (!opAcc) continue;
-      operationsCount += 1;
+    const paths: OpenApiDocument["paths"] = {};
+    const usedOperationIds = new Set<string>();
+    let operationsCount = 0;
 
-      const baseOpId = buildBaseOperationId(method, path);
-      let operationId = baseOpId;
-      let opSuffix = 2;
-      while (usedOperationIds.has(operationId)) {
-        operationId = `${baseOpId}_${opSuffix}`;
-        opSuffix += 1;
-      }
-      usedOperationIds.add(operationId);
+    for (const { path, group } of materializedPaths) {
+      const pathItem: Partial<Record<HttpMethodLower, OpenApiOperation>> = {};
 
-      // Parameters: path params in template order, then query params sorted alphabetically
-      const parameters: OpenApiParameter[] = [];
-      for (let i = 0; i < group.paramNames.length; i++) {
-        const paramName = group.paramNames[i];
-        const slot = opAcc.pathParams[i] ?? { schema: { type: "string" } };
-        const param: OpenApiParameter = {
-          name: paramName,
-          in: "path",
-          required: true,
-          schema: stripNonSchemaProps(slot.schema),
-        };
-        if (includeExamples && slot.sampleValue !== undefined) {
-          param.example = formatExampleForOutput(
-            slot.sampleValue,
-            redactSensitiveExamples
-          );
+      for (const method of OPENAPI_HTTP_METHOD_ORDER) {
+        const opAcc = group.operations.get(method);
+        if (!opAcc) continue;
+        operationsCount += 1;
+
+        const baseOpId = buildBaseOperationId(method, path);
+        let operationId = baseOpId;
+        let opSuffix = 2;
+        while (usedOperationIds.has(operationId)) {
+          operationId = `${baseOpId}_${opSuffix}`;
+          opSuffix += 1;
         }
-        parameters.push(param);
-      }
+        usedOperationIds.add(operationId);
 
-      const sortedQueryNames = Array.from(opAcc.queryParams.keys()).sort();
-      for (const qName of sortedQueryNames) {
-        const qAcc = opAcc.queryParams.get(qName)!;
-        const param: OpenApiParameter = {
-          name: qAcc.name,
-          in: "query",
-          schema: stripNonSchemaProps(qAcc.schema),
-        };
-        if (includeExamples && qAcc.example !== undefined) {
-          param.example = qAcc.example;
-        }
-        parameters.push(param);
-      }
-
-      // Request body
-      let requestBody: OpenApiRequestBody | undefined;
-      if (opAcc.requestMedia.size > 0) {
-        const content: Record<string, OpenApiMediaType> = {};
-        for (const mt of Array.from(opAcc.requestMedia.keys()).sort()) {
-          const media = opAcc.requestMedia.get(mt)!;
-          const entry: OpenApiMediaType = {
-            schema: stripNonSchemaProps(media.schema),
+        // Parameters: path params in template order, then query params sorted alphabetically
+        const parameters: OpenApiParameter[] = [];
+        for (let i = 0; i < group.paramNames.length; i++) {
+          const paramName = group.paramNames[i];
+          const slot = opAcc.pathParams[i] ?? { schema: { type: "string" } };
+          const param: OpenApiParameter = {
+            name: paramName,
+            in: "path",
+            required: true,
+            schema: stripNonSchemaProps(slot.schema),
           };
-          if (includeExamples && media.example !== undefined) {
-            entry.example = formatExampleForOutput(
-              media.example,
-              redactSensitiveExamples
-            );
+          if (includeExamples && slot.sampleValue !== undefined) {
+            param.example = redactSensitiveExamples
+              ? formatExampleForOutput(slot.sampleValue, true)
+              : slot.sampleValue;
           }
-          content[mt] = entry;
+          parameters.push(param);
         }
-        requestBody = {
-          ...(opAcc.sessionsWithRequestBody === opAcc.requestSessionCount
-            ? { required: true }
-            : {}),
-          content,
-        };
-      }
 
-      // Responses
-      const responses: Record<string, OpenApiResponse> = {};
-      for (const statusKey of sortStatusKeys(opAcc.responses.keys())) {
-        const rAcc = opAcc.responses.get(statusKey)!;
-        const respObj: OpenApiResponse = {
-          description: rAcc.description,
-        };
-        if (rAcc.media.size > 0) {
+        const sortedQueryNames = Array.from(opAcc.queryParams.keys()).sort();
+        for (const qName of sortedQueryNames) {
+          const qAcc = opAcc.queryParams.get(qName)!;
+          const param: OpenApiParameter = {
+            name: qAcc.name,
+            in: "query",
+            schema: stripNonSchemaProps(qAcc.schema),
+          };
+          if (includeExamples && qAcc.example !== undefined) {
+            param.example = qAcc.example;
+          }
+          parameters.push(param);
+        }
+
+        // Request body
+        let requestBody: OpenApiRequestBody | undefined;
+        if (opAcc.requestMedia.size > 0) {
           const content: Record<string, OpenApiMediaType> = {};
-          for (const mt of Array.from(rAcc.media.keys()).sort()) {
-            const media = rAcc.media.get(mt)!;
+          for (const mt of Array.from(opAcc.requestMedia.keys()).sort()) {
+            const media = opAcc.requestMedia.get(mt)!;
             const entry: OpenApiMediaType = {
               schema: stripNonSchemaProps(media.schema),
             };
             if (includeExamples && media.example !== undefined) {
-              entry.example = formatExampleForOutput(
-                media.example,
-                redactSensitiveExamples
-              );
+              entry.example = redactSensitiveExamples
+                ? formatExampleForOutput(media.example, true)
+                : media.example;
             }
             content[mt] = entry;
           }
-          respObj.content = content;
+          requestBody = {
+            ...(opAcc.sessionsWithRequestBody === opAcc.requestSessionCount
+              ? { required: true }
+              : {}),
+            content,
+          };
         }
-        responses[statusKey] = respObj;
+
+        // Responses
+        const responses: Record<string, OpenApiResponse> = {};
+        for (const statusKey of sortStatusKeys(opAcc.responses.keys())) {
+          const rAcc = opAcc.responses.get(statusKey)!;
+          const respObj: OpenApiResponse = {
+            description: rAcc.description,
+          };
+          if (rAcc.media.size > 0) {
+            const content: Record<string, OpenApiMediaType> = {};
+            for (const mt of Array.from(rAcc.media.keys()).sort()) {
+              const media = rAcc.media.get(mt)!;
+              const entry: OpenApiMediaType = {
+                schema: stripNonSchemaProps(media.schema),
+              };
+              if (includeExamples && media.example !== undefined) {
+                entry.example = redactSensitiveExamples
+                  ? formatExampleForOutput(media.example, true)
+                  : media.example;
+              }
+              content[mt] = entry;
+            }
+            respObj.content = content;
+          }
+          responses[statusKey] = respObj;
+        }
+
+        // Dominant host for fallback tag
+        const dominantHost =
+          Array.from(opAcc.hosts.entries()).sort(
+            (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
+          )[0]?.[0] ?? "default";
+
+        const operation: OpenApiOperation = {
+          ...(groupByTags
+            ? { tags: [buildOperationTag(path, dominantHost)] }
+            : {}),
+          summary: `${method.toUpperCase()} ${path}`,
+          operationId,
+          ...(parameters.length > 0 ? { parameters } : {}),
+          ...(requestBody ? { requestBody } : {}),
+          responses,
+          ...(opAcc.securitySchemes.size > 0
+            ? {
+                security: Array.from(opAcc.securitySchemes)
+                  .sort()
+                  .map((schemeId) => ({ [schemeId]: [] })),
+              }
+            : {}),
+        };
+
+        pathItem[method] = operation;
       }
 
-      // Dominant host for fallback tag
-      const dominantHost =
-        Array.from(opAcc.hosts.entries()).sort(
-          (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
-        )[0]?.[0] ?? "default";
-
-      const operation: OpenApiOperation = {
-        ...(groupByTags
-          ? { tags: [buildOperationTag(path, dominantHost)] }
-          : {}),
-        summary: `${method.toUpperCase()} ${path}`,
-        operationId,
-        ...(parameters.length > 0 ? { parameters } : {}),
-        ...(requestBody ? { requestBody } : {}),
-        responses,
-        ...(opAcc.securitySchemes.size > 0
-          ? {
-              security: Array.from(opAcc.securitySchemes)
-                .sort()
-                .map((schemeId) => ({ [schemeId]: [] })),
-            }
-          : {}),
-      };
-
-      pathItem[method] = operation;
+      paths[path] = pathItem;
     }
 
-    paths[path] = pathItem;
-  }
+    const securitySchemeNames = Array.from(securityRegistry.keys()).sort();
+    const spec: OpenApiDocument = {
+      openapi: "3.0.3",
+      info: {
+        title,
+        version,
+        ...(description ? { description } : {}),
+      },
+      servers,
+      paths,
+    };
 
-  const securitySchemeNames = Array.from(securityRegistry.keys()).sort();
-  const spec: OpenApiDocument = {
-    openapi: "3.0.3",
-    info: {
-      title,
-      version,
-      ...(description ? { description } : {}),
-    },
-    servers,
-    paths,
+    if (securitySchemeNames.length > 0) {
+      const securitySchemes: Record<string, OpenApiSecurityScheme> = {};
+      for (const key of securitySchemeNames) {
+        securitySchemes[key] = securityRegistry.get(key)!;
+      }
+      spec.components = { securitySchemes };
+    }
+
+    const serialized =
+      format === "json"
+        ? `${JSON.stringify(spec, null, 2)}\n`
+        : serializeOpenApiToYaml(spec);
+
+    return {
+      spec,
+      serialized,
+      stats: {
+        totalSessionsInput,
+        includedSessions,
+        skippedSessions,
+        serversCount: serverCounts.size,
+        pathsCount: materializedPaths.length,
+        operationsCount,
+        securitySchemes: securitySchemeNames,
+      },
+    };
   };
-
-  if (securitySchemeNames.length > 0) {
-    const securitySchemes: Record<string, OpenApiSecurityScheme> = {};
-    for (const key of securitySchemeNames) {
-      securitySchemes[key] = securityRegistry.get(key)!;
-    }
-    spec.components = { securitySchemes };
-  }
-
-  const serialized =
-    format === "json"
-      ? `${JSON.stringify(spec, null, 2)}\n`
-      : serializeOpenApiToYaml(spec);
 
   return {
-    spec,
-    serialized,
-    stats: {
-      totalSessionsInput: sessions.length,
-      includedSessions,
-      skippedSessions,
-      serversCount: serverCounts.size,
-      pathsCount: materializedPaths.length,
-      operationsCount,
-      securitySchemes: securitySchemeNames,
-    },
+    addSession,
+    getDominantHost,
+    finalize,
   };
+}
+
+export function buildOpenApiDocument(
+  sessions: SessionDetail[],
+  options: OpenApiGeneratorOptions = {}
+): OpenApiGenerationResult {
+  const acc = createOpenApiAccumulator({
+    redactSensitiveExamples: options.redactSensitiveExamples ?? true,
+  });
+  for (const detail of sessions) {
+    acc.addSession(detail);
+  }
+  return acc.finalize(options);
 }
 
 export function generateOpenApiSpec(

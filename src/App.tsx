@@ -1168,23 +1168,10 @@ const AppContent: React.FC = () => {
 
   const openCodeGeneratorForSession = useCallback(
     async (sessionId: number) => {
-      let detail = await proxyBridge.getSessionDetail(sessionId);
+      const detail = await proxyBridge.getSessionDetail(sessionId);
       if (!detail) {
         showToast(`Не удалось загрузить данные сессии #${sessionId}`);
         return;
-      }
-      if (detail.requestBodyOffloaded) {
-        try {
-          const loaded = await proxyBridge.loadSessionBody(sessionId, false);
-          detail = {
-            ...detail,
-            requestBodyBase64: loaded.bodyBase64,
-            requestBodyText: loaded.bodyText,
-            requestBodyOffloaded: false,
-          };
-        } catch {
-          // Proceed with headers/URL
-        }
       }
       setCodeSnippetRequest(requestFromSessionDetail(detail));
       setCodeSnippetModalOpen(true);

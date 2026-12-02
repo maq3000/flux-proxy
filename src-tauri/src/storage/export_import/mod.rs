@@ -1840,4 +1840,96 @@ mod tests {
             let _ = std::fs::remove_file(&path);
         }
     }
+
+    #[test]
+    fn perf04_har_omits_duplicate_request_and_ws_ext_while_preserving_roundtrip_and_legacy_compat() {
+        use crate::models::WebSocketFrameRecord;
+
+        let mut sessions = sample_sessions();
+        let binary_req = vec![0x00, 0xFF, 0x10, 0x80, 0x42, 0x99];
+        let binary_resp = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+        sessions[0].summary.method = "POST".into();
+        sessions[0].request_headers = vec![
+            HeaderPair::new("Host", "auth.fluxproxy.dev"),
+            HeaderPair::new("Content-Type", "application/octet-stream"),
+        ];
+        sessions[0].response_headers = vec![
+            HeaderPair::new("Content-Type", "image/png"),
+        ];
+        sessions[0].summary.content_type = "image/png".into();
+        sessions[0].request_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(&binary_req);
+        sessions[0].request_body_text = None;
+        sessions[0].response_body_base64 =
+            base64::engine::general_purpose::STANDARD.encode(&binary_resp);
+        sessions[0].response_body_text = None;
+        sessions[0].summary.body_size = binary_resp.len();
+        sessions[0].websocket_frames = vec![
+            WebSocketFrameRecord {
+                index: 1,
+                direction: "outbound".into(),
+                opcode: "text".into(),
+                byte_length: 4096,
+                payload_preview: "preview-truncated".into(),
+                timestamp: "2026-12-02T12:00:01.000Z".into(),
+                injected: true,
+            },
+            WebSocketFrameRecord {
+                index: 2,
+                direction: "inbound".into(),
+                opcode: "binary".into(),
+                byte_length: 7,
+                payload_preview: "01 02 03".into(),
+                timestamp: "2026-12-02T12:00:02.000Z".into(),
+                injected: false,
+            },
+        ];
+
+        let har_json = serialize_har_1_2(&sessions).expect("serialize HAR");
+        let parsed: serde_json::Value = serde_json::from_str(&har_json).expect("valid HAR JSON");
+        let ext_val = &parsed["log"]["entries"][0]["_fluxProxy"];
+        assert!(
+            ext_val.get("requestBodyBase64").is_none(),
+            "HAR export must not duplicate request_body_base64 into _fluxProxy"
+        );
+        assert!(
+            ext_val.get("websocketFrames").is_none(),
+            "HAR export must not duplicate websocket_frames into _fluxProxy"
+        );
+        assert_eq!(
+            parsed["log"]["entries"][0]["request"]["postData"]["comment"].as_str(),
+            Some("base64")
+        );
+
+        let reimported = deserialize_har_1_2(&har_json).expect("roundtrip deserialize HAR");
+        assert_eq!(reimported.len(), sessions.len());
+        assert_eq!(decode_detail_body_bytes(&reimported[0], false), binary_req);
+        assert_eq!(decode_detail_body_bytes(&reimported[0], true), binary_resp);
+        assert_eq!(reimported[0].websocket_frames.len(), 2);
+        assert_eq!(reimported[0].websocket_frames[0].byte_length, 4096);
+        assert!(reimported[0].websocket_frames[0].injected);
+        assert!(!reimported[0].websocket_frames[1].injected);
+
+        // Legacy HAR compatibility: entries that still store _fluxProxy.requestBodyBase64 / websocketFrames import cleanly
+        let mut legacy_root: HarRoot = serde_json::from_str(&har_json).expect("HarRoot parse");
+        if let Some(ext) = legacy_root.log.entries[0].flux_proxy.as_mut() {
+            ext.request_body_base64 =
+                Some(base64::engine::general_purpose::STANDARD.encode(b"legacy-req"));
+            ext.websocket_frames = vec![WebSocketFrameRecord {
+                index: 1,
+                direction: "inbound".into(),
+                opcode: "text".into(),
+                byte_length: 10,
+                payload_preview: "legacy-ws".into(),
+                timestamp: "2026-12-02T12:00:03.000Z".into(),
+                injected: true,
+            }];
+        }
+        let legacy_json = serde_json::to_string(&legacy_root).expect("serialize legacy HAR");
+        let legacy_imported = deserialize_har_1_2(&legacy_json).expect("deserialize legacy HAR");
+        assert_eq!(decode_detail_body_bytes(&legacy_imported[0], false), b"legacy-req");
+        assert_eq!(legacy_imported[0].websocket_frames[0].payload_preview, "legacy-ws");
+        assert!(legacy_imported[0].websocket_frames[0].injected);
+    }
 }

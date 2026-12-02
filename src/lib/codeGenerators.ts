@@ -25,6 +25,8 @@ export interface CodeGenRequest {
   body: string;
   bodyBase64?: string | null;
   isBinaryBody?: boolean;
+  bodyOffloaded?: boolean;
+  offloadedBodySizeBytes?: number | null;
   sourceLabel?: string;
 }
 
@@ -186,6 +188,25 @@ export function getCodeGeneratorTarget(
 export function requestFromSessionDetail(
   detail: SessionDetail
 ): CodeGenRequest {
+  const isOffloadedOmitted = Boolean(
+    detail.requestBodyOffloaded &&
+      !detail.requestBodyText &&
+      !detail.requestBodyBase64
+  );
+  if (isOffloadedOmitted) {
+    return {
+      method: (detail.summary.method || "GET").toUpperCase(),
+      url: detail.summary.url,
+      headers: detail.requestHeaders,
+      body: "",
+      bodyBase64: null,
+      isBinaryBody: false,
+      bodyOffloaded: true,
+      offloadedBodySizeBytes: detail.summary.requestSize ?? null,
+      sourceLabel: `Session #${detail.summary.id}`,
+    };
+  }
+
   let body = detail.requestBodyText ?? "";
   let isBinaryBody = false;
   const bodyBase64 = detail.requestBodyBase64 || null;

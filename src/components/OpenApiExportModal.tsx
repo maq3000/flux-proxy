@@ -1,5 +1,4 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
 import {
   AlertTriangle,
   Check,
@@ -16,10 +15,16 @@ import { getMonacoThemeName } from "../lib/monaco";
 import { MONACO_MODEL_PATHS } from "../lib/monacoLimits";
 import {
   buildOpenApiDocument,
+  createOpenApiAccumulator,
+  isIncludedOpenApiSession,
+  OPENAPI_METHODS_WITHOUT_REQUEST_BODY,
+  type OpenApiAccumulator,
   type OpenApiFormat,
 } from "../lib/openApiGenerator";
 import { proxyBridge, type FileDialogFilter } from "../lib/tauriBridge";
+import { yieldToMainThread } from "../lib/yieldToMain";
 import type { SessionDetail } from "../types/proxy";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
 interface OpenApiExportModalProps {
@@ -32,8 +37,8 @@ interface OpenApiExportModalProps {
 }
 
 const MAX_OPENAPI_SESSIONS = 500;
-const FETCH_CHUNK_SIZE = 24;
 const MAX_HYDRATE_BODY_BYTES = 5 * 1024 * 1024;
+const OPENAPI_YIELD_BUDGET_MS = 50;
 const DEFAULT_API_TITLE = "FluxProxy Captured API";
 const DEFAULT_API_VERSION = "1.0.0";
 
@@ -66,31 +71,6 @@ function getResponseContentType(detail: SessionDetail): string | null {
   return detail.summary.contentType || null;
 }
 
-function deriveDefaultTitle(details: SessionDetail[]): string {
-  const hostCounts = new Map<string, number>();
-  for (const detail of details) {
-    const scheme = (detail.summary.scheme || "").toLowerCase();
-    const method = (detail.summary.method || "").toUpperCase();
-    if (
-      detail.summary.tlsBypassed ||
-      method === "CONNECT" ||
-      scheme === "ws" ||
-      scheme === "wss" ||
-      detail.summary.status === 101
-    ) {
-      continue;
-    }
-    const host = detail.summary.host?.trim();
-    if (!host) continue;
-    hostCounts.set(host, (hostCounts.get(host) ?? 0) + 1);
-  }
-  if (hostCounts.size === 0) return DEFAULT_API_TITLE;
-  const dominantHost = Array.from(hostCounts.entries()).sort(
-    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0])
-  )[0]?.[0];
-  return dominantHost ? `${dominantHost} API` : DEFAULT_API_TITLE;
-}
-
 function buildExportFileName(title: string, format: OpenApiFormat): string {
   const slug =
     title
@@ -116,16 +96,22 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
   const titleInputId = useId();
   const versionInputId = useId();
   const copyTimerRef = useRef<number | null>(null);
+  const titleTouchedRef = useRef(false);
 
   const [scope, setScope] = useState<"selected" | "all">("selected");
   const [apiTitle, setApiTitle] = useState(DEFAULT_API_TITLE);
-  const [titleTouched, setTitleTouched] = useState(false);
   const [apiVersion, setApiVersion] = useState(DEFAULT_API_VERSION);
   const [format, setFormat] = useState<OpenApiFormat>("yaml");
   const [includeExamples, setIncludeExamples] = useState(false);
   const [wordWrap, setWordWrap] = useState(false);
 
-  const [details, setDetails] = useState<SessionDetail[]>([]);
+  const [accumulator, setAccumulator] = useState<OpenApiAccumulator | null>(
+    null
+  );
+  const [loadProgress, setLoadProgress] = useState<{
+    processed: number;
+    total: number;
+  }>({ processed: 0, total: 0 });
   const [isLoading, setIsLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [truncatedCount, setTruncatedCount] = useState(0);
@@ -140,7 +126,7 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
     if (open) {
       setScope(selectedIds.length > 0 ? "selected" : "all");
       setCopied(false);
-      setTitleTouched(false);
+      titleTouchedRef.current = false;
       setLoadError(null);
       if (!dialog.open) {
         dialog.showModal();
@@ -199,10 +185,11 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
     return allSessionIds;
   }, [allSessionIds, scope, selectedIds]);
 
-  // Load SessionDetail[] and hydrate offloaded text/JSON payloads
+  // Stream SessionDetail one-by-one into incremental OpenAPI schema accumulator and drop raw payloads immediately (`CONC-07`)
   useEffect(() => {
     if (!open) {
-      setDetails([]);
+      setAccumulator(null);
+      setLoadProgress({ processed: 0, total: 0 });
       return;
     }
 
@@ -211,35 +198,39 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
     setTruncatedCount(Math.max(0, activeTargetIds.length - MAX_OPENAPI_SESSIONS));
 
     if (cappedIds.length === 0) {
-      setDetails([]);
+      setAccumulator(null);
+      setLoadProgress({ processed: 0, total: 0 });
       setIsLoading(false);
       return;
     }
 
     setIsLoading(true);
     setLoadError(null);
+    setLoadProgress({ processed: 0, total: cappedIds.length });
 
-    const loadAll = async () => {
+    const loadIncrementally = async () => {
       try {
-        const collected: SessionDetail[] = [];
+        const acc = createOpenApiAccumulator({ redactSensitiveExamples: true });
+        let deadline = performance.now() + OPENAPI_YIELD_BUDGET_MS;
 
-        for (let i = 0; i < cappedIds.length; i += FETCH_CHUNK_SIZE) {
+        for (let i = 0; i < cappedIds.length; i += 1) {
           if (cancelled) return;
-          const chunk = cappedIds.slice(i, i + FETCH_CHUNK_SIZE);
-          const batch = await Promise.all(
-            chunk.map(async (id) => {
-              const raw = await proxyBridge.getSessionDetail(id);
-              if (!raw) return null;
-              let detail = raw;
+          const id = cappedIds[i];
+          let detail: SessionDetail | null = await proxyBridge.getSessionDetail(id);
+          if (cancelled) return;
 
+          if (detail) {
+            const includedMethod = isIncludedOpenApiSession(detail);
+            if (includedMethod !== null) {
               if (
+                !OPENAPI_METHODS_WITHOUT_REQUEST_BODY.has(includedMethod) &&
                 detail.requestBodyOffloaded &&
                 (detail.summary.requestSize ?? 0) <= MAX_HYDRATE_BODY_BYTES &&
                 !isBinaryContentType(getRequestContentType(detail))
               ) {
                 try {
                   const loaded = await proxyBridge.loadSessionBody(id, false);
-                  if (loaded.bodySize <= MAX_HYDRATE_BODY_BYTES) {
+                  if (!cancelled && loaded.bodySize <= MAX_HYDRATE_BODY_BYTES) {
                     detail = {
                       ...detail,
                       requestBodyBase64: loaded.bodyBase64,
@@ -252,14 +243,18 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
                 }
               }
 
+              const status = detail.summary.status;
               if (
+                !cancelled &&
+                status !== 204 &&
+                status !== 304 &&
                 detail.bodyOffloaded &&
                 detail.summary.bodySize <= MAX_HYDRATE_BODY_BYTES &&
                 !isBinaryContentType(getResponseContentType(detail))
               ) {
                 try {
                   const loaded = await proxyBridge.loadSessionBody(id, true);
-                  if (loaded.bodySize <= MAX_HYDRATE_BODY_BYTES) {
+                  if (!cancelled && loaded.bodySize <= MAX_HYDRATE_BODY_BYTES) {
                     detail = {
                       ...detail,
                       responseBodyBase64: loaded.bodyBase64,
@@ -271,20 +266,29 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
                   // Ignore offloaded body hydration failures
                 }
               }
+            }
 
-              return detail;
-            })
-          );
+            if (cancelled) return;
+            acc.addSession(detail);
+            // Release raw body strings/Base64 immediately after schema extraction
+            detail = null;
+          }
 
-          for (const item of batch) {
-            if (item) collected.push(item);
+          if (performance.now() >= deadline) {
+            if (!cancelled) {
+              setLoadProgress({ processed: i + 1, total: cappedIds.length });
+            }
+            await yieldToMainThread();
+            deadline = performance.now() + OPENAPI_YIELD_BUDGET_MS;
           }
         }
 
         if (cancelled) return;
-        setDetails(collected);
-        if (!titleTouched) {
-          setApiTitle(deriveDefaultTitle(collected));
+        setLoadProgress({ processed: cappedIds.length, total: cappedIds.length });
+        setAccumulator(acc);
+        if (!titleTouchedRef.current) {
+          const dominantHost = acc.getDominantHost();
+          setApiTitle(dominantHost ? `${dominantHost} API` : DEFAULT_API_TITLE);
         }
       } catch (err) {
         if (cancelled) return;
@@ -296,23 +300,24 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
       }
     };
 
-    void loadAll();
+    void loadIncrementally();
 
     return () => {
       cancelled = true;
     };
-  }, [activeTargetIds, open, titleTouched]);
+  }, [activeTargetIds, open]);
 
   const generation = useMemo(() => {
-    return buildOpenApiDocument(details, {
+    const opts = {
       title: apiTitle,
       version: apiVersion,
       format,
       includeExamples,
       redactSensitiveExamples: true,
       groupByTags: true,
-    });
-  }, [apiTitle, apiVersion, details, format, includeExamples]);
+    };
+    return accumulator ? accumulator.finalize(opts) : buildOpenApiDocument([], opts);
+  }, [accumulator, apiTitle, apiVersion, format, includeExamples]);
 
   const { serialized, stats } = generation;
 
@@ -510,7 +515,7 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
               type="text"
               value={apiTitle}
               onChange={(e) => {
-                setTitleTouched(true);
+                titleTouchedRef.current = true;
                 setApiTitle(e.target.value);
               }}
               placeholder={DEFAULT_API_TITLE}
@@ -599,7 +604,12 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
         {isLoading ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-muted">
             <Loader2 className="h-5 w-5 animate-spin text-accent" aria-hidden="true" />
-            <span>Анализ сессий и синтез JSON Schema…</span>
+            <span>
+              Анализ сессий и синтез JSON Schema…
+              {loadProgress.total > 0
+                ? ` (${loadProgress.processed}/${loadProgress.total})`
+                : ""}
+            </span>
           </div>
         ) : loadError ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-xs">
@@ -624,9 +634,13 @@ export const OpenApiExportModal: React.FC<OpenApiExportModalProps> = ({
           </div>
         ) : (
           open && (
-            <Editor
+            <SafeMonacoEditor
               height="100%"
               path={MONACO_MODEL_PATHS.openApiSpec}
+              declaredSizeBytes={byteSize}
+              payloadLabel="OpenAPI-спецификация"
+              onSaveToDisk={() => void handleSaveSpec()}
+              saveButtonLabel="Save Spec…"
               language={format}
               theme={monacoTheme}
               value={serialized}

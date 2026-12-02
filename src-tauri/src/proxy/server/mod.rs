@@ -859,6 +859,12 @@ fn is_bind_narrowing(
         .any(|old_ip| !next_bound_ips.iter().any(|new_ip| new_ip == old_ip))
 }
 
+#[inline]
+pub(crate) fn should_resolve_client_process(client_addr: SocketAddr) -> bool {
+    let peer_is_remote = !is_loopback_ip(client_addr.ip());
+    !peer_is_remote && client_addr.port() != 0
+}
+
 async fn serve_connection(
     tcp_stream: tokio::net::TcpStream,
     client_addr: SocketAddr,
@@ -870,16 +876,21 @@ async fn serve_connection(
         return;
     }
     let mut abort_sig = lifecycle.clone();
-    let mut proc_drain_sig = lifecycle.clone();
-    let client_proc = tokio::select! {
-        biased;
-        _ = abort_sig.wait_abort() => return,
-        _ = proc_drain_sig.wait_drain_expired() => return,
-        proc_info = resolve_client_process_async(client_addr, local_proxy_port) => proc_info,
+    let client_proc = if should_resolve_client_process(client_addr) {
+        let mut proc_drain_sig = lifecycle.clone();
+        let resolved = tokio::select! {
+            biased;
+            _ = abort_sig.wait_abort() => return,
+            _ = proc_drain_sig.wait_drain_expired() => return,
+            proc_info = resolve_client_process_async(client_addr, local_proxy_port) => proc_info,
+        };
+        if abort_sig.is_aborted() || !ctx.filters.is_lan_client_allowed(client_addr.ip()) {
+            return;
+        }
+        resolved
+    } else {
+        None
     };
-    if abort_sig.is_aborted() || !ctx.filters.is_lan_client_allowed(client_addr.ip()) {
-        return;
-    }
 
     let mut drain_sig = lifecycle.clone();
     let mut drain_notified = false;

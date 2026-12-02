@@ -244,6 +244,98 @@ export function useFilteredSessions() {
   };
 }
 
+export type BootstrapSessionEvent =
+  | { kind: "batch"; seq: number; items: SessionSummary[] }
+  | { kind: "removed"; seq: number; ids: number[] };
+
+function isInFlightSessionSummary(s: SessionSummary): boolean {
+  return (
+    s.status === 0 &&
+    !s.error &&
+    !s.breakpointPaused &&
+    !s.tlsBypassed
+  );
+}
+
+/**
+ * Reconciles session batches and removals buffered during `bootstrap()` onto the
+ * `getSessions()` snapshot, deduplicating by ID and rejecting stale in-flight
+ * overwrites within the snapshot overlap window (`CONC-03`).
+ */
+export function reconcileBootstrapSessions(
+  initialSessions: readonly SessionSummary[],
+  bufferedOps: readonly BootstrapSessionEvent[],
+  sessionsRequestSeq: number,
+  sessionsResolvedSeq: number,
+  retentionLimit: number | null
+): SessionSummary[] {
+  const result: SessionSummary[] = [];
+  let indexById = new Map<number, number>();
+
+  for (let i = 0; i < initialSessions.length; i += 1) {
+    const item = initialSessions[i];
+    const existingIdx = indexById.get(item.id);
+    if (existingIdx !== undefined) {
+      result[existingIdx] = item;
+    } else {
+      indexById.set(item.id, result.length);
+      result.push(item);
+    }
+  }
+
+  for (let i = 0; i < bufferedOps.length; i += 1) {
+    const op = bufferedOps[i];
+    if (op.seq <= sessionsRequestSeq) {
+      continue;
+    }
+    if (op.kind === "batch") {
+      const inOverlapWindow = op.seq <= sessionsResolvedSeq;
+      for (let j = 0; j < op.items.length; j += 1) {
+        const item = op.items[j];
+        const existingIdx = indexById.get(item.id);
+        if (existingIdx !== undefined) {
+          const existing = result[existingIdx];
+          if (
+            inOverlapWindow &&
+            (existing.status > 0 || Boolean(existing.error)) &&
+            isInFlightSessionSummary(item)
+          ) {
+            continue;
+          }
+          result[existingIdx] = item;
+        } else {
+          indexById.set(item.id, result.length);
+          result.push(item);
+        }
+      }
+    } else if (op.ids.length > 0 && result.length > 0) {
+      const removedSet = new Set(op.ids);
+      let removedAny = false;
+      for (let k = result.length - 1; k >= 0; k -= 1) {
+        if (removedSet.has(result[k].id)) {
+          removedAny = true;
+          break;
+        }
+      }
+      if (removedAny) {
+        const filtered = result.filter((item) => !removedSet.has(item.id));
+        result.length = 0;
+        result.push(...filtered);
+        indexById = new Map<number, number>();
+        for (let k = 0; k < result.length; k += 1) {
+          indexById.set(result[k].id, k);
+        }
+      }
+    }
+  }
+
+  if (retentionLimit && result.length > retentionLimit) {
+    result.splice(0, result.length - retentionLimit);
+  }
+
+  return result;
+}
+
 export function useProxySessionController() {
   const setSessions = useProxyStore((s) => s.setSessions);
   const mergeSessionBatch = useProxyStore((s) => s.mergeSessionBatch);
@@ -497,7 +589,7 @@ export function useProxySessionController() {
     }
   }, [mergeSessionBatch, refreshStorageStats]);
 
-  // Initial load + Sync backend filter config (TLS Bypass + Header Mutations + Ring Buffer + Drop Non-Matching) + Real-time Tauri IPC subscription
+  // Initial load + Real-time Tauri IPC subscription (registered & buffered before snapshot/reconfig)
   useEffect(() => {
     let mounted = true;
     let unlistenFn: (() => void) | null = null;
@@ -517,6 +609,33 @@ export function useProxySessionController() {
         console.warn(`bootstrap: ${label} failed`, err);
         return fallback;
       }
+    }
+
+    function applySessionsRemoved(removedIds: number[]): void {
+      if (removedIds.length === 0) return;
+      const removedSet = new Set(removedIds);
+      if (pendingQueueRef.current.length > 0) {
+        pendingQueueRef.current = pendingQueueRef.current.filter(
+          (item) => !removedSet.has(item.id)
+        );
+      }
+      setSessions((prev) => {
+        const next = prev.filter((item) => !removedSet.has(item.id));
+        return next.length === prev.length ? prev : next;
+      });
+      setSelectedIds((prev) => {
+        const next = prev.filter((id) => !removedSet.has(id));
+        return next.length === prev.length ? prev : next;
+      });
+      if (
+        selectionAnchorIdRef.current !== null &&
+        removedSet.has(selectionAnchorIdRef.current)
+      ) {
+        selectionAnchorIdRef.current = null;
+      }
+      setSelectedIdState((prev) =>
+        prev !== null && removedSet.has(prev) ? null : prev
+      );
     }
 
     async function bootstrap() {
@@ -543,6 +662,132 @@ export function useProxySessionController() {
       const initialBindConfig = loadPersistedBindConfig();
       const initialPort = loadPersistedProxyPort();
 
+      // Register all IPC subscriptions BEFORE getSessions() and proxy startup/reconfig so
+      // events emitted during boot are buffered and reconciled without loss (`CONC-03`).
+      let bootstrapping = true;
+      let eventSeq = 0;
+      const bootstrapBuffer: {
+        sessionOps: BootstrapSessionEvent[];
+        breakpoints: { seq: number; items: PausedBreakpointItem[] } | null;
+        status: { seq: number; status: ProxyStatus } | null;
+        stats: { seq: number; stats: StorageStats } | null;
+      } = {
+        sessionOps: [],
+        breakpoints: null,
+        status: null,
+        stats: null,
+      };
+
+      async function registerSub(
+        label: string,
+        subscribe: () => Promise<() => void>,
+        assign: (unlisten: () => void) => void
+      ): Promise<void> {
+        try {
+          const unlisten = await subscribe();
+          if (!mounted) {
+            unlisten();
+            return;
+          }
+          assign(unlisten);
+        } catch (err) {
+          console.warn(`bootstrap: ${label} failed`, err);
+        }
+      }
+
+      await Promise.all([
+        registerSub(
+          "subscribeSessionBatches",
+          () =>
+            proxyBridge.subscribeSessionBatches((batch) => {
+              if (!mounted || batch.length === 0) return;
+              if (bootstrapping) {
+                bootstrapBuffer.sessionOps.push({
+                  kind: "batch",
+                  seq: ++eventSeq,
+                  items: batch,
+                });
+                return;
+              }
+              pendingQueueRef.current.push(...batch);
+              if (rafHandleRef.current === null) {
+                rafHandleRef.current = window.requestAnimationFrame(
+                  flushPendingSessions
+                );
+              }
+            }),
+          (fn) => {
+            unlistenFn = fn;
+          }
+        ),
+        registerSub(
+          "subscribeSessionsRemoved",
+          () =>
+            proxyBridge.subscribeSessionsRemoved((removedIds) => {
+              if (!mounted || removedIds.length === 0) return;
+              if (bootstrapping) {
+                bootstrapBuffer.sessionOps.push({
+                  kind: "removed",
+                  seq: ++eventSeq,
+                  ids: removedIds,
+                });
+                return;
+              }
+              applySessionsRemoved(removedIds);
+            }),
+          (fn) => {
+            unlistenRemovedFn = fn;
+          }
+        ),
+        registerSub(
+          "subscribeBreakpointsChanged",
+          () =>
+            proxyBridge.subscribeBreakpointsChanged((items) => {
+              if (!mounted) return;
+              if (bootstrapping) {
+                bootstrapBuffer.breakpoints = { seq: ++eventSeq, items };
+                return;
+              }
+              setPausedBreakpoints(items);
+            }),
+          (fn) => {
+            unlistenBpFn = fn;
+          }
+        ),
+        registerSub(
+          "subscribeStatusChanged",
+          () =>
+            proxyBridge.subscribeStatusChanged((nextStatus) => {
+              if (!mounted) return;
+              if (bootstrapping) {
+                bootstrapBuffer.status = { seq: ++eventSeq, status: nextStatus };
+                return;
+              }
+              applyProxyStatusUpdate(nextStatus);
+            }),
+          (fn) => {
+            unlistenStatusFn = fn;
+          }
+        ),
+        registerSub(
+          "subscribeStorageStatsChanged",
+          () =>
+            proxyBridge.subscribeStorageStatsChanged((nextStats) => {
+              if (!mounted) return;
+              if (bootstrapping) {
+                bootstrapBuffer.stats = { seq: ++eventSeq, stats: nextStats };
+                return;
+              }
+              applyStorageStats(nextStats);
+            }),
+          (fn) => {
+            unlistenStatsFn = fn;
+          }
+        ),
+      ]);
+
+      if (!mounted) return;
+
       // Push persisted retention limit, dropNonMatching, TLS Bypass, Header Mutation & Breakpoint rules into Rust / Preview engine on boot
       await safeIpc(
         "setSessionRetentionLimit",
@@ -552,6 +797,9 @@ export function useProxySessionController() {
           ),
         undefined
       );
+      if (!mounted) return;
+
+      const bpRequestSeq = eventSeq;
       const [syncedCfg, syncedBpCfg, initialPaused] = await Promise.all([
         safeIpc(
           "updateFilterBackendConfig",
@@ -573,11 +821,15 @@ export function useProxySessionController() {
           [] as PausedBreakpointItem[]
         ),
       ]);
+      if (!mounted) return;
+
       await safeIpc(
         "setDropNonMatching",
         () => proxyBridge.setDropNonMatching(dropNonMatchingRef.current),
         undefined
       );
+      if (!mounted) return;
+
       if (hasPersistedClearDbOnExitRef.current) {
         await safeIpc(
           "setClearDbOnExit",
@@ -606,11 +858,22 @@ export function useProxySessionController() {
           console.warn("bootstrap: getClearDbOnExit failed", err);
         }
       }
+      if (!mounted) return;
+
+      const sessionsRequestSeq = eventSeq;
+      let sessionsResolvedSeq = sessionsRequestSeq;
+      let statusBaselineSeq = eventSeq;
+      const statsRequestSeq = eventSeq;
+
       const [initialStatus, initialSessions, initialStats] = await Promise.all([
         safeIpc("getStatus", () => proxyBridge.getStatus(), statusRef.current),
         safeIpc(
           "getSessions",
-          () => proxyBridge.getSessions(),
+          async () => {
+            const list = await proxyBridge.getSessions();
+            sessionsResolvedSeq = eventSeq;
+            return list;
+          },
           [] as SessionSummary[]
         ),
         safeIpc(
@@ -619,6 +882,8 @@ export function useProxySessionController() {
           null as StorageStats | null
         ),
       ]);
+      if (!mounted) return;
+
       let effectiveStatus = initialStatus;
       if (
         initialAutoSysProxy !== null &&
@@ -635,6 +900,7 @@ export function useProxySessionController() {
               console.warn("bootstrap: setSystemProxy(false) failed", err);
             }
           }
+          statusBaselineSeq = eventSeq;
         } catch (err) {
           console.warn("bootstrap: setAutoSystemProxy failed", err);
         }
@@ -660,6 +926,7 @@ export function useProxySessionController() {
               initialBindConfig.specificBindIp,
               initialBindConfig.alsoBindLoopback
             );
+            statusBaselineSeq = eventSeq;
           } catch (err) {
             console.warn("bootstrap: setBindConfiguration failed", err);
             if (initialBindConfig.bindMode === "specific") {
@@ -669,6 +936,7 @@ export function useProxySessionController() {
                   null,
                   true
                 );
+                statusBaselineSeq = eventSeq;
               } catch (fallbackErr) {
                 console.warn(
                   "bootstrap: fallback setBindConfiguration(loopback) failed",
@@ -683,6 +951,7 @@ export function useProxySessionController() {
                   allowRemote: false,
                   boundIps: ["127.0.0.1"],
                 };
+                statusBaselineSeq = eventSeq;
               }
               if (mounted) {
                 showToast(
@@ -712,12 +981,14 @@ export function useProxySessionController() {
               undefined,
               initialPort
             );
+            statusBaselineSeq = eventSeq;
           } catch (err) {
             try {
               effectiveStatus = await proxyBridge.startProxy(
                 undefined,
                 backendPort
               );
+              statusBaselineSeq = eventSeq;
             } catch {
               // keep best-known status if fallback restart also fails
             }
@@ -732,6 +1003,7 @@ export function useProxySessionController() {
         } else {
           try {
             effectiveStatus = await proxyBridge.setPreviewPort(initialPort);
+            statusBaselineSeq = eventSeq;
           } catch (err) {
             if (mounted) {
               showToast(
@@ -743,149 +1015,67 @@ export function useProxySessionController() {
           }
         }
       }
+
+      if (!mounted) return;
+
+      const finalStatus =
+        bootstrapBuffer.status && bootstrapBuffer.status.seq > statusBaselineSeq
+          ? bootstrapBuffer.status.status
+          : effectiveStatus;
+
       try {
         window.localStorage.setItem(
           LS_AUTO_SYSPROXY_KEY,
-          JSON.stringify(effectiveStatus.autoSystemProxy)
+          JSON.stringify(finalStatus.autoSystemProxy)
         );
-        persistBindConfigToLocalStorage(effectiveStatus);
+        persistBindConfigToLocalStorage(finalStatus);
         window.localStorage.setItem(
           LS_PROXY_PORT_KEY,
-          JSON.stringify(effectiveStatus.port)
+          JSON.stringify(finalStatus.port)
         );
       } catch {
         // ignore storage quota errors
       }
 
-      if (!mounted) return;
+      const finalPaused =
+        bootstrapBuffer.breakpoints &&
+        bootstrapBuffer.breakpoints.seq > bpRequestSeq
+          ? bootstrapBuffer.breakpoints.items
+          : initialPaused;
+      const finalStats =
+        bootstrapBuffer.stats && bootstrapBuffer.stats.seq > statsRequestSeq
+          ? bootstrapBuffer.stats.stats
+          : initialStats;
+      const finalSessions = reconcileBootstrapSessions(
+        initialSessions,
+        bootstrapBuffer.sessionOps,
+        sessionsRequestSeq,
+        sessionsResolvedSeq,
+        sessionRetentionLimitRef.current
+      );
+
       setBackendFilterConfig(syncedCfg);
       setBreakpointConfig(syncedBpCfg);
-      setPausedBreakpoints(initialPaused);
-      if (initialStats !== null) {
-        applyStorageStats(initialStats);
+      setPausedBreakpoints(finalPaused);
+      if (finalStats !== null) {
+        applyStorageStats(finalStats);
       }
-      statusRef.current = effectiveStatus;
-      setStatus(effectiveStatus);
-      if (effectiveStatus.systemProxyError) {
-        showToast(`⚠️ ${effectiveStatus.systemProxyError}`);
+      statusRef.current = finalStatus;
+      setStatus(finalStatus);
+      if (finalStatus.systemProxyError) {
+        showToast(`⚠️ ${finalStatus.systemProxyError}`);
       }
-      const limit = sessionRetentionLimitRef.current;
-      const cappedInitial = initialSessions.slice();
-      if (limit && cappedInitial.length > limit) {
-        cappedInitial.splice(0, cappedInitial.length - limit);
-      }
-      setSessions(cappedInitial);
+      setSessions(finalSessions);
       syncTrafficTelemetry();
-      if (cappedInitial.length > 0) {
-        setSelectedId(cappedInitial[0].id);
+      if (finalSessions.length > 0) {
+        setSelectedId(finalSessions[0].id);
       }
 
-      try {
-        const unlistenBatches = await proxyBridge.subscribeSessionBatches(
-          (batch) => {
-            if (!mounted) return;
-            pendingQueueRef.current.push(...batch);
-            if (rafHandleRef.current === null) {
-              rafHandleRef.current = window.requestAnimationFrame(
-                flushPendingSessions
-              );
-            }
-          }
-        );
-        if (!mounted) {
-          unlistenBatches();
-          return;
-        }
-        unlistenFn = unlistenBatches;
-      } catch (err) {
-        console.warn("bootstrap: subscribeSessionBatches failed", err);
-      }
-
-      try {
-        const unlistenRemoved = await proxyBridge.subscribeSessionsRemoved(
-          (removedIds) => {
-            if (!mounted || removedIds.length === 0) return;
-            const removedSet = new Set(removedIds);
-            if (pendingQueueRef.current.length > 0) {
-              pendingQueueRef.current = pendingQueueRef.current.filter(
-                (item) => !removedSet.has(item.id)
-              );
-            }
-            setSessions((prev) => {
-              const next = prev.filter((item) => !removedSet.has(item.id));
-              return next.length === prev.length ? prev : next;
-            });
-            setSelectedIds((prev) => {
-              const next = prev.filter((id) => !removedSet.has(id));
-              return next.length === prev.length ? prev : next;
-            });
-            if (
-              selectionAnchorIdRef.current !== null &&
-              removedSet.has(selectionAnchorIdRef.current)
-            ) {
-              selectionAnchorIdRef.current = null;
-            }
-            setSelectedIdState((prev) =>
-              prev !== null && removedSet.has(prev) ? null : prev
-            );
-          }
-        );
-        if (!mounted) {
-          unlistenRemoved();
-          return;
-        }
-        unlistenRemovedFn = unlistenRemoved;
-      } catch (err) {
-        console.warn("bootstrap: subscribeSessionsRemoved failed", err);
-      }
-
-      try {
-        const unlistenBp = await proxyBridge.subscribeBreakpointsChanged(
-          (items) => {
-            if (!mounted) return;
-            setPausedBreakpoints(items);
-          }
-        );
-        if (!mounted) {
-          unlistenBp();
-          return;
-        }
-        unlistenBpFn = unlistenBp;
-      } catch (err) {
-        console.warn("bootstrap: subscribeBreakpointsChanged failed", err);
-      }
-
-      try {
-        const unlistenStatus = await proxyBridge.subscribeStatusChanged(
-          (nextStatus) => {
-            if (!mounted) return;
-            applyProxyStatusUpdate(nextStatus);
-          }
-        );
-        if (!mounted) {
-          unlistenStatus();
-          return;
-        }
-        unlistenStatusFn = unlistenStatus;
-      } catch (err) {
-        console.warn("bootstrap: subscribeStatusChanged failed", err);
-      }
-
-      try {
-        const unlistenStats = await proxyBridge.subscribeStorageStatsChanged(
-          (nextStats) => {
-            if (!mounted) return;
-            applyStorageStats(nextStats);
-          }
-        );
-        if (!mounted) {
-          unlistenStats();
-          return;
-        }
-        unlistenStatsFn = unlistenStats;
-      } catch (err) {
-        console.warn("bootstrap: subscribeStorageStatsChanged failed", err);
-      }
+      bootstrapping = false;
+      bootstrapBuffer.sessionOps.length = 0;
+      bootstrapBuffer.breakpoints = null;
+      bootstrapBuffer.status = null;
+      bootstrapBuffer.stats = null;
     }
 
     void bootstrap();
