@@ -771,16 +771,17 @@ async fn handle_ws_handshake_http_rejection(
         .body(boxed_full(resp_bytes))
         .unwrap_or_else(|_| plain_response(status, "WebSocket handshake rejected"));
     for h in &resp_headers {
-        if !is_hop_by_hop_header(&h.name)
-            && !h.name.eq_ignore_ascii_case("content-length")
-            && !(strip_alt_svc && is_alt_svc_header(&h.name))
+        if is_hop_by_hop_header(&h.name)
+            || h.name.eq_ignore_ascii_case("content-length")
+            || (strip_alt_svc && is_alt_svc_header(&h.name))
         {
-            if let (Ok(hn), Ok(hv)) = (
-                http::header::HeaderName::from_bytes(h.name.trim().as_bytes()),
-                h.to_hyper_header_value(),
-            ) {
-                rej_resp.headers_mut().append(hn, hv);
-            }
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            http::header::HeaderName::from_bytes(h.name.trim().as_bytes()),
+            h.to_hyper_header_value(),
+        ) {
+            rej_resp.headers_mut().append(hn, hv);
         }
     }
     rej_resp

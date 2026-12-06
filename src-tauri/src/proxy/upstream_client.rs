@@ -1026,7 +1026,7 @@ impl HttpBody for TrackedRequestBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        let ended = !self.data.as_ref().is_some_and(|b| !b.is_empty());
+        let ended = self.data.as_ref().is_none_or(|b| b.is_empty());
         if ended {
             self.tracker.mark_done();
         }

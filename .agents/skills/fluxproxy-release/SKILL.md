@@ -53,13 +53,13 @@ description: >-
 Перед фиксацией релизной версии проверь актуальность и безопасность библиотек по чеклисту из [references/release-checklist.md](./references/release-checklist.md):
 
 1. **Frontend (`npm`):**
-   - Запусти `npm outdated` и `npm audit --audit-level=moderate` (порог CI — `--audit-level=high`).
+   - Запусти `npm outdated` и `npm audit --audit-level=moderate` (совпадает с порогом CI `--audit-level=moderate`).
    - Обнови пакеты с известными уязвимостями и безопасные совместимые минорные/патч-версии (`npm install`), затем проверь `npm ls --depth=0` на отсутствие `extraneous` и конфликтов `peerDependencies`.
    - Проверь совместимость `engines.node` обновляемых пакетов с версией Node.js в `.github/workflows/ci.yml`; при обновлении `monaco-editor` обязательно проверь сохранность всех глубоких импортов в `src/lib/monaco.ts` и сборку воркеров `editor.worker` / `json.worker`.
    - **Не** запускай `npm audit fix --force` вслепую и не выполняй ломающие мажорные миграции (например, React, Tailwind CSS, Vite/Rolldown, TypeScript) без явного подтверждения пользователя.
 2. **Backend (`Cargo` / Rust):**
    - Проверь доступные обновления через `cargo update --manifest-path src-tauri/Cargo.toml --dry-run --verbose`.
-   - Запусти аудит RustSec (`cargo audit --file src-tauri/Cargo.lock`, если установлен `cargo-audit`, либо проверь опубликованные бюллетени для отстающих прямых/транзитивных крейтов, особенно `zip`, `rusqlite`, `zstd`, `rustls*`, `h2`, `hyper`, `tauri`).
+   - Запусти обязательный релизный аудит RustSec (`cargo audit --file src-tauri/Cargo.lock`), предварительно проверив наличие бинарника и установив его при необходимости через `cargo install cargo-audit --locked` (`ADR-11`, `VER-07`; в ежедневной локальной разработке `cargo audit` остаётся опциональным). Особое внимание уделяй бюллетеням для прямых и транзитивных крейтов, особенно `zip`, `rusqlite`, `zstd`, `rustls*`, `h2`, `hyper`, `tauri`.
    - Примени совместимые обновления (`cargo update --manifest-path src-tauri/Cargo.toml`) и необходимые обновления безопасности или дедупликации версий в `src-tauri/Cargo.toml` (на Windows избегай сборочных зависимостей вроде `aws-lc-rs`, сохраняя, например, `rustls-no-provider` для `reqwest`).
 3. **Синхронизация MSRV:**
    - Проверь максимальный `rust_version` среди всех зависимостей в обновлённом `Cargo.lock` через `cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1`.
@@ -72,17 +72,20 @@ description: >-
    - `src-tauri/Cargo.toml` и `src-tauri/Cargo.lock`
    - `src-tauri/tauri.conf.json`
    - `src/lib/previewEngine.ts` (`creator.version`; Rust-экспорт в `src-tauri/src/storage/export_import/har.rs` читает `env!("CARGO_PKG_VERSION")` автоматически) и любые другие места, найденные на этапе 1.
-2. Запусти полный набор проверок (идентично `.github/workflows/ci.yml`):
+2. Запусти полный набор проверок (идентично `.github/workflows/ci.yml`, включая обязательный релизный гейт `cargo audit`):
    ```powershell
-   npm audit --audit-level=high
+   npm audit --audit-level=moderate
+   if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) {
+     cargo install cargo-audit --locked
+   }
+   cargo audit --file src-tauri/Cargo.lock
    npm run typecheck
    npm run test
    npx vite build
    cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
    cargo test --locked --manifest-path src-tauri/Cargo.toml
    ```
-   *(Если локально установлен `cargo-audit`, также выполни `cargo audit --file src-tauri/Cargo.lock`.)*
-3. **Стоп-условие:** не переходи к сборке установщиков, пока все проверки не завершатся с кодом `0` без ошибок, предупреждений и неразрешённых high/critical уязвимостей.
+3. **Стоп-условие:** не переходи к сборке установщиков, пока все проверки не завершатся с кодом `0` без ошибок, предупреждений и неразрешённых moderate/high/critical уязвимостей (`npm audit` и RustSec `cargo audit`).
 
 ### 4. Сборка релизных билдов и расчёт SHA-256
 

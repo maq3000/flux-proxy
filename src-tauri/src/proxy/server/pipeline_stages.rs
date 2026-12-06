@@ -1094,10 +1094,13 @@ pub(super) fn filter_outbound_request_headers(
             let trimmed = h.name.trim();
             let allow_te_trailers = trimmed.eq_ignore_ascii_case("te")
                 && h.value.trim().eq_ignore_ascii_case("trailers");
-            !trimmed.is_empty()
-                && (!is_hop_by_hop_header(trimmed) || allow_te_trailers)
-                && !trimmed.eq_ignore_ascii_case("content-length")
-                && !(strip_host && trimmed.eq_ignore_ascii_case("host"))
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("content-length") {
+                return false;
+            }
+            if is_hop_by_hop_header(trimmed) && !allow_te_trailers {
+                return false;
+            }
+            !(strip_host && trimmed.eq_ignore_ascii_case("host"))
         })
         .cloned()
         .collect()
@@ -1110,11 +1113,19 @@ pub(super) fn should_forward_response_header(
     strip_content_encoding: bool,
     strip_content_length: bool,
 ) -> bool {
-    !trimmed_name.is_empty()
-        && (!is_hop_by_hop_header(trimmed_name) || trimmed_name.eq_ignore_ascii_case("trailer"))
-        && !(strip_content_encoding && trimmed_name.eq_ignore_ascii_case("content-encoding"))
-        && !(strip_content_length && trimmed_name.eq_ignore_ascii_case("content-length"))
-        && !(strip_alt_svc && is_alt_svc_header(trimmed_name))
+    if trimmed_name.is_empty() {
+        return false;
+    }
+    if is_hop_by_hop_header(trimmed_name) && !trimmed_name.eq_ignore_ascii_case("trailer") {
+        return false;
+    }
+    if strip_content_encoding && trimmed_name.eq_ignore_ascii_case("content-encoding") {
+        return false;
+    }
+    if strip_content_length && trimmed_name.eq_ignore_ascii_case("content-length") {
+        return false;
+    }
+    !(strip_alt_svc && is_alt_svc_header(trimmed_name))
 }
 
 pub(super) fn append_filtered_response_headers(

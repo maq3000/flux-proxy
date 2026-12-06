@@ -432,12 +432,6 @@ export const proxyBridge = {
     return (await loadPreviewEngine()).updateFilterBackendConfig(config);
   },
 
-  async updateProxyFilterConfig(
-    config: ProxyFilterBackendConfig
-  ): Promise<ProxyFilterBackendConfig> {
-    return this.updateFilterBackendConfig(config);
-  },
-
   async getTlsRuleHitCounts(): Promise<Record<string, number>> {
     if (isTauriRuntime()) {
       try {
@@ -940,6 +934,10 @@ export const proxyBridge = {
     );
   },
 
+  /**
+   * Isolated Browser Preview Simulator helper (ADR-12).
+   * Strict no-op in the Tauri desktop runtime.
+   */
   triggerSimulatedTrafficHit(): void {
     if (!isTauriRuntime()) {
       void loadPreviewEngine().then((engine) =>

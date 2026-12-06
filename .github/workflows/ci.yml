@@ -103,16 +103,19 @@ jobs:
 
       - name: Setup Rust 1.90 (MSRV)
         uses: dtolnay/rust-toolchain@1.90
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
 
-      - name: Verify MSRV compilation
+      - name: Verify MSRV clippy and tests
         run: |
           mkdir -p dist
-          cargo check --locked --manifest-path src-tauri/Cargo.toml
+          cargo clippy --locked --manifest-path src-tauri/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
 
   security-audit:
     name: Dependency Security Audit
@@ -131,7 +134,7 @@ jobs:
         run: npm ci
 
       - name: Audit npm dependencies
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=moderate
 
       - name: Install cargo-audit
         uses: taiki-e/install-action@cargo-audit

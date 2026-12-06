@@ -518,15 +518,24 @@ describe("settingsManager — applySettingsProfile & transactional rollback", ()
     );
   });
 
-  it("handles resetAllSettingsToDefault confirmation cancellation and skipConfirm", async () => {
-    vi.spyOn(window, "confirm").mockReturnValueOnce(false);
-    expect(await resetAllSettingsToDefault()).toBe(false);
+  it("handles resetAllSettingsToDefault without blocking window.confirm and supports async confirm callback", async () => {
+    const windowConfirmSpy = vi.spyOn(window, "confirm");
+    expect(
+      await resetAllSettingsToDefault({ confirm: async () => false })
+    ).toBe(false);
     expect(mockProxyBridge.updateBreakpointConfig).not.toHaveBeenCalled();
 
     vi.useFakeTimers();
     expect(await resetAllSettingsToDefault({ skipConfirm: true })).toBe(true);
     vi.runOnlyPendingTimers();
     expect(mockProxyBridge.updateBreakpointConfig).toHaveBeenCalledTimes(1);
+
+    expect(
+      await resetAllSettingsToDefault({ confirm: async () => true })
+    ).toBe(true);
+    vi.runOnlyPendingTimers();
+    expect(mockProxyBridge.updateBreakpointConfig).toHaveBeenCalledTimes(2);
+    expect(windowConfirmSpy).not.toHaveBeenCalled();
   });
 
   it("SEC-01: computes Python script preview metadata and forces enabled=false unless explicitly trusted", async () => {

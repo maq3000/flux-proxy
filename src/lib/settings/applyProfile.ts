@@ -28,6 +28,11 @@ import {
 } from "../appDefaults";
 import { proxyBridge } from "../tauriBridge";
 import {
+  buildCaptureHostListPayload,
+  buildHostListSyncPayload,
+  buildNoiseThresholdsSyncPayload,
+} from "../../stores/filterStore";
+import {
   DEFAULT_BREAKPOINT_CONFIG,
   DEFAULT_SANITIZATION_OPTIONS,
   DEFAULT_SESSION_RETENTION_LIMIT,
@@ -618,7 +623,6 @@ export function buildBackendFilterConfigFromProfile(
 ): ProxyFilterBackendConfig {
   const hostFilter = profile.filters.hostFilters;
   const compiledHl = compileHostListFilter(hostFilter);
-  const th = normalizeNoiseThresholds(profile.filters.noiseThresholds);
   const dropNonMatching = Boolean(profile.proxy.dropNonMatching ?? false);
 
   return {
@@ -629,34 +633,15 @@ export function buildBackendFilterConfigFromProfile(
     headerMutationsEnabled: profile.proxy.headerMutationsEnabled ?? true,
     headerMutations: structuredClone(profile.proxy.headerMutations),
     stripAltSvc: profile.proxy.stripAltSvc ?? true,
-    hostListSync: {
-      enabled: Boolean(
-        hostFilter.enabled &&
-          hostFilter.applyToTlsPassthrough &&
-          compiledHl.activeCount > 0
-      ),
-      mode: hostFilter.mode,
-      rawText: hostFilter.rawText,
-    },
+    hostListSync: buildHostListSyncPayload(hostFilter, compiledHl.activeCount),
     dropNonMatchingOnCapture: dropNonMatching,
-    captureHostList: {
-      enabled: Boolean(hostFilter.enabled && compiledHl.activeCount > 0),
-      mode: hostFilter.mode,
-      rawText: hostFilter.rawText,
-    },
-    noiseThresholds: {
-      hide304NotModified: th.hide304NotModified,
-      hideOptionsPreflight: th.hideOptionsPreflight,
-      hideConnectTunnels: th.hideConnectTunnels,
-      hideCss: th.hideCss,
-      hideImages: th.hideImages,
-      hideFonts: th.hideFonts,
-      hideJs: th.hideJs,
-      minBodySizeBytes: th.minBodySizeBytes,
-      maxBodySizeBytes: th.maxBodySizeBytes,
-      timeHeatWarningMs: th.timeHeatWarningMs,
-      onlySlowRequests: th.onlySlowRequests,
-    },
+    captureHostList: buildCaptureHostListPayload(
+      hostFilter,
+      compiledHl.activeCount
+    ),
+    noiseThresholds: buildNoiseThresholdsSyncPayload(
+      profile.filters.noiseThresholds
+    ),
     captureMatrixEnabled: profile.filters.matrixEnabled ?? true,
     captureFilterRules: structuredClone(profile.filters.filterRules ?? []),
     quickCategory: "all",
@@ -1249,15 +1234,16 @@ export async function applySettingsProfile(
 
 /**
  * Resets all user settings, UI layout, column widths, toolbar groups, custom presets,
- * proxy filter rules, and AutoResponder rules back to factory defaults with confirmation.
+ * proxy filter rules, and AutoResponder rules back to factory defaults.
+ * Optional confirmation is injected by the caller (e.g., React confirmation dialog)
+ * instead of blocking via `window.confirm`.
  */
 export async function resetAllSettingsToDefault(options?: {
   skipConfirm?: boolean;
+  confirm?: () => boolean | Promise<boolean>;
 }): Promise<boolean> {
-  if (!options?.skipConfirm && typeof window !== "undefined") {
-    const confirmed = window.confirm(
-      "Сбросить все настройки FluxProxy к заводским значениям по умолчанию? Пользовательские пресеты, правила фильтрации, AutoResponder и ширина колонок будут перезаписаны."
-    );
+  if (!options?.skipConfirm && options?.confirm) {
+    const confirmed = await options.confirm();
     if (!confirmed) {
       return false;
     }

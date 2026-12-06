@@ -208,6 +208,7 @@ export const SanitizedExportModal: React.FC<SanitizedExportModalProps> = ({
   onExport,
 }) => {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const safeSharingButtonRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
 
   const [format, setFormat] = useState<ExportArchiveFormat>("har");
@@ -271,6 +272,7 @@ export const SanitizedExportModal: React.FC<SanitizedExportModalProps> = ({
       if (!dialog.open) {
         dialog.showModal();
       }
+      safeSharingButtonRef.current?.focus();
     } else if (dialog.open) {
       dialog.close();
     }
@@ -540,8 +542,8 @@ export const SanitizedExportModal: React.FC<SanitizedExportModalProps> = ({
             </div>
             <div className="grid gap-2 md:grid-cols-3">
               <button
+                ref={safeSharingButtonRef}
                 type="button"
-                autoFocus
                 onClick={() => handleSelectPreset("safeSharing")}
                 className={`flex flex-col items-start gap-1 rounded-lg border p-2.5 text-left transition-colors ${
                   activePreset === "safeSharing"

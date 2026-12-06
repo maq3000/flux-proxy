@@ -47,7 +47,8 @@ npm ls --depth=0
 
 # Backend (Cargo / Rust)
 cargo update --manifest-path src-tauri/Cargo.toml --dry-run --verbose
-cargo audit --file src-tauri/Cargo.lock   # если установлен cargo-audit
+if (-not (Get-Command cargo-audit -ErrorAction SilentlyContinue)) { cargo install cargo-audit --locked }
+cargo audit --file src-tauri/Cargo.lock   # обязательный CI и релизный гейт (опционально в локальном inner-loop)
 
 # Проверка фактического максимального MSRV среди всех пакетов Cargo.lock
 $meta = cargo metadata --manifest-path src-tauri/Cargo.toml --format-version 1 | ConvertFrom-Json

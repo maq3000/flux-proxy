@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import type { SessionDetail } from "../types/proxy";
 import { encodeTextToBase64 } from "./formatters";

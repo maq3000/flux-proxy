@@ -28,49 +28,28 @@ import {
 import { THEME_PRESETS } from "../lib/themePresets";
 import type { SettingsModalSubTab, SettingsModalTab } from "../types/settings";
 
+const { mockBridgeEnv } = await vi.hoisted(async () => {
+  const { createStatefulMockProxyBridge } = await import(
+    "../test/mockProxyBridge"
+  );
+  const env = createStatefulMockProxyBridge();
+  env.bridge.getNetworkInterfaces.mockResolvedValue([
+    {
+      name: "Wi-Fi",
+      ip: "192.168.1.50",
+      kind: "wifi",
+      isPrimary: true,
+    },
+  ]);
+  return { mockBridgeEnv: env };
+});
+
 vi.mock("../lib/tauriBridge", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/tauriBridge")>();
   return {
     ...actual,
     isTauriRuntime: () => false,
-    proxyBridge: {
-      ...actual.proxyBridge,
-      getNetworkInterfaces: vi.fn().mockResolvedValue([
-        {
-          name: "Wi-Fi",
-          ip: "192.168.1.50",
-          isLoopback: false,
-          isPrimary: true,
-        },
-      ]),
-      getRootCaStatus: vi.fn().mockResolvedValue({
-        exists: true,
-        installed: true,
-        isTrusted: true,
-        commonName: "FluxProxy Root CA",
-        sha256Fingerprint: "AA:BB:CC",
-        notAfter: "2030-01-01",
-        certPemPath: "/tmp/ca.pem",
-      }),
-      listClientCertificates: vi.fn().mockResolvedValue([]),
-      getHostRemapRules: vi.fn().mockResolvedValue([]),
-      addHostRemapRule: vi.fn().mockResolvedValue([]),
-      updateHostRemapRules: vi.fn().mockResolvedValue([]),
-      setUpstreamProxyConfig: vi.fn().mockResolvedValue({
-        enabled: false,
-        protocol: "http",
-        host: "",
-        port: 8080,
-        username: null,
-        password: null,
-        bypassList: ["localhost", "127.0.0.1"],
-      }),
-      runProxyDoctor: vi.fn().mockResolvedValue([]),
-      fixProxyDoctorCheck: vi.fn().mockResolvedValue({
-        fixed: true,
-        message: "ok",
-      }),
-    },
+    proxyBridge: mockBridgeEnv.bridge,
   };
 });
 

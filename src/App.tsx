@@ -455,6 +455,8 @@ const AppContent: React.FC = () => {
   const [statisticsTriggerSeq, setStatisticsTriggerSeq] = useState(0);
   const [customRetentionTriggerSeq, setCustomRetentionTriggerSeq] = useState(0);
   const [confirmSqlitePurgeOpen, setConfirmSqlitePurgeOpen] = useState(false);
+  const [confirmResetSettingsOpen, setConfirmResetSettingsOpen] =
+    useState(false);
 
   const openTrafficStatisticsModal = useCallback(
     (scope: TrafficStatisticsScope = "filtered") => {
@@ -624,9 +626,9 @@ const AppContent: React.FC = () => {
   );
 
   const handleResetAllSettings = useCallback(
-    async (skipConfirm = true) => {
+    async () => {
       try {
-        const didReset = await resetAllSettingsToDefault({ skipConfirm });
+        const didReset = await resetAllSettingsToDefault({ skipConfirm: true });
         if (didReset) {
           showToast(
             "🔄 Все настройки FluxProxy сброшены к значениям по умолчанию"
@@ -1979,6 +1981,14 @@ const AppContent: React.FC = () => {
     () => setConfirmSqlitePurgeOpen(false),
     []
   );
+  const onRequestResetAllSettings = useCallback(
+    () => setConfirmResetSettingsOpen(true),
+    []
+  );
+  const onCloseConfirmResetSettings = useCallback(
+    () => setConfirmResetSettingsOpen(false),
+    []
+  );
   const onClosePalette = useCallback(() => setPaletteOpen(false), []);
 
   return (
@@ -2427,6 +2437,8 @@ const AppContent: React.FC = () => {
         onFilterByHost={handleFilterByHost}
         confirmSqlitePurgeOpen={confirmSqlitePurgeOpen}
         onCloseConfirmSqlitePurge={onCloseConfirmSqlitePurge}
+        confirmResetSettingsOpen={confirmResetSettingsOpen}
+        onCloseConfirmResetSettings={onCloseConfirmResetSettings}
         showToast={showToast}
       />
 
@@ -2499,7 +2511,7 @@ const AppContent: React.FC = () => {
         handleOpenCustomRetentionLimit={handleOpenCustomRetentionLimit}
         handleExportSettingsProfile={handleExportSettingsProfile}
         handleImportSettingsProfileDialog={handleImportSettingsProfileDialog}
-        handleResetAllSettings={handleResetAllSettings}
+        onRequestResetAllSettings={onRequestResetAllSettings}
         showToast={showToast}
       />
     </div>

@@ -12,29 +12,17 @@ vi.mock("@monaco-editor/react", () => ({
   DiffEditor: () => <div data-testid="monaco-diff-mock" />,
 }));
 
+const { mockProxyBridge } = await vi.hoisted(async () => {
+  const { createMockProxyBridge } = await import("../test/mockProxyBridge");
+  return { mockProxyBridge: createMockProxyBridge() };
+});
+
 vi.mock("../lib/tauriBridge", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/tauriBridge")>();
   return {
     ...actual,
     isTauriRuntime: () => false,
-    proxyBridge: {
-      ...actual.proxyBridge,
-      getCaInfo: vi.fn().mockResolvedValue({
-        exists: true,
-        installed: true,
-        commonName: "FluxProxy Root CA",
-        fingerprintSha256: "AA:BB:CC:DD",
-        validUntil: "2030-01-01",
-        certPath: "/tmp/fluxproxy-ca.pem",
-      }),
-      getSessionDetail: vi.fn().mockResolvedValue(null),
-      transformCodec: vi.fn().mockResolvedValue({
-        output: "",
-        inputBytes: 0,
-        outputBytes: 0,
-        ratio: 1,
-      }),
-    },
+    proxyBridge: mockProxyBridge,
   };
 });
 

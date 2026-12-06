@@ -1,4 +1,11 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_BACKEND_FILTER_CONFIG, DEFAULT_NOISE_THRESHOLDS } from "../../lib/filterEngine";
 import type { SessionSummary } from "../../types/proxy";
@@ -189,5 +196,123 @@ describe("Stage 52 [PERF-02] TlsBypassTab polling & incremental domain chips", (
     });
     expect(screen.getByText("burst.example.com")).toBeTruthy();
     expect(screen.getByText("(5)")).toBeTruthy();
+  });
+
+  it("switches TlsInterceptMode and adds/toggles Target Allowlist and TLS Bypass rules", async () => {
+    const onBackendConfigChange = vi.fn().mockResolvedValue(undefined);
+    const flushRef = { current: null };
+
+    const { rerender } = render(
+      <TlsBypassTab
+        isActive={true}
+        sessions={[]}
+        thresholds={{ ...DEFAULT_NOISE_THRESHOLDS }}
+        onThresholdsChange={vi.fn()}
+        backendConfig={structuredClone(DEFAULT_BACKEND_FILTER_CONFIG)}
+        onBackendConfigChange={onBackendConfigChange}
+        flushPendingBulkRef={flushRef}
+      />
+    );
+
+    // Switch to targetedOnly intercept mode
+    fireEvent.click(
+      screen.getByRole("button", { name: /Mode: Targeted Only \(Allowlist\)/i })
+    );
+    await waitFor(() => {
+      expect(onBackendConfigChange).toHaveBeenCalledWith(
+        expect.objectContaining({ tlsInterceptMode: "targetedOnly" })
+      );
+    });
+
+    // Re-render in targetedOnly mode so Target Allowlist input controls appear
+    const targetedCfg = {
+      ...structuredClone(DEFAULT_BACKEND_FILTER_CONFIG),
+      tlsInterceptMode: "targetedOnly" as const,
+    };
+    rerender(
+      <TlsBypassTab
+        isActive={true}
+        sessions={[]}
+        thresholds={{ ...DEFAULT_NOISE_THRESHOLDS }}
+        onThresholdsChange={vi.fn()}
+        backendConfig={targetedCfg}
+        onBackendConfigChange={onBackendConfigChange}
+        flushPendingBulkRef={flushRef}
+      />
+    );
+
+    // Adding empty target host is ignored
+    onBackendConfigChange.mockClear();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Добавить целевой хост" })
+    );
+    expect(onBackendConfigChange).not.toHaveBeenCalled();
+
+    // Add valid Target Allowlist rule
+    fireEvent.change(
+      screen.getByLabelText("Целевой хост или маска для Target Allowlist"),
+      { target: { value: "api.target.local" } }
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Добавить целевой хост" })
+    );
+
+    await waitFor(() => {
+      expect(onBackendConfigChange).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tlsTargetRules: expect.arrayContaining([
+            expect.objectContaining({
+              pattern: "api.target.local",
+              enabled: true,
+            }),
+          ]),
+        })
+      );
+    });
+
+    // Switch back to interceptAll and add a TLS Bypass rule
+    onBackendConfigChange.mockClear();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Mode: Intercept All \(Except Bypass List\)/i,
+      })
+    );
+    expect(onBackendConfigChange).toHaveBeenCalledWith(
+      expect.objectContaining({ tlsInterceptMode: "interceptAll" })
+    );
+
+    rerender(
+      <TlsBypassTab
+        isActive={true}
+        sessions={[]}
+        thresholds={{ ...DEFAULT_NOISE_THRESHOLDS }}
+        onThresholdsChange={vi.fn()}
+        backendConfig={structuredClone(DEFAULT_BACKEND_FILTER_CONFIG)}
+        onBackendConfigChange={onBackendConfigChange}
+        flushPendingBulkRef={flushRef}
+      />
+    );
+
+    onBackendConfigChange.mockClear();
+    fireEvent.change(
+      screen.getByLabelText("Домен или маска для TLS Bypass"),
+      { target: { value: "*.pinning.example" } }
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Добавить правило TLS Bypass" })
+    );
+
+    await waitFor(() => {
+      expect(onBackendConfigChange).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tlsBypassRules: expect.arrayContaining([
+            expect.objectContaining({
+              pattern: "*.pinning.example",
+              enabled: true,
+            }),
+          ]),
+        })
+      );
+    });
   });
 });

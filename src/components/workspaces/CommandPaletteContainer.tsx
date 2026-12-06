@@ -99,7 +99,7 @@ export interface CommandPaletteContainerProps {
   handleOpenCustomRetentionLimit: () => void;
   handleExportSettingsProfile: () => Promise<void>;
   handleImportSettingsProfileDialog: () => Promise<void>;
-  handleResetAllSettings: (skipConfirm?: boolean) => Promise<void>;
+  onRequestResetAllSettings: () => void;
   showToast: (msg: string) => void;
 }
 
@@ -172,7 +172,7 @@ const OpenCommandPaletteContent: React.FC<CommandPaletteContainerProps> = ({
   handleOpenCustomRetentionLimit,
   handleExportSettingsProfile,
   handleImportSettingsProfileDialog,
-  handleResetAllSettings,
+  onRequestResetAllSettings,
   showToast,
 }) => {
   const {
@@ -1217,7 +1217,7 @@ const OpenCommandPaletteContent: React.FC<CommandPaletteContainerProps> = ({
         label:
           "Reset All Settings to Defaults... — Сбросить все настройки к дефолтам",
         description: "Восстановить все параметры приложения и правил к заводским значениям",
-        perform: () => void handleResetAllSettings(false),
+        perform: () => onRequestResetAllSettings(),
       },
     ],
     [
@@ -1252,7 +1252,7 @@ const OpenCommandPaletteContent: React.FC<CommandPaletteContainerProps> = ({
       handleInspectInHex,
       handleOpenCustomRetentionLimit,
       handleOpenStatistics,
-      handleResetAllSettings,
+      onRequestResetAllSettings,
       handleResetPanelLayout,
       handleSelectAllSessions,
       handleSetTrafficViewMode,

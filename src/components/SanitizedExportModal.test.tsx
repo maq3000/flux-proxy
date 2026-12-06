@@ -50,6 +50,12 @@ describe("SanitizedExportModal includeEvictedSqlite option [PERF-03]", () => {
       />
     );
 
+    const safeSharingBtn = screen.getByRole("button", {
+      name: /Safe Sharing/i,
+    });
+    expect(safeSharingBtn.hasAttribute("autofocus")).toBe(false);
+    expect(document.activeElement).toBe(safeSharingBtn);
+
     const checkbox = screen.getByRole("checkbox", {
       name: /Включить вытесненные в SQLite/i,
     }) as HTMLInputElement;

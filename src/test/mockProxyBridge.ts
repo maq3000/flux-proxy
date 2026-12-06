@@ -398,14 +398,6 @@ export function createStatefulMockProxyBridge(
         return structuredClone(config);
       }
     ),
-    updateProxyFilterConfig: vi.fn(
-      async (
-        config: ProxyFilterBackendConfig
-      ): Promise<ProxyFilterBackendConfig> => {
-        state.filterCfg = structuredClone(config);
-        return structuredClone(config);
-      }
-    ),
     getTlsRuleHitCounts: vi.fn(
       async (): Promise<Record<string, number>> => ({})
     ),

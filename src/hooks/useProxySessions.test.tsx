@@ -38,12 +38,22 @@ const {
   };
 });
 
+vi.mock("../lib/monaco", () => ({
+  FLUX_MONACO_THEME: "fluxproxy-active",
+  getMonacoThemeName: () => "fluxproxy-active",
+  syncMonacoTheme: vi.fn(),
+}));
+
 vi.mock("../lib/tauriBridge", () => ({
   DEFAULT_BREAKPOINT_CONFIG: mockDefaultBp,
   isTauriRuntime: () => false,
   proxyBridge: mockProxyBridge,
 }));
 
+import {
+  applySettingsProfile,
+  createDefaultSettingsProfile,
+} from "../lib/settingsManager";
 import {
   reconcileBootstrapSessions,
   useProxySessions,
@@ -913,5 +923,60 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
       [3, 201],
       [4, 202],
     ]);
+  });
+
+  it("calls updateFilterBackendConfig only once on applySettingsProfile without duplicate debounced IPC sync", async () => {
+    const { result } = renderHook(() => useProxySessions());
+    await waitFor(() => {
+      expect(listeners.batches.size).toBe(1);
+    });
+
+    const spy = vi.spyOn(mockProxyBridge, "updateFilterBackendConfig");
+    spy.mockClear();
+
+    const profile = createDefaultSettingsProfile();
+    profile.filters.matrixEnabled = true;
+    profile.filters.noiseThresholds.hideImages = true;
+    profile.filters.hostFilters = {
+      enabled: true,
+      mode: "whitelist",
+      rawText: "api.example.test",
+      applyToTlsPassthrough: true,
+    };
+
+    vi.useFakeTimers();
+    try {
+      // Queue a pending 150ms debounced sync first; applySettingsProfile must cancel it.
+      act(() => {
+        result.current.setFilterQuery("stale-before-profile");
+      });
+
+      await act(async () => {
+        await applySettingsProfile(profile);
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0]?.[0]?.captureHostList?.rawText).toBe(
+        "api.example.test"
+      );
+
+      // Subsequent user edits must still sync normally after suppression completes.
+      act(() => {
+        result.current.setFilterQuery("after-profile-edit");
+      });
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(spy.mock.calls[1]?.[0]?.filterQuery).toBe("after-profile-edit");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

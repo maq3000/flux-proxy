@@ -32,6 +32,7 @@ import type {
 } from "../../types/settings";
 import { CertificateModal } from "../CertificateModal";
 import { CodeSnippetModal } from "../CodeSnippetModal";
+import { ResetSettingsConfirmDialog } from "../ResetSettingsConfirmDialog";
 import { SessionAnnotationModal } from "../SessionAnnotationModal";
 import { ShortcutsModal } from "../ShortcutsModal";
 import {
@@ -141,7 +142,7 @@ export interface AppModalsProps {
   onExportSettingsProfile: () => Promise<void>;
   onImportSettingsProfileDialog: () => Promise<void>;
   onImportFromRawJsonText: (jsonText: string, fileName?: string) => void;
-  onResetAllSettings: (skipConfirm?: boolean) => Promise<void>;
+  onResetAllSettings: () => Promise<void>;
 
   pendingImportState: {
     profile: FluxUserSettingsProfile;
@@ -194,6 +195,9 @@ export interface AppModalsProps {
 
   confirmSqlitePurgeOpen: boolean;
   onCloseConfirmSqlitePurge: () => void;
+
+  confirmResetSettingsOpen: boolean;
+  onCloseConfirmResetSettings: () => void;
 
   showToast: (msg: string) => void;
 }
@@ -403,7 +407,7 @@ const SettingsModalContainer: React.FC<AppModalsProps> = ({
         onImportFromRawJsonText={(jsonText, label) =>
           onImportFromRawJsonText(jsonText, label ?? "pasted-settings.json")
         }
-        onResetAllToDefaults={() => onResetAllSettings(true)}
+        onResetAllToDefaults={() => onResetAllSettings()}
         onNotify={showToast}
       />
     </React.Suspense>
@@ -658,6 +662,23 @@ const SqlitePurgeDialog: React.FC<{
   );
 };
 
+const ResetSettingsConfirmDialogContainer: React.FC<{
+  userPresetsCount: number;
+  onCancel: () => void;
+  onConfirm: () => Promise<void>;
+}> = ({ userPresetsCount, onCancel, onConfirm }) => {
+  const autoResponderRulesCount = useProxyStore((s) => s.rules.length);
+  return (
+    <ResetSettingsConfirmDialog
+      open={true}
+      userPresetsCount={userPresetsCount}
+      autoResponderRulesCount={autoResponderRulesCount}
+      onCancel={onCancel}
+      onConfirm={onConfirm}
+    />
+  );
+};
+
 export const AppModals: React.FC<AppModalsProps> = (props) => {
   const { resolvedTheme } = useTheme();
 
@@ -745,6 +766,17 @@ export const AppModals: React.FC<AppModalsProps> = (props) => {
           onSetClearDbOnExit={props.onSetClearDbOnExit}
           onClearSqliteDatabase={props.onClearSqliteDatabase}
           onClose={props.onCloseConfirmSqlitePurge}
+        />
+      )}
+
+      {props.confirmResetSettingsOpen && (
+        <ResetSettingsConfirmDialogContainer
+          userPresetsCount={props.customPresets.length}
+          onCancel={props.onCloseConfirmResetSettings}
+          onConfirm={async () => {
+            await props.onResetAllSettings();
+            props.onCloseConfirmResetSettings();
+          }}
         />
       )}
     </>

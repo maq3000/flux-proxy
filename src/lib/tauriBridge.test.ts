@@ -20,8 +20,10 @@ const {
   mockPreviewEngine,
 } = vi.hoisted(() => {
   const exportPreviewTextFile = vi.fn(() => 0);
+  const simulateLiveSessionFlow = vi.fn(async () => ({}));
   const previewEngine = {
     exportPreviewTextFile,
+    simulateLiveSessionFlow,
     getStatus: vi.fn(async () => ({
       running: true,
       bindAddr: "127.0.0.1",
@@ -94,6 +96,7 @@ const {
       ) => Promise<() => void>
     >(async () => () => {}),
     mockExportPreviewTextFile: exportPreviewTextFile,
+    mockSimulateLiveSessionFlow: simulateLiveSessionFlow,
     mockPreviewEngine: previewEngine,
   };
 });
@@ -188,7 +191,7 @@ describe("proxyBridge file export IPC [SEC-04]", () => {
     );
   });
 
-  it("never initializes previewEngine in Tauri runtime and consolidates updateProxyFilterConfig onto update_filter_backend_config", async () => {
+  it("never initializes previewEngine in Tauri runtime, removes updateProxyFilterConfig alias, and isolates triggerSimulatedTrafficHit to Web Preview", async () => {
     (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
     mockInvoke.mockResolvedValueOnce({
       running: true,
@@ -206,7 +209,9 @@ describe("proxyBridge file export IPC [SEC-04]", () => {
     });
 
     await proxyBridge.getStatus();
+    proxyBridge.triggerSimulatedTrafficHit();
     expect(mockGetPreviewEngine).not.toHaveBeenCalled();
+    expect("updateProxyFilterConfig" in proxyBridge).toBe(false);
 
     const filterCfg: ProxyFilterBackendConfig = {
       ...structuredClone(DEFAULT_BACKEND_FILTER_CONFIG),
@@ -214,11 +219,18 @@ describe("proxyBridge file export IPC [SEC-04]", () => {
     };
     mockInvoke.mockResolvedValueOnce(filterCfg);
 
-    await proxyBridge.updateProxyFilterConfig(filterCfg);
+    await proxyBridge.updateFilterBackendConfig(filterCfg);
     expect(mockInvoke).toHaveBeenLastCalledWith("update_filter_backend_config", {
       config: filterCfg,
     });
     expect(mockGetPreviewEngine).not.toHaveBeenCalled();
+
+    // Outside Tauri runtime, triggerSimulatedTrafficHit delegates to Web Preview simulator
+    delete (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    proxyBridge.triggerSimulatedTrafficHit();
+    await vi.waitFor(() => {
+      expect(mockPreviewEngine.simulateLiveSessionFlow).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
