@@ -1217,13 +1217,9 @@ pub async fn import_sessions_file(
         DialogAccessMode::Read,
     )?;
     let store = state.controller.context.store.clone();
-    let event_tx = state.controller.context.event_tx.clone();
     let summaries = tokio::task::spawn_blocking(move || {
         let details = import_sessions_from_path(&validated_path)?;
         let summaries = store.import_sessions(details);
-        for summary in &summaries {
-            let _ = event_tx.send(summary.clone());
-        }
         Ok::<_, ProxyError>(summaries)
     })
     .await
@@ -1348,14 +1344,10 @@ pub async fn import_sessions_bytes(
         )));
     }
     let store = state.controller.context.store.clone();
-    let event_tx = state.controller.context.event_tx.clone();
     let summaries = tokio::task::spawn_blocking(move || {
         let raw_bytes = decode_bounded_import_base64(&data_base64, MAX_IMPORT_FILE_BYTES)?;
         let details = import_sessions_from_bytes(&file_name, &raw_bytes)?;
         let summaries = store.import_sessions(details);
-        for summary in &summaries {
-            let _ = event_tx.send(summary.clone());
-        }
         Ok::<_, ProxyError>(summaries)
     })
     .await

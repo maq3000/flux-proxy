@@ -30,15 +30,38 @@ import type {
   SettingsModalSubTab,
   SettingsModalTab,
 } from "../../types/settings";
-import { CertificateModal } from "../CertificateModal";
-import { CodeSnippetModal } from "../CodeSnippetModal";
-import { ResetSettingsConfirmDialog } from "../ResetSettingsConfirmDialog";
-import { SessionAnnotationModal } from "../SessionAnnotationModal";
-import { ShortcutsModal } from "../ShortcutsModal";
-import {
-  TrafficStatisticsModal,
-  type TrafficStatisticsScope,
-} from "../TrafficStatisticsModal";
+import type { TrafficStatisticsScope } from "../TrafficStatisticsModal";
+
+const CertificateModal = React.lazy(() =>
+  import("../CertificateModal").then((m) => ({
+    default: m.CertificateModal,
+  }))
+);
+const CodeSnippetModal = React.lazy(() =>
+  import("../CodeSnippetModal").then((m) => ({
+    default: m.CodeSnippetModal,
+  }))
+);
+const ResetSettingsConfirmDialog = React.lazy(() =>
+  import("../ResetSettingsConfirmDialog").then((m) => ({
+    default: m.ResetSettingsConfirmDialog,
+  }))
+);
+const SessionAnnotationModal = React.lazy(() =>
+  import("../SessionAnnotationModal").then((m) => ({
+    default: m.SessionAnnotationModal,
+  }))
+);
+const ShortcutsModal = React.lazy(() =>
+  import("../ShortcutsModal").then((m) => ({
+    default: m.ShortcutsModal,
+  }))
+);
+const TrafficStatisticsModal = React.lazy(() =>
+  import("../TrafficStatisticsModal").then((m) => ({
+    default: m.TrafficStatisticsModal,
+  }))
+);
 
 const OpenApiExportModal = React.lazy(() =>
   import("../OpenApiExportModal").then((m) => ({
@@ -431,14 +454,16 @@ const SessionAnnotationModalContainer: React.FC<{
   }, [sessions, targetIds]);
 
   return (
-    <SessionAnnotationModal
-      open={true}
-      targetSessions={targetSessions}
-      onClose={onClose}
-      onSave={(ids, comment, markedColor) => {
-        void onSave(ids, comment, markedColor);
-      }}
-    />
+    <React.Suspense fallback={null}>
+      <SessionAnnotationModal
+        open={true}
+        targetSessions={targetSessions}
+        onClose={onClose}
+        onSave={(ids, comment, markedColor) => {
+          void onSave(ids, comment, markedColor);
+        }}
+      />
+    </React.Suspense>
   );
 };
 
@@ -505,18 +530,20 @@ const TrafficStatisticsModalContainer: React.FC<{
   }, [effectiveSelectedIds, sessionIndexById, sessions]);
 
   return (
-    <TrafficStatisticsModal
-      open={true}
-      onClose={onClose}
-      filteredSessions={filteredSessions}
-      selectedSessions={selectedSessions}
-      totalCapturedCount={sessions.length}
-      filterQuery={filterQuery}
-      initialScope={initialScope}
-      onSelectSession={onSelectSession}
-      onFilterByHost={onFilterByHost}
-      onNotify={onNotify}
-    />
+    <React.Suspense fallback={null}>
+      <TrafficStatisticsModal
+        open={true}
+        onClose={onClose}
+        filteredSessions={filteredSessions}
+        selectedSessions={selectedSessions}
+        totalCapturedCount={sessions.length}
+        filterQuery={filterQuery}
+        initialScope={initialScope}
+        onSelectSession={onSelectSession}
+        onFilterByHost={onFilterByHost}
+        onNotify={onNotify}
+      />
+    </React.Suspense>
   );
 };
 
@@ -669,13 +696,15 @@ const ResetSettingsConfirmDialogContainer: React.FC<{
 }> = ({ userPresetsCount, onCancel, onConfirm }) => {
   const autoResponderRulesCount = useProxyStore((s) => s.rules.length);
   return (
-    <ResetSettingsConfirmDialog
-      open={true}
-      userPresetsCount={userPresetsCount}
-      autoResponderRulesCount={autoResponderRulesCount}
-      onCancel={onCancel}
-      onConfirm={onConfirm}
-    />
+    <React.Suspense fallback={null}>
+      <ResetSettingsConfirmDialog
+        open={true}
+        userPresetsCount={userPresetsCount}
+        autoResponderRulesCount={autoResponderRulesCount}
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+      />
+    </React.Suspense>
   );
 };
 
@@ -684,10 +713,14 @@ export const AppModals: React.FC<AppModalsProps> = (props) => {
 
   return (
     <>
-      <ShortcutsModal
-        open={props.shortcutsModalOpen}
-        onClose={props.onCloseShortcutsModal}
-      />
+      {props.shortcutsModalOpen && (
+        <React.Suspense fallback={null}>
+          <ShortcutsModal
+            open={props.shortcutsModalOpen}
+            onClose={props.onCloseShortcutsModal}
+          />
+        </React.Suspense>
+      )}
 
       {props.settingsModalOpen && <SettingsModalContainer {...props} />}
 
@@ -709,11 +742,15 @@ export const AppModals: React.FC<AppModalsProps> = (props) => {
         />
       )}
 
-      <CertificateModal
-        open={props.certModalOpen}
-        onClose={props.onCloseCertModal}
-        onNotify={props.showToast}
-      />
+      {props.certModalOpen && (
+        <React.Suspense fallback={null}>
+          <CertificateModal
+            open={props.certModalOpen}
+            onClose={props.onCloseCertModal}
+            onNotify={props.showToast}
+          />
+        </React.Suspense>
+      )}
 
       {props.sanitizedExportModalOpen && (
         <SanitizedExportModalContainer
@@ -736,13 +773,17 @@ export const AppModals: React.FC<AppModalsProps> = (props) => {
         </React.Suspense>
       )}
 
-      <CodeSnippetModal
-        open={props.codeSnippetModalOpen}
-        request={props.codeSnippetRequest}
-        resolvedTheme={resolvedTheme}
-        onClose={props.onCloseCodeSnippetModal}
-        onNotify={props.showToast}
-      />
+      {props.codeSnippetModalOpen && (
+        <React.Suspense fallback={null}>
+          <CodeSnippetModal
+            open={props.codeSnippetModalOpen}
+            request={props.codeSnippetRequest}
+            resolvedTheme={resolvedTheme}
+            onClose={props.onCloseCodeSnippetModal}
+            onNotify={props.showToast}
+          />
+        </React.Suspense>
+      )}
 
       {props.trafficStatsModalOpen && (
         <TrafficStatisticsModalContainer

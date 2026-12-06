@@ -1932,4 +1932,64 @@ mod tests {
         assert_eq!(legacy_imported[0].websocket_frames[0].payload_preview, "legacy-ws");
         assert!(legacy_imported[0].websocket_frames[0].injected);
     }
+
+    #[test]
+    fn raw_http_response_formats_499_client_closed_request_reason() {
+        let mut detail = sample_sessions().into_iter().next().unwrap();
+        detail.summary.status = 499;
+        let raw_resp = String::from_utf8(build_raw_http_response_bytes(&detail)).unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/2.0 499 Client Closed Request\r\n")
+                || raw_resp.starts_with("HTTP/1.1 499 Client Closed Request\r\n"),
+            "unexpected status line in raw response: {raw_resp}"
+        );
+    }
+
+    #[test]
+    fn saz_roundtrip_preserves_websocket_injected_flag_and_parses_legacy_six_col() {
+        use super::saz::parse_saz_websocket_log;
+        use crate::models::WebSocketFrameRecord;
+
+        let mut detail = sample_sessions().remove(1);
+        detail.websocket_frames = vec![
+            WebSocketFrameRecord {
+                index: 1,
+                direction: "outbound".into(),
+                opcode: "text".into(),
+                payload_preview: "injected-msg".into(),
+                byte_length: 12,
+                timestamp: "2026-11-09T09:15:31.010Z".into(),
+                injected: true,
+            },
+            WebSocketFrameRecord {
+                index: 2,
+                direction: "inbound".into(),
+                opcode: "text".into(),
+                payload_preview: "normal-msg".into(),
+                byte_length: 10,
+                timestamp: "2026-11-09T09:15:31.020Z".into(),
+                injected: false,
+            },
+        ];
+
+        let mut cursor = Cursor::new(Vec::new());
+        let count = write_saz_to_writer(&mut cursor, &[detail]).expect("write SAZ");
+        assert_eq!(count, 1);
+
+        cursor.set_position(0);
+        let restored = read_saz_from_reader(cursor).expect("read SAZ");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].websocket_frames.len(), 2);
+        assert!(restored[0].websocket_frames[0].injected);
+        assert!(!restored[0].websocket_frames[1].injected);
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"legacy-ws");
+        let legacy_log = format!(
+            "Frame #1\toutbound\ttext\t9\t2026-11-09T09:15:31.010Z\t{b64}\r\n"
+        );
+        let parsed = parse_saz_websocket_log(&legacy_log);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].payload_preview, "legacy-ws");
+        assert!(!parsed[0].injected);
+    }
 }

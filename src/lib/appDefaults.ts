@@ -53,23 +53,23 @@ export const DEFAULT_CLEAR_DB_ON_EXIT = false;
 export const previewPickedFiles = new Map<string, File>();
 
 export const PREVIEW_SQLITE_ARCHIVE_STORAGE_KEY =
-  "fluxproxy.sqliteArchivePreview.v1";
+  "fluxproxy.preview.sqliteArchive.v1";
 export const PREVIEW_SQLITE_COUNT_STORAGE_KEY =
-  "fluxproxy-sqlite-preview-count";
+  "fluxproxy.preview.sqliteCount.v1";
 export const PREVIEW_CLEAR_DB_ON_EXIT_STORAGE_KEY =
-  "fluxproxy.clearDbOnExit.v1";
+  "fluxproxy.preview.clearDbOnExit.v1";
 export const PREVIEW_SANITIZATION_OPTIONS_STORAGE_KEY =
-  "fluxproxy.sanitizationOptions.v1";
+  "fluxproxy.preview.sanitizationOptions.v1";
 export const PREVIEW_CLIENT_CERTS_STORAGE_KEY =
-  "fluxproxy.previewClientCerts.v1";
+  "fluxproxy.preview.clientCerts.v1";
 export const PREVIEW_PYTHON_SCRIPT_STORAGE_KEY =
-  "fluxproxy.pythonScript.v1";
+  "fluxproxy.preview.pythonScript.v1";
 export const PREVIEW_HOST_REMAP_RULES_STORAGE_KEY =
-  "fluxproxy.previewHostRemapRules.v1";
+  "fluxproxy.preview.hostRemapRules.v1";
 export const PREVIEW_THROTTLE_CONFIG_STORAGE_KEY =
-  "fluxproxy.previewThrottleConfig.v1";
+  "fluxproxy.preview.throttleConfig.v1";
 export const PREVIEW_UPSTREAM_PROXY_CONFIG_STORAGE_KEY =
-  "fluxproxy.previewUpstreamProxyConfig.v1";
+  "fluxproxy.preview.upstreamProxyConfig.v1";
 export const PREVIEW_UPSTREAM_TIMEOUTS_STORAGE_KEY =
   "fluxproxy.preview.upstreamTimeouts.v1";
 

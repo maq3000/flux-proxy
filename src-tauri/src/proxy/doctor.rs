@@ -2408,14 +2408,14 @@ mod tests {
         edr_dn.push(rcgen::DnType::CommonName, "Zscaler Intermediate Root CA");
         edr_ca_params.distinguished_name = edr_dn;
         let edr_ca_key = rcgen::KeyPair::generate().unwrap();
-        let edr_ca_cert = edr_ca_params.self_signed(&edr_ca_key).unwrap();
+        let edr_ca_issuer = rcgen::Issuer::new(edr_ca_params, edr_ca_key);
 
         let mut edr_leaf_params =
             rcgen::CertificateParams::new(vec!["flux.proxy".to_string()]).unwrap();
         edr_leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let edr_leaf_key = rcgen::KeyPair::generate().unwrap();
         let edr_leaf_cert = edr_leaf_params
-            .signed_by(&edr_leaf_key, &edr_ca_cert, &edr_ca_key)
+            .signed_by(&edr_leaf_key, &edr_ca_issuer)
             .unwrap();
         let edr_leaf_der = edr_leaf_cert.der().to_vec();
         let edr_leaf_fp = format_der_sha256_colon(&edr_leaf_der);

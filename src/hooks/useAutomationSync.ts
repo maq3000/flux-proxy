@@ -1,9 +1,12 @@
 import { useCallback, useEffect } from "react";
 import { DEFAULT_PYTHON_SCRIPT_CODE } from "../lib/appDefaults";
 import {
+  readStorageItemWithFallback,
+} from "../lib/storageKeys";
+import {
   SETTINGS_APPLIED_EVENT,
   SETTINGS_STORAGE_KEYS,
-} from "../lib/settingsManager";
+} from "../lib/settings/schema";
 import { proxyBridge } from "../lib/tauriBridge";
 import { useProxyStore } from "../stores/proxyStore";
 import type {
@@ -99,7 +102,7 @@ export function useAutomationSync({
 
     const initAutoResponder = async () => {
       try {
-        const rawStored = window.localStorage.getItem(
+        const rawStored = readStorageItemWithFallback(
           SETTINGS_STORAGE_KEYS.autoResponder
         );
         if (rawStored) {
@@ -258,7 +261,7 @@ export function useAutomationSync({
       let initialEnabled = false;
       let initialPresetId: string | null = "hmac-header-injection";
       try {
-        const rawStored = window.localStorage.getItem(
+        const rawStored = readStorageItemWithFallback(
           SETTINGS_STORAGE_KEYS.pythonScript
         );
         if (rawStored) {

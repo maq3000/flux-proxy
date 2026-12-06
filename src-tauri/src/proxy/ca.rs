@@ -7,8 +7,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use moka::sync::Cache;
 use rcgen::{
-    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, SanType,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
@@ -485,8 +485,7 @@ mod win32_crypto {
 /// Manages the local Root Certificate Authority and caches dynamically minted
 /// per-host ECDSA P-256 TLS `ServerConfig` instances for low-latency MITM handshakes.
 pub struct CertificateAuthority {
-    ca_cert: Certificate,
-    ca_key: KeyPair,
+    ca_issuer: Issuer<'static, KeyPair>,
     ca_pem: String,
     ca_der: Vec<u8>,
     cert_pem_path: PathBuf,
@@ -514,7 +513,7 @@ impl CertificateAuthority {
 
         let has_key = key_pem_path.exists() || legacy_key_pem_path.exists();
 
-        let (ca_cert, ca_key, ca_pem, der_bytes, valid_until) =
+        let (ca_issuer, ca_pem, der_bytes, valid_until) =
             if has_key && (cert_pem_path.exists() || cert_cer_path.exists()) {
                 let key_pem = if key_pem_path.exists() {
                     enforce_private_key_permissions(&key_pem_path)?;
@@ -531,10 +530,9 @@ impl CertificateAuthority {
                 };
                 let ca_key = KeyPair::from_pem(&key_pem)?;
 
-                let (cert_pem, loaded_der, mut params) = if cert_pem_path.exists() {
+                let (cert_pem, loaded_der) = if cert_pem_path.exists() {
                     let pem_text = fs::read_to_string(&cert_pem_path)?;
                     let parsed_der = extract_der_from_pem(&pem_text)?;
-                    let parsed_params = CertificateParams::from_ca_cert_pem(&pem_text)?;
                     match fs::read(&cert_cer_path) {
                         Ok(existing_cer) if existing_cer == parsed_der => {}
                         _ => {
@@ -542,21 +540,24 @@ impl CertificateAuthority {
                             fs::write(&cert_cer_path, &parsed_der)?;
                         }
                     }
-                    (pem_text, parsed_der, parsed_params)
+                    (pem_text, parsed_der)
                 } else {
                     let existing_der = fs::read(&cert_cer_path)?;
-                    let cert_der_ref = CertificateDer::from(existing_der.as_slice());
-                    let parsed_params = CertificateParams::from_ca_cert_der(&cert_der_ref)?;
                     let pem_text = encode_der_to_pem(&existing_der);
                     fs::write(&cert_pem_path, &pem_text)?;
-                    (pem_text, existing_der, parsed_params)
+                    (pem_text, existing_der)
                 };
 
-                let valid_until = format_valid_until(params.not_after);
-                params.use_authority_key_identifier_extension = true;
-                // Construct signer handle only for leaf signing; `cert_pem` & `loaded_der` remain the source of truth
-                let ca_cert = params.self_signed(&ca_key)?;
-                (ca_cert, ca_key, cert_pem, loaded_der, valid_until)
+                let (_, x509_ca) = x509_parser::parse_x509_certificate(&loaded_der)
+                    .map_err(|e| ProxyError::Custom(format!("Invalid Root CA X.509 certificate: {e}")))?;
+                let not_after = OffsetDateTime::from_unix_timestamp(
+                    x509_ca.validity().not_after.timestamp(),
+                )
+                .map_err(|e| ProxyError::Custom(format!("Invalid Root CA notAfter timestamp: {e}")))?;
+                let valid_until = format_valid_until(not_after);
+                let ca_cert_der = CertificateDer::from(loaded_der.as_slice());
+                let ca_issuer = Issuer::from_ca_cert_der(&ca_cert_der, ca_key)?;
+                (ca_issuer, cert_pem, loaded_der, valid_until)
             } else {
                 let mut params = CertificateParams::default();
                 params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -589,7 +590,8 @@ impl CertificateAuthority {
                 let ca_key_pem = zeroize::Zeroizing::new(ca_key.serialize_pem());
                 write_private_key_securely(&key_pem_path, &ca_key_pem)?;
 
-                (ca_cert, ca_key, pem_text, der_bytes, valid_until)
+                let ca_issuer = Issuer::new(params, ca_key);
+                (ca_issuer, pem_text, der_bytes, valid_until)
             };
 
         let digest = hex::encode_upper(sha256_digest(&der_bytes));
@@ -603,8 +605,7 @@ impl CertificateAuthority {
         let leaf_cache = Cache::builder().max_capacity(2_048).build();
 
         Ok(Self {
-            ca_cert,
-            ca_key,
+            ca_issuer,
             ca_pem,
             ca_der: der_bytes,
             cert_pem_path,
@@ -830,7 +831,7 @@ impl CertificateAuthority {
         params.not_after = now + Duration::days(365);
 
         let leaf_key = KeyPair::generate()?;
-        let leaf_cert = params.signed_by(&leaf_key, &self.ca_cert, &self.ca_key)?;
+        let leaf_cert = params.signed_by(&leaf_key, &self.ca_issuer)?;
 
         let cert_der = CertificateDer::from(leaf_cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
@@ -1544,7 +1545,7 @@ mod tests {
         assert_eq!(ca2.info().sha256_fingerprint, fp1);
 
         // Overwrite with legacy plain PEM and verify transparent migration on reload
-        let plain_key_pem = ca1.ca_key.serialize_pem();
+        let plain_key_pem = ca1.ca_issuer.key().serialize_pem();
         fs::write(&key_path, plain_key_pem.as_bytes()).unwrap();
         assert!(fs::read_to_string(&key_path)
             .unwrap()

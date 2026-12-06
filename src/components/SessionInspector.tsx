@@ -58,7 +58,7 @@ const SAFE_RASTER_IMAGE_MIMES = new Set([
   "image/bmp",
   "image/x-icon",
 ]);
-import { hexToRgba, sanitizeMarkedColor } from "../lib/sessionDiff";
+import { hexToRgba, sanitizeMarkedColor } from "../lib/colorUtils";
 import { getMonacoThemeName } from "../lib/monaco";
 import {
   estimateBase64ByteLength,
@@ -74,7 +74,7 @@ import {
   hasMultipartOrFormPayload,
   hasProtobufOrGrpcContentType,
   isSseSession,
-} from "../lib/protocolInspectors";
+} from "../lib/protocolSignals";
 import { proxyBridge } from "../lib/tauriBridge";
 import { yieldToMainThread } from "../lib/yieldToMain";
 import { useProxyStore } from "../stores/proxyStore";
@@ -96,17 +96,48 @@ import type {
   SessionSummary,
   WebSocketFrameRecord,
 } from "../types/proxy";
-import { HexViewer } from "./HexViewer";
-import {
-  AuthInspectorPanel,
-  CachingInspectorPanel,
-  MultipartInspectorPanel,
-  ProtobufGrpcPanel,
-  SseInspectorPanel,
-  WebSocketFramesPanel,
-} from "./InspectorProtocolPanels";
-import { SessionStatisticsPanel } from "./SessionStatisticsPanel";
 import type { TextWizardTab } from "./TextWizardPanel";
+
+const HexViewer = React.lazy(() =>
+  import("./HexViewer").then((m) => ({
+    default: m.HexViewer,
+  }))
+);
+const AuthInspectorPanel = React.lazy(() =>
+  import("./InspectorProtocolPanels").then((m) => ({
+    default: m.AuthInspectorPanel,
+  }))
+);
+const CachingInspectorPanel = React.lazy(() =>
+  import("./InspectorProtocolPanels").then((m) => ({
+    default: m.CachingInspectorPanel,
+  }))
+);
+const MultipartInspectorPanel = React.lazy(() =>
+  import("./InspectorProtocolPanels").then((m) => ({
+    default: m.MultipartInspectorPanel,
+  }))
+);
+const ProtobufGrpcPanel = React.lazy(() =>
+  import("./InspectorProtocolPanels").then((m) => ({
+    default: m.ProtobufGrpcPanel,
+  }))
+);
+const SseInspectorPanel = React.lazy(() =>
+  import("./InspectorProtocolPanels").then((m) => ({
+    default: m.SseInspectorPanel,
+  }))
+);
+const WebSocketFramesPanel = React.lazy(() =>
+  import("./InspectorProtocolPanels").then((m) => ({
+    default: m.WebSocketFramesPanel,
+  }))
+);
+const SessionStatisticsPanel = React.lazy(() =>
+  import("./SessionStatisticsPanel").then((m) => ({
+    default: m.SessionStatisticsPanel,
+  }))
+);
 
 interface SessionInspectorProps {
   detail: SessionDetail | null;
@@ -1012,12 +1043,20 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
           </div>
         </div>
         <div className="min-h-0 flex-1 overflow-hidden">
-          <SessionStatisticsPanel
-            detail={null}
-            selectedSessions={selectedSessions}
-            onSelectSession={onSelectSession}
-            onNotify={onNotify}
-          />
+          <React.Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                Загрузка статистики...
+              </div>
+            }
+          >
+            <SessionStatisticsPanel
+              detail={null}
+              selectedSessions={selectedSessions}
+              onSelectSession={onSelectSession}
+              onNotify={onNotify}
+            />
+          </React.Suspense>
         </div>
       </div>
     );
@@ -1613,12 +1652,20 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
 
       {inspectorMode === "statistics" ? (
         <div className="min-h-0 flex-1 overflow-hidden">
-          <SessionStatisticsPanel
-            detail={effectiveDetail}
-            selectedSessions={selectedSessions}
-            onSelectSession={onSelectSession}
-            onNotify={onNotify}
-          />
+          <React.Suspense
+            fallback={
+              <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                Загрузка статистики...
+              </div>
+            }
+          >
+            <SessionStatisticsPanel
+              detail={effectiveDetail}
+              selectedSessions={selectedSessions}
+              onSelectSession={onSelectSession}
+              onNotify={onNotify}
+            />
+          </React.Suspense>
         </div>
       ) : (
       <PanelGroup
@@ -1759,10 +1806,18 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
               />
             )}
             {reqTab === "auth" && (
-              <AuthInspectorPanel
-                detail={effectiveDetail}
-                onOpenTextWizard={onOpenTextWizard}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                    Загрузка Auth...
+                  </div>
+                }
+              >
+                <AuthInspectorPanel
+                  detail={effectiveDetail}
+                  onOpenTextWizard={onOpenTextWizard}
+                />
+              </React.Suspense>
             )}
             {reqTab === "multipart" &&
               (isReqOffloaded ? (
@@ -1773,11 +1828,19 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   onLoad={() => void handleLoadRequestBody()}
                 />
               ) : (
-                <MultipartInspectorPanel
-                  headers={effectiveDetail.requestHeaders}
-                  bodyBase64={effectiveDetail.requestBodyBase64}
-                  bodyText={effectiveDetail.requestBodyText}
-                />
+                <React.Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                      Загрузка Multipart...
+                    </div>
+                  }
+                >
+                  <MultipartInspectorPanel
+                    headers={effectiveDetail.requestHeaders}
+                    bodyBase64={effectiveDetail.requestBodyBase64}
+                    bodyText={effectiveDetail.requestBodyText}
+                  />
+                </React.Suspense>
               ))}
             {reqTab === "protobuf" &&
               (isReqOffloaded ? (
@@ -1788,11 +1851,19 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   onLoad={() => void handleLoadRequestBody()}
                 />
               ) : (
-                <ProtobufGrpcPanel
-                  headers={effectiveDetail.requestHeaders}
-                  bodyBase64={effectiveDetail.requestBodyBase64}
-                  monacoTheme={monacoTheme}
-                />
+                <React.Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                      Загрузка Protobuf...
+                    </div>
+                  }
+                >
+                  <ProtobufGrpcPanel
+                    headers={effectiveDetail.requestHeaders}
+                    bodyBase64={effectiveDetail.requestBodyBase64}
+                    monacoTheme={monacoTheme}
+                  />
+                </React.Suspense>
               ))}
             {reqTab === "raw" &&
               (isReqOffloaded ? (
@@ -1927,16 +1998,24 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   onLoad={() => void handleLoadRequestBody()}
                 />
               ) : (
-                <HexViewer
-                  base64Data={effectiveDetail.requestBodyBase64}
-                  onOpenTextWizard={onOpenTextWizard}
-                  onSaveBodyAs={
-                    onSaveBodyFile
-                      ? () => onSaveBodyFile(summary.id, false)
-                      : undefined
+                <React.Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                      Загрузка HexViewer...
+                    </div>
                   }
-                  onNotify={onNotify}
-                />
+                >
+                  <HexViewer
+                    base64Data={effectiveDetail.requestBodyBase64}
+                    onOpenTextWizard={onOpenTextWizard}
+                    onSaveBodyAs={
+                      onSaveBodyFile
+                        ? () => onSaveBodyFile(summary.id, false)
+                        : undefined
+                    }
+                    onNotify={onNotify}
+                  />
+                </React.Suspense>
               ))}
           </div>
           </div>
@@ -2106,31 +2185,63 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
               />
             )}
             {respTab === "caching" && (
-              <CachingInspectorPanel detail={effectiveDetail} />
+              <React.Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                    Загрузка Caching...
+                  </div>
+                }
+              >
+                <CachingInspectorPanel detail={effectiveDetail} />
+              </React.Suspense>
             )}
             {respTab === "auth" && (
-              <AuthInspectorPanel
-                detail={effectiveDetail}
-                onOpenTextWizard={onOpenTextWizard}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                    Загрузка Auth...
+                  </div>
+                }
+              >
+                <AuthInspectorPanel
+                  detail={effectiveDetail}
+                  onOpenTextWizard={onOpenTextWizard}
+                />
+              </React.Suspense>
             )}
             {respTab === "sse" && (
-              <SseInspectorPanel
-                detail={effectiveDetail}
-                monacoTheme={monacoTheme}
-                onOpenTextWizard={onOpenTextWizard}
-                onNotify={onNotify}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                    Загрузка SSE...
+                  </div>
+                }
+              >
+                <SseInspectorPanel
+                  detail={effectiveDetail}
+                  monacoTheme={monacoTheme}
+                  onOpenTextWizard={onOpenTextWizard}
+                  onNotify={onNotify}
+                />
+              </React.Suspense>
             )}
             {respTab === "ws" && (
-              <WebSocketFramesPanel
-                frames={mergedWsFrames}
-                sessionId={effectiveDetail.summary.id}
-                isWsOpen={Boolean(effectiveDetail.summary.wsOpen)}
-                onFrameInjected={handleFrameInjected}
-                onOpenTextWizard={onOpenTextWizard}
-                onNotify={onNotify}
-              />
+              <React.Suspense
+                fallback={
+                  <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                    Загрузка WebSocket...
+                  </div>
+                }
+              >
+                <WebSocketFramesPanel
+                  frames={mergedWsFrames}
+                  sessionId={effectiveDetail.summary.id}
+                  isWsOpen={Boolean(effectiveDetail.summary.wsOpen)}
+                  onFrameInjected={handleFrameInjected}
+                  onOpenTextWizard={onOpenTextWizard}
+                  onNotify={onNotify}
+                />
+              </React.Suspense>
             )}
             {respTab === "protobuf" &&
               (isRespOffloaded ? (
@@ -2142,11 +2253,19 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   onLoad={() => void handleLoadResponseBody()}
                 />
               ) : (
-                <ProtobufGrpcPanel
-                  headers={effectiveDetail.responseHeaders}
-                  bodyBase64={effectiveDetail.responseBodyBase64}
-                  monacoTheme={monacoTheme}
-                />
+                <React.Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                      Загрузка Protobuf...
+                    </div>
+                  }
+                >
+                  <ProtobufGrpcPanel
+                    headers={effectiveDetail.responseHeaders}
+                    bodyBase64={effectiveDetail.responseBodyBase64}
+                    monacoTheme={monacoTheme}
+                  />
+                </React.Suspense>
               ))}
             {respTab === "raw" &&
               (isRespOffloaded ? (
@@ -2336,16 +2455,24 @@ export const SessionInspector: React.FC<SessionInspectorProps> = ({
                   onLoad={() => void handleLoadResponseBody()}
                 />
               ) : (
-                <HexViewer
-                  base64Data={effectiveDetail.responseBodyBase64}
-                  onOpenTextWizard={onOpenTextWizard}
-                  onSaveBodyAs={
-                    onSaveBodyFile
-                      ? () => onSaveBodyFile(summary.id, true)
-                      : undefined
+                <React.Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center p-4 text-xs text-muted">
+                      Загрузка HexViewer...
+                    </div>
                   }
-                  onNotify={onNotify}
-                />
+                >
+                  <HexViewer
+                    base64Data={effectiveDetail.responseBodyBase64}
+                    onOpenTextWizard={onOpenTextWizard}
+                    onSaveBodyAs={
+                      onSaveBodyFile
+                        ? () => onSaveBodyFile(summary.id, true)
+                        : undefined
+                    }
+                    onNotify={onNotify}
+                  />
+                </React.Suspense>
               ))}
               </>
             )}

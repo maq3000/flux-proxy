@@ -36,8 +36,13 @@ import { SessionInspector } from "../SessionInspector";
 import type { TextWizardTab } from "../TextWizardPanel";
 import { TrafficGrid } from "../TrafficGrid";
 import type { TrafficStatisticsScope } from "../TrafficStatisticsModal";
-import { WaterfallTimeline } from "../WaterfallTimeline";
 import { SectionHeader } from "../ui/SectionHeader";
+
+const WaterfallTimeline = React.lazy(() =>
+  import("../WaterfallTimeline").then((m) => ({
+    default: m.WaterfallTimeline,
+  }))
+);
 
 const SessionDiffView = React.lazy(() =>
   import("../SessionDiffView").then((m) => ({
@@ -448,27 +453,37 @@ export const TrafficWorkspace: React.FC<TrafficWorkspaceProps> = ({
 
   const renderTrafficGrid = () =>
     trafficViewMode === "waterfall" ? (
-      <WaterfallTimeline
-        sessions={filteredSessions}
-        totalSessionsCount={sessions.length}
-        selectedId={selectedId}
-        selectedIds={selectedIds}
-        onSelectSession={(id) => {
-          setSelectedId(id);
-          const paused = pausedBreakpoints.find((p) => p.sessionId === id);
-          if (paused) {
-            onOpenBreakpointsAt("intercept", paused.breakpointId);
-          }
-        }}
-        onToggleSelectSession={toggleSessionSelection}
-        onFocusInspector={onFocusInspector}
-        onOpenTrafficStatistics={() => onOpenTrafficStatisticsModal("filtered")}
-        onSwitchToGrid={() => onSetTrafficViewMode("grid")}
-        onRowContextMenu={handleWaterfallRowContextMenu}
-        onEmptyAreaContextMenu={handleWaterfallEmptyContextMenu}
-        followTail={followTail}
-        onDisableFollowTail={() => setFollowTail(false)}
-      />
+      <React.Suspense
+        fallback={
+          <div className="flex flex-1 items-center justify-center text-xs text-muted">
+            Loading Waterfall...
+          </div>
+        }
+      >
+        <WaterfallTimeline
+          sessions={filteredSessions}
+          totalSessionsCount={sessions.length}
+          selectedId={selectedId}
+          selectedIds={selectedIds}
+          onSelectSession={(id) => {
+            setSelectedId(id);
+            const paused = pausedBreakpoints.find((p) => p.sessionId === id);
+            if (paused) {
+              onOpenBreakpointsAt("intercept", paused.breakpointId);
+            }
+          }}
+          onToggleSelectSession={toggleSessionSelection}
+          onSelectSessionRange={selectSessionRange}
+          onSelectAllSessions={selectSessions}
+          onFocusInspector={onFocusInspector}
+          onOpenTrafficStatistics={() => onOpenTrafficStatisticsModal("filtered")}
+          onSwitchToGrid={() => onSetTrafficViewMode("grid")}
+          onRowContextMenu={handleWaterfallRowContextMenu}
+          onEmptyAreaContextMenu={handleWaterfallEmptyContextMenu}
+          followTail={followTail}
+          onDisableFollowTail={() => setFollowTail(false)}
+        />
+      </React.Suspense>
     ) : (
       <TrafficGrid
         gridRef={trafficGridRef}

@@ -30,6 +30,12 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, "/");
+          if (
+            id.includes("preload-helper") ||
+            normalized.includes("/vite/modulepreload-polyfill")
+          ) {
+            return "react-vendor";
+          }
           if (!normalized.includes("/node_modules/")) return undefined;
 
           if (
@@ -50,6 +56,13 @@ export default defineConfig({
             normalized.includes("/node_modules/lucide-react/")
           ) {
             return "tauri-ui";
+          }
+          if (
+            normalized.includes("/node_modules/@tanstack/") ||
+            normalized.includes("/node_modules/react-resizable-panels/") ||
+            normalized.includes("/node_modules/zustand/")
+          ) {
+            return "ui-vendor";
           }
           return undefined;
         },

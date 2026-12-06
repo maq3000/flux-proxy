@@ -22,6 +22,7 @@ export {
   buildSettingsImportPreview,
   collectCurrentSettingsProfile,
   exportCurrentSettingsProfile,
-  registerLiveSettingsSnapshotGetter,
   resetAllSettingsToDefault,
 } from "./settings/applyProfile";
+
+export { registerLiveSettingsSnapshotGetter } from "./settings/liveSnapshot";

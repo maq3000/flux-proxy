@@ -450,28 +450,31 @@ export function useSessionOperations({
   const mergeImportedSummaries = useCallback(
     (imported: SessionSummary[]) => {
       if (imported.length === 0) return;
-      setSessions((prev) => {
-        const indexById = new Map<number, number>();
-        const next = prev.slice();
-        for (let i = 0; i < next.length; i++) {
-          indexById.set(next[i].id, i);
+      const prev = useProxyStore.getState().sessions;
+      const indexById = new Map<number, number>();
+      const next = prev.slice();
+      for (let i = 0; i < next.length; i++) {
+        indexById.set(next[i].id, i);
+      }
+      for (const item of imported) {
+        const idx = indexById.get(item.id);
+        if (idx !== undefined) {
+          next[idx] = item;
+        } else {
+          indexById.set(item.id, next.length);
+          next.push(item);
         }
-        for (const item of imported) {
-          const idx = indexById.get(item.id);
-          if (idx !== undefined) {
-            next[idx] = item;
-          } else {
-            indexById.set(item.id, next.length);
-            next.push(item);
-          }
-        }
-        const limit = sessionRetentionLimitRef.current;
-        if (limit && next.length > limit) {
-          next.splice(0, next.length - limit);
-        }
-        return next;
-      });
-      setSelectedId(imported[0].id);
+      }
+      const limit = sessionRetentionLimitRef.current;
+      if (limit && next.length > limit) {
+        next.splice(0, next.length - limit);
+      }
+      const survivingIds = new Set(next.map((item) => item.id));
+      const firstSurviving = imported.find((item) => survivingIds.has(item.id));
+      setSessions(next);
+      if (firstSurviving) {
+        setSelectedId(firstSurviving.id);
+      }
     },
     [sessionRetentionLimitRef, setSelectedId, setSessions]
   );

@@ -201,8 +201,14 @@ export function buildHeadersBlock(
   const { summary, requestHeaders, responseHeaders } = detail;
   const httpVer = summary.protocol.includes("2") ? "HTTP/2" : "HTTP/1.1";
   if (kind === "request") {
-    const lines = requestHeaders.map((h) => `${h.name}: ${h.value}`).join("\n");
-    return `${summary.method} ${summary.path || "/"} ${httpVer}\nHost: ${summary.host}${lines ? `\n${lines}` : ""}`;
+    const hasHostHeader = requestHeaders.some(
+      (h) => h.name.trim().toLowerCase() === "host"
+    );
+    const headerLines = requestHeaders.map((h) => `${h.name}: ${h.value}`);
+    const allLines = hasHostHeader
+      ? headerLines
+      : [`Host: ${summary.host}`, ...headerLines];
+    return [`${summary.method} ${summary.path || "/"} ${httpVer}`, ...allLines].join("\n");
   }
   const statusText = statusReasonPhrase(summary.status);
   const lines = responseHeaders.map((h) => `${h.name}: ${h.value}`).join("\n");
@@ -246,13 +252,16 @@ export function buildCurlCommand(detail: SessionDetail): string {
   const { summary, requestHeaders, requestBodyText } = detail;
   const methodUpper = stripControlChars(summary.method).trim().toUpperCase() || "GET";
   const safeUrl = stripControlChars(summary.url);
-  const parts: string[] = [
-    "curl",
-    "-i",
-    "-X",
-    escapePosixSingleQuotes(methodUpper),
-    escapePosixSingleQuotes(safeUrl),
-  ];
+  const parts: string[] =
+    methodUpper === "HEAD"
+      ? ["curl", "-I", escapePosixSingleQuotes(safeUrl)]
+      : [
+          "curl",
+          "-i",
+          "-X",
+          escapePosixSingleQuotes(methodUpper),
+          escapePosixSingleQuotes(safeUrl),
+        ];
 
   for (const h of requestHeaders) {
     const cleanName = stripControlChars(h.name).trim();
@@ -327,6 +336,7 @@ export function statusReasonPhrase(status: number): string {
     404: "Not Found",
     422: "Unprocessable Entity",
     429: "Too Many Requests",
+    499: "Client Closed Request",
     500: "Internal Server Error",
     502: "Bad Gateway",
     503: "Service Unavailable",

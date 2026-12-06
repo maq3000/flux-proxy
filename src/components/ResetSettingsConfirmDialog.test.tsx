@@ -167,7 +167,7 @@ describe("ResetSettingsConfirmDialog & Command Palette reset flow (ADR-12)", () 
     }
   });
 
-  it("triggers onRequestResetAllSettings from CommandPaletteContainer without calling window.confirm", () => {
+  it("triggers onRequestResetAllSettings from CommandPaletteContainer without calling window.confirm", async () => {
     const confirmSpy = vi
       .spyOn(window, "confirm")
       .mockImplementation(() => true);
@@ -263,7 +263,7 @@ describe("ResetSettingsConfirmDialog & Command Palette reset flow (ADR-12)", () 
       />
     );
 
-      const resetBtn = screen.getByText(/Reset All Settings to Defaults/i);
+      const resetBtn = await screen.findByText(/Reset All Settings to Defaults/i);
       fireEvent.click(resetBtn);
 
       expect(onRequestResetAllSettings).toHaveBeenCalledTimes(1);

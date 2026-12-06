@@ -2684,7 +2684,7 @@ mod tests {
     #[tokio::test]
     async fn sec02_cross_origin_redirect_strips_sensitive_headers_drains_3xx_and_isolates_mtls() {
         use http_body_util::BodyExt;
-        use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose};
         use rustls::pki_types::PrivatePkcs8KeyDer;
         use std::sync::Mutex;
 
@@ -2848,6 +2848,7 @@ mod tests {
         let ca_key = KeyPair::generate().unwrap();
         let ca_cert = ca_params.self_signed(&ca_key).unwrap();
         let ca_der = CertificateDer::from(ca_cert.der().to_vec());
+        let ca_issuer = Issuer::new(ca_params, ca_key);
 
         let mut test_roots = rustls::RootCertStore::empty();
         test_roots.add(ca_der.clone()).unwrap();
@@ -2856,18 +2857,18 @@ mod tests {
         let srv_a_key = KeyPair::generate().unwrap();
         let srv_a_cert = CertificateParams::new(vec!["origin-a.mtls.invalid".into()])
             .unwrap()
-            .signed_by(&srv_a_key, &ca_cert, &ca_key)
+            .signed_by(&srv_a_key, &ca_issuer)
             .unwrap();
         let srv_b_key = KeyPair::generate().unwrap();
         let srv_b_cert = CertificateParams::new(vec!["origin-b.nomtls.invalid".into()])
             .unwrap()
-            .signed_by(&srv_b_key, &ca_cert, &ca_key)
+            .signed_by(&srv_b_key, &ca_issuer)
             .unwrap();
 
         let client_key = KeyPair::generate().unwrap();
         let client_cert = CertificateParams::new(vec!["client.mtls.invalid".into()])
             .unwrap()
-            .signed_by(&client_key, &ca_cert, &ca_key)
+            .signed_by(&client_key, &ca_issuer)
             .unwrap();
         let client_cert_der = CertificateDer::from(client_cert.der().to_vec());
         let client_key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client_key.serialize_der()));

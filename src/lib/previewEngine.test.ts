@@ -338,4 +338,36 @@ describe("BrowserPreviewEngine", () => {
     unsubBp();
     unsubBatch();
   });
+
+  it("emits subscribeRemoved on eviction, deleteMany, and clear while capping evicted archive at 5000", () => {
+    const engine = new BrowserPreviewEngine();
+    engine.clear();
+
+    const removedBatches: number[][] = [];
+    const unsubRemoved = engine.subscribeRemoved((ids) =>
+      removedBatches.push(ids)
+    );
+
+    const details = Array.from({ length: 5005 }, (_, i) =>
+      makeWsSessionDetail(1000 + i, false)
+    );
+    engine.importPreviewText(JSON.stringify(details));
+    engine.setSessionRetentionLimit(2);
+
+    expect(engine.getSummaries()).toHaveLength(2);
+    expect(engine.getMemoryStorageStats().archivedSessions).toBe(5000);
+    expect(removedBatches.length).toBeGreaterThanOrEqual(1);
+    expect(removedBatches[0]).toHaveLength(5003);
+
+    removedBatches.length = 0;
+    const remainingIds = engine.getSummaries().map((s) => s.id);
+    expect(engine.deleteMany([remainingIds[0]])).toBe(1);
+    expect(removedBatches).toEqual([[remainingIds[0]]]);
+
+    removedBatches.length = 0;
+    engine.clear();
+    expect(removedBatches).toEqual([[remainingIds[1]]]);
+
+    unsubRemoved();
+  });
 });

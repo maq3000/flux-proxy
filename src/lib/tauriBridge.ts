@@ -385,10 +385,7 @@ export const proxyBridge = {
         for (const oldRule of existing) {
           await invoke("delete_rule", { id: oldRule.id });
         }
-        const effective = enabled
-          ? cloned
-          : cloned.map((r) => ({ ...r, enabled: false }));
-        for (const r of effective) {
+        for (const r of cloned) {
           await invoke("upsert_rule", { rule: r });
         }
         return cloned;

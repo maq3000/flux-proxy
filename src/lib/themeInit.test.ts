@@ -21,14 +21,21 @@ beforeAll(async () => {
 
 function runThemeInit(
   colorScheme: string | null,
-  presetValue: string | null
+  presetValue: string | null,
+  useCanonical = true
 ): string | null {
   window.localStorage.clear();
   if (colorScheme !== null) {
-    window.localStorage.setItem("fluxproxy-color-scheme", colorScheme);
+    window.localStorage.setItem(
+      useCanonical ? "fluxproxy.theme.colorScheme.v1" : "fluxproxy-color-scheme",
+      colorScheme
+    );
   }
   if (presetValue !== null) {
-    window.localStorage.setItem("fluxproxy.themePreset.v1", presetValue);
+    window.localStorage.setItem(
+      useCanonical ? "fluxproxy.theme.preset.v1" : "fluxproxy.themePreset.v1",
+      presetValue
+    );
   }
   document.head.innerHTML = '<meta name="color-scheme" content="dark" />';
   // Execute the pre-paint script in the current jsdom window
@@ -41,11 +48,26 @@ function runThemeInit(
 }
 
 describe("public/theme-init.js pre-paint scheme synchronization", () => {
-  it("uses fiddler-classic light scheme from fluxproxy.themePreset.v1 even when system/dark preference is stored", () => {
-    expect(runThemeInit("system", "fiddler-classic")).toBe("light");
-    expect(runThemeInit("dark", JSON.stringify("fiddler-classic"))).toBe(
+  it("uses fiddler-classic light scheme from canonical and legacy themePreset keys even when system/dark preference is stored", () => {
+    expect(runThemeInit("system", "fiddler-classic", true)).toBe("light");
+    expect(runThemeInit("dark", JSON.stringify("fiddler-classic"), false)).toBe(
       "light"
     );
+  });
+
+  it("prefers canonical theme keys over legacy fallback keys when both are present", () => {
+    window.localStorage.clear();
+    window.localStorage.setItem("fluxproxy-color-scheme", "light");
+    window.localStorage.setItem("fluxproxy.themePreset.v1", "fiddler-classic");
+    window.localStorage.setItem("fluxproxy.theme.colorScheme.v1", "dark");
+    window.localStorage.setItem("fluxproxy.theme.preset.v1", "default-dark");
+    document.head.innerHTML = '<meta name="color-scheme" content="light" />';
+    new Function(scriptSource)();
+    expect(
+      document
+        .querySelector('meta[name="color-scheme"]')
+        ?.getAttribute("content")
+    ).toBe("dark");
   });
 
   it("forces dark scheme for non-default dark presets (dracula, tokyo-night, nord, github-dark, monokai-pro)", () => {

@@ -5,6 +5,10 @@ import {
   DEFAULT_HOST_LIST_FILTER_CONFIG,
   normalizeNoiseThresholds,
 } from "../lib/filterEngine";
+import {
+  readStorageJsonWithFallback,
+  STORAGE_KEYS,
+} from "../lib/storageKeys";
 import type {
   FilterConditionRule,
   FilterPreset,
@@ -17,10 +21,10 @@ import type {
 } from "../types/proxy";
 import type { FluxUserSettingsProfile } from "../types/settings";
 
-export const LS_CUSTOM_PRESETS_KEY = "fluxproxy.customFilterPresets.v1";
-export const LS_ACTIVE_FILTER_STATE_KEY = "fluxproxy.activeFilterState.v1";
-export const LS_BACKEND_FILTER_CFG_KEY = "fluxproxy.backendFilterConfig.v1";
-export const LS_DROP_NON_MATCHING_KEY = "fluxproxy.dropNonMatching.v1";
+export const LS_CUSTOM_PRESETS_KEY = STORAGE_KEYS.filtersCustomPresets;
+export const LS_ACTIVE_FILTER_STATE_KEY = STORAGE_KEYS.filtersActiveState;
+export const LS_BACKEND_FILTER_CFG_KEY = STORAGE_KEYS.filtersBackendConfig;
+export const LS_DROP_NON_MATCHING_KEY = STORAGE_KEYS.filtersDropNonMatching;
 
 export interface PersistedFilterState {
   matrixEnabled: boolean;
@@ -31,14 +35,7 @@ export interface PersistedFilterState {
 }
 
 export function loadFilterJson<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  return readStorageJsonWithFallback(key, fallback);
 }
 
 export function buildHostListSyncPayload(

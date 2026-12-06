@@ -1,6 +1,10 @@
 try {
-  const saved = localStorage.getItem("fluxproxy-color-scheme");
-  let preset = localStorage.getItem("fluxproxy.themePreset.v1");
+  const saved =
+    localStorage.getItem("fluxproxy.theme.colorScheme.v1") ??
+    localStorage.getItem("fluxproxy-color-scheme");
+  let preset =
+    localStorage.getItem("fluxproxy.theme.preset.v1") ??
+    localStorage.getItem("fluxproxy.themePreset.v1");
   if (preset) {
     try {
       const parsed = JSON.parse(preset);

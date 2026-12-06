@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { DiffEditor, type MonacoDiffEditor } from "@monaco-editor/react";
+import type { MonacoDiffEditor } from "@monaco-editor/react";
 import {
   ArrowDownAz,
   ArrowLeft,
@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Columns2,
   Copy,
+  Database,
   FilterX,
   GitCompareArrows,
   Maximize2,
@@ -41,10 +42,16 @@ import type {
   SessionDetail,
   SessionSummary,
 } from "../types/proxy";
-import { HexViewer } from "./HexViewer";
+import { SafeMonacoDiffEditor } from "./SafeMonacoDiffEditor";
 import { MonacoSizeGuardNotice } from "./MonacoSizeGuardNotice";
 import { SectionHeader } from "./ui/SectionHeader";
 import { VirtualizedSessionSelector } from "./VirtualizedSessionSelector";
+
+const HexViewer = React.lazy(() =>
+  import("./HexViewer").then((m) => ({
+    default: m.HexViewer,
+  }))
+);
 
 export interface SessionDiffViewState {
   activeTab: DiffTabId;
@@ -135,6 +142,65 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
   const [diffHunkCount, setDiffHunkCount] = useState<number>(0);
   const [copiedSide, setCopiedSide] = useState<"left" | "right" | null>(null);
   const [hexFallbackSide, setHexFallbackSide] = useState<"left" | "right" | null>(null);
+  const [hydratedBodies, setHydratedBodies] = useState<
+    Record<
+      string,
+      {
+        bodyText: string | null;
+        bodyBase64: string;
+        bodySize: number;
+      }
+    >
+  >({});
+  const [loadingOffloaded, setLoadingOffloaded] = useState(false);
+
+  const effectiveLeftDetail = useMemo<SessionDetail | null>(() => {
+    if (!leftDetail) return null;
+    const reqLoaded = hydratedBodies[`${leftDetail.summary.id}:req`];
+    const respLoaded = hydratedBodies[`${leftDetail.summary.id}:resp`];
+    if (!reqLoaded && !respLoaded) return leftDetail;
+    return {
+      ...leftDetail,
+      ...(reqLoaded
+        ? {
+            requestBodyText: reqLoaded.bodyText,
+            requestBodyBase64: reqLoaded.bodyBase64,
+            requestBodyOffloaded: false,
+          }
+        : {}),
+      ...(respLoaded
+        ? {
+            responseBodyText: respLoaded.bodyText,
+            responseBodyBase64: respLoaded.bodyBase64,
+            bodyOffloaded: false,
+          }
+        : {}),
+    };
+  }, [hydratedBodies, leftDetail]);
+
+  const effectiveRightDetail = useMemo<SessionDetail | null>(() => {
+    if (!rightDetail) return null;
+    const reqLoaded = hydratedBodies[`${rightDetail.summary.id}:req`];
+    const respLoaded = hydratedBodies[`${rightDetail.summary.id}:resp`];
+    if (!reqLoaded && !respLoaded) return rightDetail;
+    return {
+      ...rightDetail,
+      ...(reqLoaded
+        ? {
+            requestBodyText: reqLoaded.bodyText,
+            requestBodyBase64: reqLoaded.bodyBase64,
+            requestBodyOffloaded: false,
+          }
+        : {}),
+      ...(respLoaded
+        ? {
+            responseBodyText: respLoaded.bodyText,
+            responseBodyBase64: respLoaded.bodyBase64,
+            bodyOffloaded: false,
+          }
+        : {}),
+    };
+  }, [hydratedBodies, rightDetail]);
 
   const activeTab = viewState?.activeTab ?? localActiveTab;
   const sortKeysAndHeaders =
@@ -192,11 +258,83 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
   );
 
   const bundle = useMemo(() => {
-    if (!leftDetail || !rightDetail) return null;
-    return buildSessionDiffBundle(leftDetail, rightDetail, normOpts);
-  }, [leftDetail, rightDetail, normOpts]);
+    if (!effectiveLeftDetail || !effectiveRightDetail) return null;
+    return buildSessionDiffBundle(effectiveLeftDetail, effectiveRightDetail, normOpts);
+  }, [effectiveLeftDetail, effectiveRightDetail, normOpts]);
 
   const activeSection = bundle ? bundle[activeTab] : null;
+
+  const handleLoadOffloadedBodies = async () => {
+    if (
+      loadingOffloaded ||
+      !leftDetail ||
+      !rightDetail ||
+      !activeSection?.offloadedSides
+    ) {
+      return;
+    }
+    const sides = activeSection.offloadedSides;
+    const tasks: Array<{ id: number; isResponse: boolean; cacheKey: string }> =
+      [];
+    if (sides.leftRequest) {
+      tasks.push({
+        id: leftDetail.summary.id,
+        isResponse: false,
+        cacheKey: `${leftDetail.summary.id}:req`,
+      });
+    }
+    if (sides.rightRequest) {
+      tasks.push({
+        id: rightDetail.summary.id,
+        isResponse: false,
+        cacheKey: `${rightDetail.summary.id}:req`,
+      });
+    }
+    if (sides.leftResponse) {
+      tasks.push({
+        id: leftDetail.summary.id,
+        isResponse: true,
+        cacheKey: `${leftDetail.summary.id}:resp`,
+      });
+    }
+    if (sides.rightResponse) {
+      tasks.push({
+        id: rightDetail.summary.id,
+        isResponse: true,
+        cacheKey: `${rightDetail.summary.id}:resp`,
+      });
+    }
+    if (tasks.length === 0) return;
+
+    setLoadingOffloaded(true);
+    try {
+      const results = await Promise.all(
+        tasks.map(async (task) => ({
+          cacheKey: task.cacheKey,
+          loaded: await proxyBridge.loadSessionBody(task.id, task.isResponse),
+        }))
+      );
+      setHydratedBodies((prev) => {
+        const next = { ...prev };
+        for (const item of results) {
+          if (item.loaded) {
+            next[item.cacheKey] = {
+              bodyText: item.loaded.bodyText ?? null,
+              bodyBase64: item.loaded.bodyBase64,
+              bodySize: item.loaded.bodySize,
+            };
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      onNotify?.(
+        `Ошибка догрузки тела для Diff: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setLoadingOffloaded(false);
+    }
+  };
 
   useEffect(() => {
     const editor = diffEditorRef.current;
@@ -442,7 +580,11 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
                 <span>{t.label}</span>
                 {hasDiff ? (
                   <span
-                    title="Обнаружены различия"
+                    title={
+                      bundle[t.id].offloadedSides
+                        ? "Требуется догрузка выгруженного тела"
+                        : "Обнаружены различия"
+                    }
                     className="h-1.5 w-1.5 rounded-full bg-amber-400"
                   />
                 ) : (
@@ -575,6 +717,30 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
         </div>
       </div>
 
+      {/* Offloaded SQLite Notice Banner when body is not hydrated */}
+      {activeSection.offloadedSides && (
+        <div
+          data-testid="diff-offloaded-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-200"
+        >
+          <div className="flex items-center gap-2">
+            <Database className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+            <span>
+              Часть тела выгружена в SQLite — сравнение неполное (не считается
+              идентичным) до догрузки содержимого.
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={loadingOffloaded}
+            onClick={() => void handleLoadOffloadedBodies()}
+            className="inline-flex h-6 items-center rounded border border-amber-400/50 bg-surface px-2 text-[11px] font-medium text-fg transition-colors hover:bg-hover disabled:opacity-50"
+          >
+            {loadingOffloaded ? "Догрузка…" : "Догрузить тела"}
+          </button>
+        </div>
+      )}
+
       {/* Monaco DiffEditor Surface */}
       <div className="flex-1 overflow-hidden bg-canvas">
         {(() => {
@@ -588,7 +754,10 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
           const largerSide: "left" | "right" =
             origBytes >= modBytes ? "left" : "right";
           const handleSaveLargerSide = async () => {
-            const target = largerSide === "left" ? leftDetail : rightDetail;
+            const target =
+              largerSide === "left"
+                ? (effectiveLeftDetail ?? leftDetail)
+                : (effectiveRightDetail ?? rightDetail);
             const isResp = !hexIsReq;
             try {
               const path = await proxyBridge.pickSaveFileDialog({
@@ -613,7 +782,10 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
           };
 
           if (exceedsLimit && hexFallbackSide) {
-            const target = hexFallbackSide === "left" ? leftDetail : rightDetail;
+            const target =
+              hexFallbackSide === "left"
+                ? (effectiveLeftDetail ?? leftDetail)
+                : (effectiveRightDetail ?? rightDetail);
             const hexB64 = hexIsReq
               ? target.requestBodyBase64
               : target.responseBodyBase64;
@@ -645,11 +817,19 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
                   </div>
                 </div>
                 <div className="min-h-0 flex-1 overflow-hidden">
-                  <HexViewer
-                    base64Data={hexB64}
-                    onSaveBodyAs={() => void handleSaveLargerSide()}
-                    onNotify={onNotify}
-                  />
+                  <React.Suspense
+                    fallback={
+                      <div className="flex h-full items-center justify-center text-xs text-muted">
+                        Загрузка HexViewer…
+                      </div>
+                    }
+                  >
+                    <HexViewer
+                      base64Data={hexB64}
+                      onSaveBodyAs={() => void handleSaveLargerSide()}
+                      onNotify={onNotify}
+                    />
+                  </React.Suspense>
                 </div>
               </div>
             );
@@ -667,7 +847,7 @@ export const SessionDiffView: React.FC<SessionDiffViewProps> = ({
           }
 
           return (
-            <DiffEditor
+            <SafeMonacoDiffEditor
               height="100%"
               theme={monacoTheme}
               language={activeSection.language}

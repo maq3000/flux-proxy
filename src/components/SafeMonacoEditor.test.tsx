@@ -20,17 +20,20 @@ const {
   monacoUnmountSpy,
   mockExecuteComposedRequest,
   mockLoadSessionBody,
+  mockLoadMonacoRuntime,
 } = vi.hoisted(() => ({
   monacoMountSpy: vi.fn<(path: string) => void>(),
   monacoUnmountSpy: vi.fn<(path: string) => void>(),
   mockExecuteComposedRequest: vi.fn(),
   mockLoadSessionBody: vi.fn(),
+  mockLoadMonacoRuntime: vi.fn(async () => undefined),
 }));
 
 vi.mock("../lib/monaco", () => ({
   FLUX_MONACO_THEME: "fluxproxy-active",
   getMonacoThemeName: () => "fluxproxy-active",
   syncMonacoTheme: vi.fn(),
+  loadMonacoRuntime: mockLoadMonacoRuntime,
 }));
 
 vi.mock("@monaco-editor/react", () => ({
@@ -112,7 +115,35 @@ describe("<SafeMonacoEditor> & Consumer Isolation ([CONC-07])", () => {
     window.localStorage.clear();
   });
 
-  it("passes stable model path below 2 MiB and switches to MonacoSizeGuardNotice when value or declaredSizeBytes exceeds MAX_MONACO_RENDER_BYTES", () => {
+  it("skips loadMonacoRuntime when initially oversized and loads runtime lazily on first normal mount", async () => {
+    const { rerender } = render(
+      <SafeMonacoEditor
+        path="inmemory://fluxproxy/test/lazy-check.json"
+        language="json"
+        value=""
+        declaredSizeBytes={MAX_MONACO_RENDER_BYTES + 1}
+        payloadLabel="большой JSON"
+      />
+    );
+
+    expect(screen.queryByTestId("monaco-editor-mock")).toBeNull();
+    expect(screen.getByTestId("monaco-size-guard-notice")).toBeTruthy();
+    expect(mockLoadMonacoRuntime).not.toHaveBeenCalled();
+
+    rerender(
+      <SafeMonacoEditor
+        path="inmemory://fluxproxy/test/lazy-check.json"
+        language="json"
+        value='{"lazy":true}'
+      />
+    );
+
+    const editorEl = await screen.findByTestId("monaco-editor-mock");
+    expect(editorEl.textContent).toBe('{"lazy":true}');
+    expect(mockLoadMonacoRuntime).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes stable model path below 2 MiB and switches to MonacoSizeGuardNotice when value or declaredSizeBytes exceeds MAX_MONACO_RENDER_BYTES", async () => {
     const onOpenHexViewer = vi.fn();
     const onSaveToDisk = vi.fn();
 
@@ -127,7 +158,7 @@ describe("<SafeMonacoEditor> & Consumer Isolation ([CONC-07])", () => {
       />
     );
 
-    const editorEl = screen.getByTestId("monaco-editor-mock");
+    const editorEl = await screen.findByTestId("monaco-editor-mock");
     expect(editorEl.getAttribute("data-path")).toBe(
       "inmemory://fluxproxy/test/unit.json"
     );
@@ -309,6 +340,50 @@ describe("<SafeMonacoEditor> & Consumer Isolation ([CONC-07])", () => {
       MONACO_MODEL_PATHS.composerRequestBody
     );
     expect(screen.getByTestId("monaco-size-guard-notice")).toBeTruthy();
+  });
+
+  it("AutoResponderPanel syncs selectedRuleId once rules hydrate from empty array", () => {
+    const rule1: AutoResponderRule = {
+      id: "rule-hydrated-1",
+      enabled: true,
+      name: "Hydrated Mock Rule",
+      matchTarget: "urlContains",
+      pattern: "/api/hydrated",
+      methodFilter: "ANY",
+      headerName: null,
+      action: "mockResponse",
+      statusCode: 200,
+      latencyMs: 0,
+      responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+      responseBody: '{"hydrated":true}',
+    };
+
+    const { rerender } = render(
+      <ContextMenuProvider>
+        <AutoResponderPanel
+          rules={[]}
+          resolvedTheme="dark"
+          onUpsertRule={vi.fn(async () => {})}
+          onDeleteRule={vi.fn(async () => {})}
+        />
+      </ContextMenuProvider>
+    );
+
+    expect(screen.queryByTestId("monaco-editor-mock")).toBeNull();
+
+    rerender(
+      <ContextMenuProvider>
+        <AutoResponderPanel
+          rules={[rule1]}
+          resolvedTheme="dark"
+          onUpsertRule={vi.fn(async () => {})}
+          onDeleteRule={vi.fn(async () => {})}
+        />
+      </ContextMenuProvider>
+    );
+
+    const editorEl = screen.getByTestId("monaco-editor-mock");
+    expect(editorEl.textContent).toBe('{"hydrated":true}');
   });
 
   it("AutoResponderPanel uses stable MONACO_MODEL_PATHS.autoResponderBody without unmounting Monaco across rule switches", () => {

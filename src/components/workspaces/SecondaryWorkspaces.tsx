@@ -14,10 +14,19 @@ import type {
   ComposedRequest,
   PythonScriptPreset,
 } from "../../types/proxy";
-import { AutoResponderPanel } from "../AutoResponderPanel";
 import type { BreakpointsPanelMode } from "../BreakpointsPanel";
-import { ComposerPanel } from "../ComposerPanel";
 import type { TextWizardTab } from "../TextWizardPanel";
+
+const AutoResponderPanel = React.lazy(() =>
+  import("../AutoResponderPanel").then((m) => ({
+    default: m.AutoResponderPanel,
+  }))
+);
+const ComposerPanel = React.lazy(() =>
+  import("../ComposerPanel").then((m) => ({
+    default: m.ComposerPanel,
+  }))
+);
 
 const BreakpointsPanel = React.lazy(() =>
   import("../BreakpointsPanel").then((m) => ({
@@ -93,17 +102,25 @@ const ComposerTabContainer: React.FC<{
       hidden={!isActive}
       className={isActive ? "h-full w-full overflow-hidden" : "hidden"}
     >
-      <ComposerPanel
-        draftRequest={composerDraft}
-        resolvedTheme={resolvedTheme}
-        defaultComposerTimeoutSec={composerTimeoutSec}
-        onLoadSessionIntoComposer={(id) => void onLoadSessionIntoComposer(id)}
-        onSessionCreated={(detail) => onSelectSessionId(detail.summary.id)}
-        onBackToTraffic={onBackToTraffic}
-        onInspectSessionInTraffic={onInspectSessionFromComposer}
-        onGenerateCode={onGenerateCode}
-        onNotify={onNotify}
-      />
+      <React.Suspense
+        fallback={
+          <div className="flex h-full items-center justify-center text-xs text-muted">
+            Loading Composer...
+          </div>
+        }
+      >
+        <ComposerPanel
+          draftRequest={composerDraft}
+          resolvedTheme={resolvedTheme}
+          defaultComposerTimeoutSec={composerTimeoutSec}
+          onLoadSessionIntoComposer={(id) => void onLoadSessionIntoComposer(id)}
+          onSessionCreated={(detail) => onSelectSessionId(detail.summary.id)}
+          onBackToTraffic={onBackToTraffic}
+          onInspectSessionInTraffic={onInspectSessionFromComposer}
+          onGenerateCode={onGenerateCode}
+          onNotify={onNotify}
+        />
+      </React.Suspense>
     </div>
   );
 };
@@ -123,25 +140,33 @@ const AutoResponderTabContainer: React.FC<{
       hidden={!isActive}
       className={isActive ? "h-full w-full overflow-hidden" : "hidden"}
     >
-      <AutoResponderPanel
-        enabled={autoResponderEnabled}
-        onToggleEnabled={onSetAutoResponderEnabled}
-        rules={rules}
-        resolvedTheme={resolvedTheme}
-        onUpsertRule={async (rule) => {
-          const next = await proxyBridge.upsertRule(rule);
-          setRules(next);
-          persistAutoResponderStorage(autoResponderEnabled, next);
-          onNotify(`Saved rule "${rule.name}"`);
-        }}
-        onDeleteRule={async (id) => {
-          const next = await proxyBridge.deleteRule(id);
-          setRules(next);
-          persistAutoResponderStorage(autoResponderEnabled, next);
-          onNotify("Deleted AutoResponder rule");
-        }}
-        onNotify={onNotify}
-      />
+      <React.Suspense
+        fallback={
+          <div className="flex h-full items-center justify-center text-xs text-muted">
+            Loading AutoResponder...
+          </div>
+        }
+      >
+        <AutoResponderPanel
+          enabled={autoResponderEnabled}
+          onToggleEnabled={onSetAutoResponderEnabled}
+          rules={rules}
+          resolvedTheme={resolvedTheme}
+          onUpsertRule={async (rule) => {
+            const next = await proxyBridge.upsertRule(rule);
+            setRules(next);
+            persistAutoResponderStorage(autoResponderEnabled, next);
+            onNotify(`Saved rule "${rule.name}"`);
+          }}
+          onDeleteRule={async (id) => {
+            const next = await proxyBridge.deleteRule(id);
+            setRules(next);
+            persistAutoResponderStorage(autoResponderEnabled, next);
+            onNotify("Deleted AutoResponder rule");
+          }}
+          onNotify={onNotify}
+        />
+      </React.Suspense>
     </div>
   );
 };

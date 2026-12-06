@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import Editor from "@monaco-editor/react";
 import {
   ArrowLeft,
   Ban,
@@ -21,7 +20,6 @@ import {
 import { statusReasonPhrase, tryFormatJson } from "../lib/formatters";
 import { getMonacoThemeName } from "../lib/monaco";
 import {
-  exceedsMonacoRenderLimit,
   MAX_MONACO_RENDER_BYTES,
   MONACO_MODEL_PATHS,
 } from "../lib/monacoLimits";
@@ -35,7 +33,7 @@ import type {
   HeaderPair,
   PausedBreakpointItem,
 } from "../types/proxy";
-import { MonacoSizeGuardNotice } from "./MonacoSizeGuardNotice";
+import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
 export type BreakpointsPanelMode = "intercept" | "rules";
@@ -747,15 +745,12 @@ export const BreakpointsPanel: React.FC<BreakpointsPanelProps> = ({
                         Повторить загрузку
                       </button>
                     </div>
-                  ) : exceedsMonacoRenderLimit(draftBody, activeLoadedBodySize) ? (
-                    <MonacoSizeGuardNotice
-                      payloadLabel="тело breakpoint"
-                      sizeBytes={activeLoadedBodySize || draftBody.length}
-                    />
                   ) : (
-                    <Editor
+                    <SafeMonacoEditor
                       height="100%"
                       path={MONACO_MODEL_PATHS.breakpointBody}
+                      declaredSizeBytes={activeLoadedBodySize}
+                      payloadLabel="тело breakpoint"
                       language={detectedLanguage}
                       theme={monacoTheme}
                       value={draftBody}

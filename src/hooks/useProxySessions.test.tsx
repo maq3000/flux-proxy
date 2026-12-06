@@ -9,7 +9,9 @@ import type {
 } from "../types/proxy";
 import { DEFAULT_BACKEND_FILTER_CONFIG } from "../lib/filterEngine";
 import {
+  LS_BIND_MODE_KEY,
   LS_FOLLOW_TAIL_KEY,
+  LS_PROXY_PORT_KEY,
   LS_RETENTION_LIMIT_KEY,
   useProxyStore,
 } from "../stores/proxyStore";
@@ -151,7 +153,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     const { result } = renderHook(() => useProxySessions());
     await waitFor(() => {
       expect(listeners.batches.size).toBe(1);
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
 
     // Invalid ports are rejected with toast without touching proxyBridge
@@ -168,7 +170,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
       await result.current.setProxyPort(8888);
     });
     expect(mockProxyBridge.stopProxy).not.toHaveBeenCalled();
-    expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
 
     // Running port change stops & restarts proxy on new port
     await act(async () => {
@@ -177,7 +179,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     expect(mockProxyBridge.stopProxy).toHaveBeenCalledTimes(1);
     expect(mockProxyBridge.startProxy).toHaveBeenCalledWith(undefined, 9090);
     expect(result.current.status.port).toBe(9090);
-    expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("9090");
+    expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("9090");
 
     // Stopped proxy uses setPreviewPort without start/stop
     await act(async () => {
@@ -198,7 +200,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     const { result } = renderHook(() => useProxySessions());
     await waitFor(() => {
       expect(listeners.batches.size).toBe(1);
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
 
     mockProxyBridge.startProxy.mockImplementation(
@@ -217,7 +219,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     expect(result.current.status.running).toBe(true);
     expect(result.current.status.port).toBe(8888);
     expect(result.current.toastMessage).toContain("восстановлен на :8888");
-    expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
 
     // Double failure: both 9092 and rollback 8888 fail
     mockProxyBridge.startProxy.mockRejectedValue(new Error("fatal bind error"));
@@ -245,12 +247,12 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     await waitFor(() => {
       expect(listeners.batches.size).toBe(1);
       expect(result.current.toastMessage).toContain("оставлен 8888");
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
 
     expect(result.current.status.port).toBe(8888);
     expect(result.current.toastMessage).toContain("оставлен 8888");
-    expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+    expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
   });
 
   it("handles React 18 StrictMode double-mount and async subscription unmount races without leaked listeners", async () => {
@@ -267,7 +269,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
       expect(listeners.breakpoints.size).toBe(1);
       expect(listeners.status.size).toBe(1);
       expect(listeners.stats.size).toBe(1);
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
 
     // Emitting a session batch should append exactly once (no duplicate StrictMode listeners)
@@ -387,7 +389,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     const { result } = renderHook(() => useProxySessions());
     await waitFor(() => {
       expect(listeners.batches.size).toBe(1);
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
 
     // Empty selection
@@ -452,7 +454,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     const { result } = renderHook(() => useProxySessions());
     await waitFor(() => {
       expect(listeners.batches.size).toBe(1);
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
     expect(result.current.sessions).toHaveLength(0);
 
@@ -482,7 +484,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     const { result } = renderHook(() => useProxySessions());
     await waitFor(() => {
       expect(listeners.batches.size).toBe(1);
-      expect(window.localStorage.getItem("fluxproxy.proxyPort.v1")).toBe("8888");
+      expect(window.localStorage.getItem(LS_PROXY_PORT_KEY)).toBe("8888");
     });
     await waitFor(() => expect(result.current.selectedId).toBe(1));
     await waitFor(() =>
@@ -572,7 +574,7 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     );
     expect(result.current.status.bindMode).toBe("loopback");
     expect(result.current.status.bindAddr).toBe("127.0.0.1");
-    expect(JSON.parse(window.localStorage.getItem("fluxproxy.bindMode.v1") ?? "null")).toBe(
+    expect(JSON.parse(window.localStorage.getItem(LS_BIND_MODE_KEY) ?? "null")).toBe(
       "loopback"
     );
     expect(result.current.toastMessage).toContain("127.0.0.1");
@@ -978,5 +980,28 @@ describe("useProxySessions — Port lifecycle, StrictMode & Replay", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("merges imported sessions once without selecting an evicted imported[0].id", async () => {
+    window.localStorage.setItem("fluxproxy.proxy.retentionLimit.v1", "2");
+    mockState.sessions = [makeSessionSummary(1)];
+    const imported = [10, 11, 12, 13].map((id) => makeSessionSummary(id));
+    mockProxyBridge.importSessionsFile.mockResolvedValueOnce(imported);
+
+    const { result } = renderHook(() => useProxySessions());
+
+    await waitFor(() => {
+      expect(result.current.sessions.map((s) => s.id)).toEqual([1]);
+    });
+
+    await act(async () => {
+      await result.current.importArchiveFromPath("C:\\Exports\\batch.har");
+    });
+
+    expect(result.current.sessions.map((s) => s.id)).toEqual([12, 13]);
+    expect(result.current.selectedId).toBe(12);
+    expect(
+      result.current.sessions.some((s) => s.id === result.current.selectedId)
+    ).toBe(true);
   });
 });

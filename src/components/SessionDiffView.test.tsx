@@ -309,4 +309,58 @@ describe("Stage 52 [PERF-01] & [SEC-07] SessionDiffView / SessionDiffWorkspace",
     expect(badgeA.style.boxShadow).toBe("0 0 0 2px #ef4444");
     expect(badgeB.style.boxShadow).toBe("");
   });
+
+  it("displays unloaded offloaded body banner and hydrates via loadSessionBody on click", async () => {
+    mockBridgeEnv.bridge.loadSessionBody.mockImplementation(
+      async (id: number, isResponse: boolean) => ({
+        id,
+        isResponse,
+        bodyBase64: "",
+        bodyText: JSON.stringify({ loaded: id }),
+        bodySize: 13,
+      })
+    );
+
+    const leftOffloaded: SessionDetail = {
+      ...makeDetail(201),
+      responseBodyText: null,
+      responseBodyBase64: "",
+      bodyOffloaded: true,
+    };
+    const rightOffloaded: SessionDetail = {
+      ...makeDetail(202),
+      responseBodyText: null,
+      responseBodyBase64: "",
+      bodyOffloaded: true,
+    };
+
+    render(
+      <SessionDiffView
+        leftDetail={leftOffloaded}
+        rightDetail={rightOffloaded}
+        resolvedTheme="dark"
+        onSwapPair={vi.fn()}
+      />
+    );
+
+    const banner = await screen.findByTestId("diff-offloaded-banner");
+    expect(banner.textContent).toContain("выгружена в SQLite");
+
+    fireEvent.click(screen.getByRole("button", { name: "Догрузить тела" }));
+
+    await waitFor(() => {
+      expect(mockBridgeEnv.bridge.loadSessionBody).toHaveBeenCalledWith(
+        201,
+        true
+      );
+      expect(mockBridgeEnv.bridge.loadSessionBody).toHaveBeenCalledWith(
+        202,
+        true
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("diff-offloaded-banner")).toBeNull();
+    });
+  });
 });

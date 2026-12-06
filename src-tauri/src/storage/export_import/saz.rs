@@ -620,9 +620,10 @@ pub(super) fn build_saz_websocket_log(frames: &[WebSocketFrameRecord]) -> String
     let mut out = String::new();
     for f in frames {
         let payload_b64 = base64::engine::general_purpose::STANDARD.encode(f.payload_preview.as_bytes());
+        let injected_flag = if f.injected { "1" } else { "0" };
         out.push_str(&format!(
-            "Frame #{}\t{}\t{}\t{}\t{}\t{}\r\n",
-            f.index, f.direction, f.opcode, f.byte_length, f.timestamp, payload_b64
+            "Frame #{}\t{}\t{}\t{}\t{}\t{}\t{}\r\n",
+            f.index, f.direction, f.opcode, f.byte_length, f.timestamp, payload_b64, injected_flag
         ));
     }
     out
@@ -633,14 +634,18 @@ pub(super) fn parse_saz_websocket_log(raw: &str) -> Vec<WebSocketFrameRecord> {
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Frame #") {
-            let parts: Vec<&str> = rest.splitn(6, '\t').collect();
-            if parts.len() == 6 {
+            let parts: Vec<&str> = rest.split('\t').collect();
+            if parts.len() >= 6 {
                 let index = parts[0].parse::<usize>().unwrap_or(idx + 1);
                 let payload_preview = base64::engine::general_purpose::STANDARD
                     .decode(parts[5].trim())
                     .ok()
                     .and_then(|b| String::from_utf8(b).ok())
                     .unwrap_or_else(|| parts[5].to_string());
+                let injected = parts
+                    .get(6)
+                    .map(|flag| matches!(flag.trim(), "1" | "true"))
+                    .unwrap_or(false);
                 frames.push(WebSocketFrameRecord {
                     index,
                     direction: parts[1].to_string(),
@@ -648,7 +653,7 @@ pub(super) fn parse_saz_websocket_log(raw: &str) -> Vec<WebSocketFrameRecord> {
                     byte_length: parts[3].parse::<usize>().unwrap_or(payload_preview.len()),
                     timestamp: parts[4].to_string(),
                     payload_preview,
-                    injected: false,
+                    injected,
                 });
             }
         }

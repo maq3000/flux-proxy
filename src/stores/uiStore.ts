@@ -2,6 +2,21 @@ import { create } from "zustand";
 import type { PanelGroupStorage } from "react-resizable-panels";
 import { syncMonacoTheme } from "../lib/monaco";
 import {
+  CANONICAL_PANEL_STORAGE_PREFIX,
+  isMatchingStorageKey,
+  LEGACY_PANEL_AUTOSAVE_IDS,
+  LEGACY_PANEL_STORAGE_PREFIX,
+  normalizePanelAutoSaveId,
+  PANEL_AUTOSAVE_IDS,
+  readStorageItemWithFallback,
+  readStorageJsonWithFallback,
+  removeCanonicalAndLegacyStorage,
+  RESIZABLE_PANEL_PREFIX,
+  STORAGE_KEYS,
+  writeCanonicalStorageItem,
+  writeCanonicalStorageJson,
+} from "../lib/storageKeys";
+import {
   ALL_MANAGED_CSS_VARIABLES,
   ALL_THEME_TOKEN_KEYS,
   STATUS_FG_TO_BG_MAP,
@@ -36,25 +51,20 @@ export type {
   ThemeTokenKey,
 };
 
-export const THEME_PREFERENCE_STORAGE_KEY = "fluxproxy-color-scheme";
-export const THEME_PRESET_STORAGE_KEY = "fluxproxy.themePreset.v1";
+export const THEME_PREFERENCE_STORAGE_KEY = STORAGE_KEYS.themeColorScheme;
+export const THEME_PRESET_STORAGE_KEY = STORAGE_KEYS.themePreset;
 export const CUSTOM_COLOR_OVERRIDES_STORAGE_KEY =
-  "fluxproxy.customColorOverrides.v1";
+  STORAGE_KEYS.themeCustomColors;
 
-export const FLUX_PANEL_AUTOSAVE_IDS = {
-  bottomInner: "flux-layout-bottom-inner-v1",
-  right: "flux-layout-right-v1",
-  inspectorSplit: "flux-inspector-split-v1",
-  composerSplit: "flux-composer-split-v1",
-} as const;
+export const FLUX_PANEL_AUTOSAVE_IDS = PANEL_AUTOSAVE_IDS;
 
-export const FLUX_PANEL_STORAGE_PREFIX = "react-resizable-panels:flux-";
+export const FLUX_PANEL_STORAGE_PREFIX = CANONICAL_PANEL_STORAGE_PREFIX;
 export const FLUX_PANEL_LAYOUT_RESET_EVENT = "fluxproxy:panel-layout-reset";
 
-export const LS_LAYOUT_KEY = "fluxproxy.uiLayout.v1";
-export const LS_TOOLBAR_GROUPS_KEY = "fluxproxy.toolbarGroups.v1";
-export const LS_VISIBLE_COLUMNS_KEY = "fluxproxy.visibleColumns.v1";
-export const LS_COLUMN_WIDTHS_KEY = "fluxproxy.columnWidths.v1";
+export const LS_LAYOUT_KEY = STORAGE_KEYS.uiLayout;
+export const LS_TOOLBAR_GROUPS_KEY = STORAGE_KEYS.uiToolbarGroups;
+export const LS_VISIBLE_COLUMNS_KEY = STORAGE_KEYS.uiVisibleColumns;
+export const LS_COLUMN_WIDTHS_KEY = STORAGE_KEYS.uiColumnWidths;
 
 /**
  * Prevents a collapsed `[100, 0]` inspector layout saved during drag-to-collapse
@@ -129,7 +139,24 @@ export const SAFE_PANEL_STORAGE: PanelGroupStorage = {
   getItem(name: string): string | null {
     if (typeof window === "undefined") return null;
     try {
-      const raw = window.localStorage.getItem(name);
+      let raw = window.localStorage.getItem(name);
+      if (raw === null) {
+        const autoSaveId = name.startsWith(RESIZABLE_PANEL_PREFIX)
+          ? name.slice(RESIZABLE_PANEL_PREFIX.length)
+          : name;
+        const legacyIds = LEGACY_PANEL_AUTOSAVE_IDS[autoSaveId];
+        if (legacyIds) {
+          for (const legacyId of legacyIds) {
+            const legacyRaw = window.localStorage.getItem(
+              `${RESIZABLE_PANEL_PREFIX}${legacyId}`
+            );
+            if (legacyRaw !== null) {
+              raw = legacyRaw;
+              break;
+            }
+          }
+        }
+      }
       if (raw === null) return null;
       return sanitizeInspectorPanelStorageJson(name, raw);
     } catch {
@@ -163,14 +190,27 @@ export function clearPersistedPanelLayouts(): void {
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const k = window.localStorage.key(i);
-      if (k && k.startsWith(FLUX_PANEL_STORAGE_PREFIX)) {
+      if (
+        k &&
+        (k.startsWith(CANONICAL_PANEL_STORAGE_PREFIX) ||
+          k.startsWith(LEGACY_PANEL_STORAGE_PREFIX))
+      ) {
         keysToRemove.push(k);
       }
     }
     for (const autoSaveId of Object.values(FLUX_PANEL_AUTOSAVE_IDS)) {
-      const fullKey = `react-resizable-panels:${autoSaveId}`;
+      const fullKey = `${RESIZABLE_PANEL_PREFIX}${autoSaveId}`;
       if (!keysToRemove.includes(fullKey)) {
         keysToRemove.push(fullKey);
+      }
+      const legacyIds = LEGACY_PANEL_AUTOSAVE_IDS[autoSaveId];
+      if (legacyIds) {
+        for (const legacyId of legacyIds) {
+          const legacyFullKey = `${RESIZABLE_PANEL_PREFIX}${legacyId}`;
+          if (!keysToRemove.includes(legacyFullKey)) {
+            keysToRemove.push(legacyFullKey);
+          }
+        }
       }
     }
     for (const key of keysToRemove) {
@@ -187,11 +227,25 @@ export function readPersistedPanelLayouts(): Record<string, string> {
   try {
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const key = window.localStorage.key(i);
-      if (!key || !key.startsWith(FLUX_PANEL_STORAGE_PREFIX)) continue;
+      if (!key || !key.startsWith(CANONICAL_PANEL_STORAGE_PREFIX)) continue;
       const val = window.localStorage.getItem(key);
       if (typeof val === "string") {
-        const autoSaveId = key.slice("react-resizable-panels:".length);
+        const autoSaveId = key.slice(RESIZABLE_PANEL_PREFIX.length);
         result[autoSaveId] = val;
+      }
+    }
+    for (const [canonicalId, legacyIds] of Object.entries(
+      LEGACY_PANEL_AUTOSAVE_IDS
+    )) {
+      if (canonicalId in result) continue;
+      for (const legacyId of legacyIds) {
+        const val = window.localStorage.getItem(
+          `${RESIZABLE_PANEL_PREFIX}${legacyId}`
+        );
+        if (typeof val === "string") {
+          result[canonicalId] = val;
+          break;
+        }
       }
     }
   } catch {
@@ -208,10 +262,9 @@ export function writePersistedPanelLayouts(
   try {
     for (const [rawKey, rawVal] of Object.entries(layouts)) {
       if (typeof rawVal !== "string") continue;
-      const fullKey = rawKey.startsWith("react-resizable-panels:")
-        ? rawKey
-        : `react-resizable-panels:${rawKey}`;
-      if (!fullKey.startsWith(FLUX_PANEL_STORAGE_PREFIX)) continue;
+      const canonicalId = normalizePanelAutoSaveId(rawKey);
+      if (!canonicalId) continue;
+      const fullKey = `${RESIZABLE_PANEL_PREFIX}${canonicalId}`;
       window.localStorage.setItem(fullKey, rawVal);
     }
   } catch {
@@ -410,14 +463,7 @@ export function sanitizeSplitDirection(val: unknown): InspectorSplitDirection {
 }
 
 function loadJson<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  return readStorageJsonWithFallback(key, fallback);
 }
 
 export function getSystemIsDark(): boolean {
@@ -426,12 +472,8 @@ export function getSystemIsDark(): boolean {
 }
 
 export function readInitialPreference(): ThemePreference {
-  try {
-    const val = localStorage.getItem(THEME_PREFERENCE_STORAGE_KEY);
-    if (val === "dark" || val === "light" || val === "system") return val;
-  } catch {
-    // Ignore restricted storage
-  }
+  const val = readStorageItemWithFallback(THEME_PREFERENCE_STORAGE_KEY);
+  if (val === "dark" || val === "light" || val === "system") return val;
   return "dark";
 }
 
@@ -439,12 +481,8 @@ export function readInitialThemePreset(
   initialPref: ThemePreference,
   systemDark: boolean
 ): ThemePresetId {
-  try {
-    const raw = localStorage.getItem(THEME_PRESET_STORAGE_KEY);
-    if (isThemePresetId(raw)) return raw;
-  } catch {
-    // Ignore restricted storage
-  }
+  const raw = readStorageItemWithFallback(THEME_PRESET_STORAGE_KEY);
+  if (isThemePresetId(raw)) return raw;
   if (initialPref === "light") return "default-light";
   if (initialPref === "system") {
     return systemDark ? "default-dark" : "default-light";
@@ -453,13 +491,12 @@ export function readInitialThemePreset(
 }
 
 export function readInitialCustomColorOverrides(): CustomColorOverrides {
-  try {
-    const raw = localStorage.getItem(CUSTOM_COLOR_OVERRIDES_STORAGE_KEY);
-    if (!raw) return {};
-    return sanitizeCustomColorOverrides(JSON.parse(raw) as unknown);
-  } catch {
-    return {};
-  }
+  const raw = readStorageJsonWithFallback<unknown>(
+    CUSTOM_COLOR_OVERRIDES_STORAGE_KEY,
+    null
+  );
+  if (!raw || typeof raw !== "object") return {};
+  return sanitizeCustomColorOverrides(raw);
 }
 
 function readInitialLayout(): UiLayoutPreferences {
@@ -518,42 +555,22 @@ function readInitialColumnWidths(): Record<ColumnId, number> {
 }
 
 function persistJson(key: string, value: unknown): void {
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(key, JSON.stringify(value));
-  } catch {
-    // ignore storage quota errors
-  }
+  writeCanonicalStorageJson(key, value);
 }
 
 function persistPreference(next: ThemePreference): void {
-  try {
-    localStorage.setItem(THEME_PREFERENCE_STORAGE_KEY, next);
-  } catch {
-    // Ignore storage write errors
-  }
+  writeCanonicalStorageItem(THEME_PREFERENCE_STORAGE_KEY, next);
 }
 
 function persistThemePreset(next: ThemePresetId): void {
-  try {
-    localStorage.setItem(THEME_PRESET_STORAGE_KEY, next);
-  } catch {
-    // Ignore storage write errors
-  }
+  writeCanonicalStorageItem(THEME_PRESET_STORAGE_KEY, next);
 }
 
 function persistCustomOverrides(next: CustomColorOverrides): void {
-  try {
-    if (Object.keys(next).length === 0) {
-      localStorage.removeItem(CUSTOM_COLOR_OVERRIDES_STORAGE_KEY);
-    } else {
-      localStorage.setItem(
-        CUSTOM_COLOR_OVERRIDES_STORAGE_KEY,
-        JSON.stringify(next)
-      );
-    }
-  } catch {
-    // Ignore storage write errors
+  if (Object.keys(next).length === 0) {
+    removeCanonicalAndLegacyStorage(CUSTOM_COLOR_OVERRIDES_STORAGE_KEY);
+  } else {
+    writeCanonicalStorageJson(CUSTOM_COLOR_OVERRIDES_STORAGE_KEY, next);
   }
 }
 
@@ -761,7 +778,14 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
   },
 
   applyThemeFromStorageEvent: (e) => {
-    if (e.key === THEME_PREFERENCE_STORAGE_KEY) {
+    if (isMatchingStorageKey(e.key, THEME_PREFERENCE_STORAGE_KEY)) {
+      if (
+        e.key !== THEME_PREFERENCE_STORAGE_KEY &&
+        typeof window !== "undefined" &&
+        window.localStorage.getItem(THEME_PREFERENCE_STORAGE_KEY) !== null
+      ) {
+        return;
+      }
       const nextPref: ThemePreference =
         e.newValue === "light" ||
         e.newValue === "dark" ||
@@ -769,11 +793,27 @@ export const useUiStore = create<UiStoreState>((set, get) => ({
           ? e.newValue
           : "dark";
       set({ preference: nextPref });
-    } else if (e.key === THEME_PRESET_STORAGE_KEY) {
+    } else if (isMatchingStorageKey(e.key, THEME_PRESET_STORAGE_KEY)) {
+      if (
+        e.key !== THEME_PRESET_STORAGE_KEY &&
+        typeof window !== "undefined" &&
+        window.localStorage.getItem(THEME_PRESET_STORAGE_KEY) !== null
+      ) {
+        return;
+      }
       set({
         themePreset: isThemePresetId(e.newValue) ? e.newValue : "default-dark",
       });
-    } else if (e.key === CUSTOM_COLOR_OVERRIDES_STORAGE_KEY) {
+    } else if (
+      isMatchingStorageKey(e.key, CUSTOM_COLOR_OVERRIDES_STORAGE_KEY)
+    ) {
+      if (
+        e.key !== CUSTOM_COLOR_OVERRIDES_STORAGE_KEY &&
+        typeof window !== "undefined" &&
+        window.localStorage.getItem(CUSTOM_COLOR_OVERRIDES_STORAGE_KEY) !== null
+      ) {
+        return;
+      }
       try {
         const parsed = e.newValue ? (JSON.parse(e.newValue) as unknown) : {};
         set({ customColorOverrides: sanitizeCustomColorOverrides(parsed) });

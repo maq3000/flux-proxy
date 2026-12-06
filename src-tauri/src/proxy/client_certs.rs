@@ -389,7 +389,12 @@ pub fn parse_pkcs12_identity(
         return Err(ProxyError::Custom("Файл PKCS#12 (.p12/.pfx) пуст.".into()));
     }
 
-    let keystore = p12_keystore::KeyStore::from_pkcs12(der_bytes, password).map_err(|e| {
+    let keystore = p12_keystore::KeyStore::from_pkcs12(
+        der_bytes,
+        password,
+        p12_keystore::Pkcs12ImportPolicy::default(),
+    )
+    .map_err(|e| {
         ProxyError::Custom(format!(
             "Не удалось расшифровать PKCS#12 (.p12/.pfx). Проверьте пароль и формат файла: {e}"
         ))
@@ -402,21 +407,25 @@ pub fn parse_pkcs12_identity(
         )
     })?;
 
-    if key_chain.key().is_empty() || key_chain.chain().is_empty() {
+    if key_chain.key().as_der().is_empty() || key_chain.certs().is_empty() {
         return Err(ProxyError::Custom(
             "В PKCS#12 архиве отсутствуют данные ключа или клиентского сертификата.".into(),
         ));
     }
 
-    let leaf_der = key_chain.chain()[0].as_der();
+    let leaf_der = key_chain.certs()[0].as_der();
     let (common_name, expires_at) = extract_x509_metadata(leaf_der)?;
 
     let mut pem_text = Zeroizing::new(String::with_capacity(4096));
-    for cert in key_chain.chain() {
+    for cert in key_chain.certs() {
         let block = pem::Pem::new("CERTIFICATE", cert.as_der().to_vec());
         pem_text.push_str(&pem::encode(&block));
     }
-    append_zeroized_private_key_pem(&mut pem_text, "PRIVATE KEY", key_chain.key().to_vec());
+    append_zeroized_private_key_pem(
+        &mut pem_text,
+        "PRIVATE KEY",
+        key_chain.key().as_der().to_vec(),
+    );
 
     let identity_pem_bytes = std::mem::take(&mut *pem_text).into_bytes();
     validate_identity_pem(&identity_pem_bytes)?;
@@ -1241,7 +1250,10 @@ impl ClientCertificateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p12_keystore::{Certificate as P12Cert, KeyStore, KeyStoreEntry, PrivateKeyChain};
+    use p12_keystore::{
+        Certificate as P12Cert, KeyStore, KeyStoreEntry, PrivateKey as P12PrivateKey,
+        PrivateKeyChain,
+    };
     use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
     use time::{Duration as TimeDuration, OffsetDateTime};
 
@@ -1285,7 +1297,8 @@ mod tests {
 
     fn build_pkcs12_bytes(cert_der: &[u8], key_der: &[u8], password: &str) -> Vec<u8> {
         let p12_cert = P12Cert::from_der(cert_der).unwrap();
-        let chain = PrivateKeyChain::new(key_der, b"local-key-1", vec![p12_cert]);
+        let priv_key = P12PrivateKey::from_der(key_der).unwrap();
+        let chain = PrivateKeyChain::new(b"local-key-1".as_slice(), priv_key, vec![p12_cert]);
         let mut ks = KeyStore::new();
         ks.add_entry("client-alias", KeyStoreEntry::PrivateKeyChain(chain));
         ks.writer(password).write().unwrap()

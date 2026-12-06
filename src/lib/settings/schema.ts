@@ -5,12 +5,7 @@ import {
   DEFAULT_VISIBLE_COLUMNS,
   type InspectorSplitDirection,
 } from "../../hooks/useUiPreferences";
-import {
-  CUSTOM_COLOR_OVERRIDES_STORAGE_KEY,
-  THEME_PREFERENCE_STORAGE_KEY,
-  THEME_PRESET_STORAGE_KEY,
-  type ThemePreference,
-} from "../../hooks/useTheme";
+import type { ThemePreference } from "../../hooks/useTheme";
 import {
   BUILT_IN_FILTER_PRESETS,
   DEFAULT_BACKEND_FILTER_CONFIG,
@@ -23,10 +18,11 @@ import {
   DEFAULT_CLEAR_DB_ON_EXIT,
   DEFAULT_HOST_REMAP_RULES,
   DEFAULT_PYTHON_SCRIPT_CODE,
-  PREVIEW_CLEAR_DB_ON_EXIT_STORAGE_KEY,
-  PREVIEW_PYTHON_SCRIPT_STORAGE_KEY,
-  PREVIEW_SANITIZATION_OPTIONS_STORAGE_KEY,
 } from "../appDefaults";
+import {
+  readStorageJsonWithFallback,
+  STORAGE_KEYS,
+} from "../storageKeys";
 import {
   DEFAULT_BREAKPOINT_CONFIG,
   DEFAULT_MASK_JSON_KEYS,
@@ -86,34 +82,34 @@ export { PROXY_STATUS_SYNCED_EVENT, SETTINGS_APPLIED_EVENT };
 export type { ApplySettingsProfileOptions };
 
 export const SETTINGS_STORAGE_KEYS = {
-  theme: THEME_PREFERENCE_STORAGE_KEY,
-  themePreset: THEME_PRESET_STORAGE_KEY,
-  customColorOverrides: CUSTOM_COLOR_OVERRIDES_STORAGE_KEY,
-  uiLayout: "fluxproxy.uiLayout.v1",
-  toolbarGroups: "fluxproxy.toolbarGroups.v1",
-  visibleColumns: "fluxproxy.visibleColumns.v1",
-  columnWidths: "fluxproxy.columnWidths.v1",
-  followTail: "fluxproxy.followTail.v1",
-  customPresets: "fluxproxy.customFilterPresets.v1",
-  activeFilterState: "fluxproxy.activeFilterState.v1",
-  backendFilterConfig: "fluxproxy.backendFilterConfig.v1",
-  autoSystemProxy: "fluxproxy.autoSystemProxy.v1",
-  allowRemote: "fluxproxy.allowRemote.v1",
-  bindMode: "fluxproxy.bindMode.v1",
-  specificBindIp: "fluxproxy.specificBindIp.v1",
-  alsoBindLoopback: "fluxproxy.alsoBindLoopback.v1",
-  proxyPort: "fluxproxy.proxyPort.v1",
-  autoResponder: "fluxproxy.autoResponder.v1",
-  breakpointConfig: "fluxproxy.breakpointConfig.v1",
-  sessionRetentionLimit: "fluxproxy.sessionRetentionLimit.v1",
-  dropNonMatching: "fluxproxy.dropNonMatching.v1",
-  clearDbOnExit: PREVIEW_CLEAR_DB_ON_EXIT_STORAGE_KEY,
-  sanitizationOptions: PREVIEW_SANITIZATION_OPTIONS_STORAGE_KEY,
-  pythonScript: PREVIEW_PYTHON_SCRIPT_STORAGE_KEY,
-  hostRemapRules: "fluxproxy-host-remap-rules-v1",
-  throttleConfig: "fluxproxy-throttle-config-v1",
-  upstreamProxyConfig: "fluxproxy-upstream-proxy-config-v1",
-  upstreamTimeouts: "fluxproxy-upstream-timeouts-v1",
+  theme: STORAGE_KEYS.themeColorScheme,
+  themePreset: STORAGE_KEYS.themePreset,
+  customColorOverrides: STORAGE_KEYS.themeCustomColors,
+  uiLayout: STORAGE_KEYS.uiLayout,
+  toolbarGroups: STORAGE_KEYS.uiToolbarGroups,
+  visibleColumns: STORAGE_KEYS.uiVisibleColumns,
+  columnWidths: STORAGE_KEYS.uiColumnWidths,
+  followTail: STORAGE_KEYS.proxyFollowTail,
+  customPresets: STORAGE_KEYS.filtersCustomPresets,
+  activeFilterState: STORAGE_KEYS.filtersActiveState,
+  backendFilterConfig: STORAGE_KEYS.filtersBackendConfig,
+  autoSystemProxy: STORAGE_KEYS.proxyAutoSystemProxy,
+  allowRemote: STORAGE_KEYS.proxyAllowRemote,
+  bindMode: STORAGE_KEYS.proxyBindMode,
+  specificBindIp: STORAGE_KEYS.proxySpecificBindIp,
+  alsoBindLoopback: STORAGE_KEYS.proxyAlsoBindLoopback,
+  proxyPort: STORAGE_KEYS.proxyPort,
+  autoResponder: STORAGE_KEYS.rulesAutoResponder,
+  breakpointConfig: STORAGE_KEYS.rulesBreakpoints,
+  sessionRetentionLimit: STORAGE_KEYS.proxyRetentionLimit,
+  dropNonMatching: STORAGE_KEYS.filtersDropNonMatching,
+  clearDbOnExit: STORAGE_KEYS.proxyClearDbOnExit,
+  sanitizationOptions: STORAGE_KEYS.exportSanitization,
+  pythonScript: STORAGE_KEYS.scriptingPython,
+  hostRemapRules: STORAGE_KEYS.proxyHostRemapRules,
+  throttleConfig: STORAGE_KEYS.proxyThrottleConfig,
+  upstreamProxyConfig: STORAGE_KEYS.proxyUpstreamProxy,
+  upstreamTimeouts: STORAGE_KEYS.proxyUpstreamTimeouts,
 } as const;
 
 export const VALID_THEMES = new Set<ThemePreference>(["dark", "light", "system"]);
@@ -214,14 +210,7 @@ export function isPlainObject(val: unknown): val is Record<string, unknown> {
 }
 
 export function readLocalStorageJson<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (raw === null) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  return readStorageJsonWithFallback(key, fallback);
 }
 
 export function createDefaultSettingsProfile(): FluxUserSettingsProfile {

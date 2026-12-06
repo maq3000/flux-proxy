@@ -11,64 +11,19 @@ import {
 } from "./formatters";
 import { MAX_MONACO_RENDER_BYTES } from "./monacoLimits";
 import { inspectJwt } from "./textWizard";
+import {
+  hexToRgba,
+  sanitizeMarkedColor,
+  SESSION_MARK_PALETTE,
+  type SessionMarkPreset,
+} from "./colorUtils";
 
-export interface SessionMarkPreset {
-  id: string;
-  color: string;
-  label: string;
-  shortLabel: string;
-}
-
-export const SESSION_MARK_PALETTE: SessionMarkPreset[] = [
-  {
-    id: "red",
-    color: "#ef4444",
-    label: "Красный — Ошибка / 401 / 500",
-    shortLabel: "Red",
-  },
-  {
-    id: "amber",
-    color: "#f59e0b",
-    label: "Янтарный — Протухший токен / Кэш",
-    shortLabel: "Amber",
-  },
-  {
-    id: "emerald",
-    color: "#10b981",
-    label: "Изумрудный — Эталон 200 OK",
-    shortLabel: "Green",
-  },
-  {
-    id: "sky",
-    color: "#0ea5e9",
-    label: "Синий — Проверка API",
-    shortLabel: "Blue",
-  },
-  {
-    id: "violet",
-    color: "#8b5cf6",
-    label: "Фиолетовый — Auth / Куки",
-    shortLabel: "Violet",
-  },
-  {
-    id: "fuchsia",
-    color: "#d946ef",
-    label: "Пурпурный — Валидация 422",
-    shortLabel: "Fuchsia",
-  },
-  {
-    id: "teal",
-    color: "#14b8a6",
-    label: "Бирюзовый — CDN / Passthrough",
-    shortLabel: "Teal",
-  },
-  {
-    id: "orange",
-    color: "#f97316",
-    label: "Оранжевый — Деградация времени",
-    shortLabel: "Orange",
-  },
-];
+export {
+  hexToRgba,
+  sanitizeMarkedColor,
+  SESSION_MARK_PALETTE,
+  type SessionMarkPreset,
+};
 
 export const QUICK_COMMENT_SUGGESTIONS: string[] = [
   "Кейс с протухшим токеном",
@@ -77,51 +32,6 @@ export const QUICK_COMMENT_SUGGESTIONS: string[] = [
   "Проблема с Set-Cookie / CSRF",
   "Медленный ответ апстрима",
 ];
-
-/**
- * Strictly validates `markedColor` against `#RGB` / `#RRGGBB` hex colors (which also
- * covers every preset in `SESSION_MARK_PALETTE`), returning normalized lowercase hex
- * or `null` to block CSS injection in inline `style.boxShadow` / `backgroundColor`.
- */
-const STRICT_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
-const VALID_MARK_PALETTE_HEX = new Set(
-  SESSION_MARK_PALETTE.map((preset) => preset.color.toLowerCase())
-);
-
-export function sanitizeMarkedColor(color?: string | null): string | null {
-  if (typeof color !== "string") return null;
-  const trimmed = color.trim();
-  if (!STRICT_HEX_COLOR_RE.test(trimmed)) {
-    return null;
-  }
-  const normalized = trimmed.toLowerCase();
-  if (VALID_MARK_PALETTE_HEX.has(normalized)) {
-    return normalized;
-  }
-  return normalized;
-}
-
-/**
- * Safely converts `#RGB` or `#RRGGBB` into `rgba(r, g, b, alpha)` for custom row fills
- * that remain legible across both Dark and Light themes.
- */
-export function hexToRgba(hex?: string | null, alpha = 0.2): string | null {
-  if (!hex) return null;
-  const clean = hex.trim().replace(/^#/, "");
-  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
-    const r = parseInt(clean[0] + clean[0], 16);
-    const g = parseInt(clean[1] + clean[1], 16);
-    const b = parseInt(clean[2] + clean[2], 16);
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-  }
-  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
-    const r = parseInt(clean.slice(0, 2), 16);
-    const g = parseInt(clean.slice(2, 4), 16);
-    const b = parseInt(clean.slice(4, 6), 16);
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
-  }
-  return null;
-}
 
 const VOLATILE_HEADER_NAMES = new Set([
   "date",
@@ -144,11 +54,19 @@ export interface DiffNormalizationOptions {
   ignoreVolatileHeaders: boolean;
 }
 
+export interface DiffOffloadedSides {
+  leftRequest?: boolean;
+  rightRequest?: boolean;
+  leftResponse?: boolean;
+  rightResponse?: boolean;
+}
+
 export interface DiffSectionPayload {
   original: string;
   modified: string;
   language: string;
   hasDiff: boolean;
+  offloadedSides?: DiffOffloadedSides;
 }
 
 export type SessionDiffBundle = Record<DiffTabId, DiffSectionPayload>;
@@ -168,13 +86,36 @@ function sortJsonValueDeep(value: unknown): unknown {
   return value;
 }
 
+function isBodyUnloadedOffloaded(
+  bodyText: string | null | undefined,
+  bodyBase64: string,
+  bodyOffloaded?: boolean
+): boolean {
+  return Boolean(bodyOffloaded) && !bodyBase64 && (!bodyText || !bodyText.trim());
+}
+
 function formatBodyForDiff(
   bodyText: string | null | undefined,
   bodyBase64: string,
   contentType: string,
-  sortKeys: boolean
-): { text: string; isJson: boolean; isXml: boolean } {
+  sortKeys: boolean,
+  bodyOffloaded = false,
+  declaredSizeBytes?: number | null
+): { text: string; isJson: boolean; isXml: boolean; isOffloaded: boolean } {
   const ctLower = contentType.toLowerCase();
+
+  if (isBodyUnloadedOffloaded(bodyText, bodyBase64, bodyOffloaded)) {
+    const sizeText =
+      typeof declaredSizeBytes === "number" && declaredSizeBytes > 0
+        ? ` (${formatBytes(declaredSizeBytes)})`
+        : "";
+    return {
+      text: `[Тело выгружено в SQLite${sizeText} — нажмите «Догрузить тела» для точного сравнения]`,
+      isJson: false,
+      isXml: false,
+      isOffloaded: true,
+    };
+  }
 
   if (!bodyText || !bodyText.trim()) {
     if (bodyBase64) {
@@ -183,9 +124,10 @@ function formatBodyForDiff(
         text: `[Binary payload: ${formatBytes(approxBytes)} • Base64 prefix: ${bodyBase64.slice(0, 96)}${bodyBase64.length > 96 ? "..." : ""}]`,
         isJson: false,
         isXml: false,
+        isOffloaded: false,
       };
     }
-    return { text: "", isJson: false, isXml: false };
+    return { text: "", isJson: false, isXml: false, isOffloaded: false };
   }
 
   // Pretty-print JSON payloads (and optionally canonicalize key order)
@@ -200,7 +142,12 @@ function formatBodyForDiff(
     trimmed.startsWith("<");
 
   if (bodyText.length > MAX_MONACO_RENDER_BYTES) {
-    return { text: bodyText, isJson: isJsonLike, isXml: isXmlLike };
+    return {
+      text: bodyText,
+      isJson: isJsonLike,
+      isXml: isXmlLike,
+      isOffloaded: false,
+    };
   }
 
   if (isJsonLike) {
@@ -211,6 +158,7 @@ function formatBodyForDiff(
         text: JSON.stringify(normalized, null, 2),
         isJson: true,
         isXml: false,
+        isOffloaded: false,
       };
     } catch {
       // fall through if malformed JSON
@@ -237,6 +185,7 @@ function formatBodyForDiff(
           text: entries.map(([k, v]) => `${k} = ${v}`).join("\n"),
           isJson: false,
           isXml: false,
+          isOffloaded: false,
         };
       }
     } catch {
@@ -248,6 +197,7 @@ function formatBodyForDiff(
     text: bodyText,
     isJson: false,
     isXml: ctLower.includes("xml") || trimmed.startsWith("<?xml"),
+    isOffloaded: false,
   };
 }
 
@@ -378,7 +328,7 @@ function buildCookiesAndAuthText(
 function buildRequestPayloadSection(
   detail: SessionDetail,
   opts: DiffNormalizationOptions
-): { text: string; isJson: boolean; isXml: boolean } {
+): { text: string; isJson: boolean; isXml: boolean; isOffloaded: boolean } {
   const reqCt =
     detail.requestHeaders.find((h) => h.name.toLowerCase() === "content-type")
       ?.value ?? "";
@@ -391,7 +341,9 @@ function buildRequestPayloadSection(
     detail.requestBodyText,
     detail.requestBodyBase64,
     reqCt,
-    opts.sortKeysAndHeaders
+    opts.sortKeysAndHeaders,
+    Boolean(detail.requestBodyOffloaded),
+    detail.summary.requestSize ?? 0
   );
 
   // If pure JSON body and no query parameters, keep pure valid JSON for Monaco JSON grammar
@@ -426,6 +378,7 @@ function buildRequestPayloadSection(
         ),
         isJson: true,
         isXml: false,
+        isOffloaded: false,
       };
     } catch {
       // fall through
@@ -453,18 +406,21 @@ function buildRequestPayloadSection(
     text: parts.join("\n"),
     isJson: false,
     isXml: formattedBody.isXml,
+    isOffloaded: formattedBody.isOffloaded,
   };
 }
 
 function buildResponsePayloadSection(
   detail: SessionDetail,
   opts: DiffNormalizationOptions
-): { text: string; isJson: boolean; isXml: boolean } {
+): { text: string; isJson: boolean; isXml: boolean; isOffloaded: boolean } {
   const formatted = formatBodyForDiff(
     detail.responseBodyText,
     detail.responseBodyBase64,
     detail.summary.contentType,
-    opts.sortKeysAndHeaders
+    opts.sortKeysAndHeaders,
+    Boolean(detail.bodyOffloaded),
+    detail.summary.bodySize
   );
 
   if (!formatted.text) {
@@ -472,6 +428,7 @@ function buildResponsePayloadSection(
       text: `// Empty response body (HTTP ${detail.summary.status} ${statusReasonPhrase(detail.summary.status)})`,
       isJson: false,
       isXml: false,
+      isOffloaded: false,
     };
   }
 
@@ -481,7 +438,7 @@ function buildResponsePayloadSection(
 function buildFullExchangeText(
   detail: SessionDetail,
   opts: DiffNormalizationOptions
-): string {
+): { text: string; reqOffloaded: boolean; respOffloaded: boolean } {
   const { summary } = detail;
   const httpVer = summary.protocol.includes("2") ? "HTTP/2" : "HTTP/1.1";
   const reqHeaders = normalizeHeadersForDiff(detail.requestHeaders, opts);
@@ -493,13 +450,17 @@ function buildFullExchangeText(
     detail.requestBodyText,
     detail.requestBodyBase64,
     reqCt,
-    opts.sortKeysAndHeaders
+    opts.sortKeysAndHeaders,
+    Boolean(detail.requestBodyOffloaded),
+    detail.summary.requestSize ?? 0
   );
   const respBody = formatBodyForDiff(
     detail.responseBodyText,
     detail.responseBodyBase64,
     summary.contentType,
-    opts.sortKeysAndHeaders
+    opts.sortKeysAndHeaders,
+    Boolean(detail.bodyOffloaded),
+    detail.summary.bodySize
   );
 
   const lines: string[] = [];
@@ -527,7 +488,11 @@ function buildFullExchangeText(
   lines.push("");
   lines.push(respBody.text || "(empty response body)");
 
-  return lines.join("\n");
+  return {
+    text: lines.join("\n"),
+    reqOffloaded: reqBody.isOffloaded,
+    respOffloaded: respBody.isOffloaded,
+  };
 }
 
 export function buildSessionDiffBundle(
@@ -562,12 +527,42 @@ export function buildSessionDiffBundle(
         ? "xml"
         : "plaintext";
 
+  const fullOffloadedSides: DiffOffloadedSides | undefined =
+    fullLeft.reqOffloaded ||
+    fullRight.reqOffloaded ||
+    fullLeft.respOffloaded ||
+    fullRight.respOffloaded
+      ? {
+          leftRequest: fullLeft.reqOffloaded,
+          rightRequest: fullRight.reqOffloaded,
+          leftResponse: fullLeft.respOffloaded,
+          rightResponse: fullRight.respOffloaded,
+        }
+      : undefined;
+
+  const reqOffloadedSides: DiffOffloadedSides | undefined =
+    reqLeft.isOffloaded || reqRight.isOffloaded
+      ? {
+          leftRequest: reqLeft.isOffloaded,
+          rightRequest: reqRight.isOffloaded,
+        }
+      : undefined;
+
+  const respOffloadedSides: DiffOffloadedSides | undefined =
+    respLeft.isOffloaded || respRight.isOffloaded
+      ? {
+          leftResponse: respLeft.isOffloaded,
+          rightResponse: respRight.isOffloaded,
+        }
+      : undefined;
+
   return {
     full: {
-      original: fullLeft,
-      modified: fullRight,
+      original: fullLeft.text,
+      modified: fullRight.text,
       language: "http",
-      hasDiff: fullLeft !== fullRight,
+      hasDiff: fullLeft.text !== fullRight.text || Boolean(fullOffloadedSides),
+      offloadedSides: fullOffloadedSides,
     },
     headers: {
       original: hdrLeft,
@@ -585,13 +580,15 @@ export function buildSessionDiffBundle(
       original: reqLeft.text,
       modified: reqRight.text,
       language: reqLang,
-      hasDiff: reqLeft.text !== reqRight.text,
+      hasDiff: reqLeft.text !== reqRight.text || Boolean(reqOffloadedSides),
+      offloadedSides: reqOffloadedSides,
     },
     response: {
       original: respLeft.text,
       modified: respRight.text,
       language: respLang,
-      hasDiff: respLeft.text !== respRight.text,
+      hasDiff: respLeft.text !== respRight.text || Boolean(respOffloadedSides),
+      offloadedSides: respOffloadedSides,
     },
   };
 }

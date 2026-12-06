@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_SANITIZATION_OPTIONS,
+  type AutoResponderRule,
   type BreakpointConfig,
   type BreakpointResolution,
   type ComposedRequest,
@@ -53,6 +54,10 @@ const {
       boundIps: ["127.0.0.1"],
     })),
     getSummaries: vi.fn(() => [] as SessionSummary[]),
+    setAutoResponderConfig: vi.fn(
+      (_enabled: boolean, rules: AutoResponderRule[]) =>
+        structuredClone(rules)
+    ),
     executeComposed: vi.fn(
       async (req: ComposedRequest): Promise<SessionDetail> => ({
         summary: {
@@ -438,5 +443,49 @@ describe("proxyBridge IPC & Browser Preview routing", () => {
     expect(typeof unlistenDrop).toBe("function");
     unlistenDrop();
     expect(mockOnDragDropEvent).not.toHaveBeenCalled();
+  });
+
+  it("preserves individual rule enabled flags in setAutoResponderConfig Tauri and preview fallbacks", async () => {
+    const sampleRule: AutoResponderRule = {
+      id: "rule-1",
+      enabled: true,
+      name: "Keep Enabled Flag",
+      matchTarget: "urlContains",
+      pattern: "/v1/keep",
+      methodFilter: "ANY",
+      headerName: null,
+      action: "mockResponse",
+      statusCode: 200,
+      latencyMs: 0,
+      responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+      responseBody: '{"kept":true}',
+    };
+
+    // 1. Web Preview fallback outside Tauri
+    const previewRes = await proxyBridge.setAutoResponderConfig(false, [
+      sampleRule,
+    ]);
+    expect(previewRes[0].enabled).toBe(true);
+    expect(mockPreviewEngine.setAutoResponderConfig).toHaveBeenCalledWith(
+      false,
+      expect.arrayContaining([
+        expect.objectContaining({ id: "rule-1", enabled: true }),
+      ])
+    );
+
+    // 2. Tauri fallback when set_autoresponder_config command fails on older binary
+    (window as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    mockInvoke
+      .mockRejectedValueOnce(new Error("unknown command set_autoresponder_config"))
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([]);
+
+    const tauriFallbackRes = await proxyBridge.setAutoResponderConfig(false, [
+      sampleRule,
+    ]);
+    expect(tauriFallbackRes[0].enabled).toBe(true);
+    expect(mockInvoke).toHaveBeenLastCalledWith("upsert_rule", {
+      rule: expect.objectContaining({ id: "rule-1", enabled: true }),
+    });
   });
 });

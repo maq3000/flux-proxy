@@ -17,11 +17,15 @@ import {
 } from "../../types/proxy";
 import type { SettingsModalSubTab, SettingsModalTab } from "../../types/settings";
 import type { BreakpointsPanelMode } from "../BreakpointsPanel";
-import { CommandPalette, type PaletteCommand } from "../CommandPalette";
+import type { PaletteCommand } from "../CommandPalette";
 import type { TextWizardTab } from "../TextWizardPanel";
 import type { TrafficStatisticsScope } from "../TrafficStatisticsModal";
 
-const EMPTY_COMMANDS: PaletteCommand[] = [];
+const CommandPalette = React.lazy(() =>
+  import("../CommandPalette").then((m) => ({
+    default: m.CommandPalette,
+  }))
+);
 
 export interface CommandPaletteContainerProps {
   open: boolean;
@@ -1324,24 +1328,26 @@ const OpenCommandPaletteContent: React.FC<CommandPaletteContainerProps> = ({
   );
 
   return (
-    <CommandPalette
-      open={open}
-      onClose={onClose}
-      commands={commands}
-      onQuickExecBpu={(stage, pattern) =>
-        void applyQuickExecBpu(stage, pattern)
-      }
-      onQuickOpenJwt={(token) => openTextWizardAt("jwt", token)}
-      onQuickOpenSanitizedExport={openSanitizedExportModal}
-      onQuickOpenProxyDoctor={() =>
-        openPreferencesAt("diagnosticsBackup", "proxyDoctor")
-      }
-      onQuickOpenClientCerts={() =>
-        openPreferencesAt("tlsCertificates", "clientCerts")
-      }
-      onQuickOpenTrafficStatistics={() => openTrafficStatisticsModal("filtered")}
-      onQuickOpenWaterfall={() => handleSetTrafficViewMode("waterfall")}
-    />
+    <React.Suspense fallback={null}>
+      <CommandPalette
+        open={open}
+        onClose={onClose}
+        commands={commands}
+        onQuickExecBpu={(stage, pattern) =>
+          void applyQuickExecBpu(stage, pattern)
+        }
+        onQuickOpenJwt={(token) => openTextWizardAt("jwt", token)}
+        onQuickOpenSanitizedExport={openSanitizedExportModal}
+        onQuickOpenProxyDoctor={() =>
+          openPreferencesAt("diagnosticsBackup", "proxyDoctor")
+        }
+        onQuickOpenClientCerts={() =>
+          openPreferencesAt("tlsCertificates", "clientCerts")
+        }
+        onQuickOpenTrafficStatistics={() => openTrafficStatisticsModal("filtered")}
+        onQuickOpenWaterfall={() => handleSetTrafficViewMode("waterfall")}
+      />
+    </React.Suspense>
   );
 };
 
@@ -1349,13 +1355,7 @@ export const CommandPaletteContainer: React.FC<CommandPaletteContainerProps> = (
   props
 ) => {
   if (!props.open) {
-    return (
-      <CommandPalette
-        open={false}
-        onClose={props.onClose}
-        commands={EMPTY_COMMANDS}
-      />
-    );
+    return null;
   }
   return <OpenCommandPaletteContent {...props} />;
 };

@@ -13,7 +13,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { SAFE_PANEL_STORAGE } from "../hooks/useUiPreferences";
+import {
+  FLUX_PANEL_AUTOSAVE_IDS,
+  SAFE_PANEL_STORAGE,
+} from "../hooks/useUiPreferences";
 import { useContextMenu } from "../hooks/useContextMenu";
 import {
   buildScriptConsoleContextMenu,
@@ -464,7 +467,7 @@ export const ScriptingPanel: React.FC<ScriptingPanelProps> = ({
         {/* Right Side: Resizable Monaco Python Editor + Console Output */}
         <div className="min-w-0 flex-1 overflow-hidden">
           <PanelGroup
-            autoSaveId="flux-scripts-editor-console-v1"
+            autoSaveId={FLUX_PANEL_AUTOSAVE_IDS.scriptsSplit}
             storage={SAFE_PANEL_STORAGE}
             direction="vertical"
             className="h-full w-full"

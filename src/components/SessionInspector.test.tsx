@@ -141,7 +141,7 @@ describe("SessionInspector", () => {
     ).toBeTruthy();
   });
 
-  it("switches Request/Response tabs (Headers, Params, Cookies, Raw, Hex) and Inspector/Statistics view mode", () => {
+  it("switches Request/Response tabs (Headers, Params, Cookies, Raw, Hex) and Inspector/Statistics view mode", async () => {
     renderInspector();
 
     // Default Headers tab shows request & response headers
@@ -165,7 +165,7 @@ describe("SessionInspector", () => {
         .getByRole("button", { name: /^Statistics/i })
         .getAttribute("aria-pressed")
     ).toBe("true");
-    expect(screen.getByText(/#10 · POST api\.example\.com/i)).toBeTruthy();
+    expect(await screen.findByText(/#10 · POST api\.example\.com/i)).toBeTruthy();
 
     // Return to Inspectors mode
     fireEvent.click(screen.getByRole("button", { name: /^Inspectors/i }));

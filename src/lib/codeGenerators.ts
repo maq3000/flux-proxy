@@ -870,12 +870,10 @@ function generateRustReqwest(req: NormalizedRequest): string {
 }
 
 function generateCurlBash(req: NormalizedRequest): string {
-  const parts: string[] = [
-    "curl",
-    "-X",
-    escapeBashArg(req.method),
-    escapeBashArg(req.url),
-  ];
+  const parts: string[] =
+    req.method === "HEAD"
+      ? ["curl", "-I", escapeBashArg(req.url)]
+      : ["curl", "-X", escapeBashArg(req.method), escapeBashArg(req.url)];
 
   for (const h of req.headerList) {
     parts.push("-H", escapeBashArg(`${h.name}: ${h.value}`));
@@ -897,12 +895,15 @@ function generateCurlBash(req: NormalizedRequest): string {
 }
 
 function generateCurlPowerShell(req: NormalizedRequest): string {
-  const parts: string[] = [
-    "curl.exe",
-    "-X",
-    escapePowerShellArg(req.method),
-    escapePowerShellArg(req.url),
-  ];
+  const parts: string[] =
+    req.method === "HEAD"
+      ? ["curl.exe", "-I", escapePowerShellArg(req.url)]
+      : [
+          "curl.exe",
+          "-X",
+          escapePowerShellArg(req.method),
+          escapePowerShellArg(req.url),
+        ];
 
   for (const h of req.headerList) {
     parts.push("-H", escapePowerShellArg(`${h.name}: ${h.value}`));

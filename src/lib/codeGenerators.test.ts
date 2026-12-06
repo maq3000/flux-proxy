@@ -214,5 +214,18 @@ describe("codeGenerators — output across all 8 language targets", () => {
     );
     expect(generateCodeSnippet(getReq, "go-net-http")).toContain(", nil)");
     expect(generateCodeSnippet(getReq, "curl-bash")).not.toContain("--data-raw");
+
+    const headReq: CodeGenRequest = {
+      ...getReq,
+      method: "HEAD",
+    };
+    const curlBashHead = generateCodeSnippet(headReq, "curl-bash");
+    const curlPsHead = generateCodeSnippet(headReq, "curl-powershell");
+    expect(curlBashHead).toContain("-I");
+    expect(curlBashHead).not.toContain("-X");
+    expect(curlBashHead).not.toContain("--data-raw");
+    expect(curlPsHead).toContain("-I");
+    expect(curlPsHead).not.toContain("-X");
+    expect(curlPsHead).not.toContain("--Body");
   });
 });

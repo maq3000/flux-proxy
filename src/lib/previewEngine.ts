@@ -77,6 +77,11 @@ import {
   previewPickedFiles,
 } from "./appDefaults";
 import {
+  readStorageItemWithFallback,
+  STORAGE_KEYS,
+  writeCanonicalStorageJson,
+} from "./storageKeys";
+import {
   buildDefaultPreviewClientCertificates,
   buildInFlightSnapshot,
   buildPreviewDoctorChecks,
@@ -86,6 +91,8 @@ import {
 } from "./mockTraffic";
 
 export { DEFAULT_BREAKPOINT_CONFIG, encodeUint8ArrayToBase64, previewPickedFiles };
+
+const MAX_PREVIEW_EVICTED_ARCHIVE = 5_000;
 
 export function triggerBrowserDownload(
   bytes: Uint8Array,
@@ -564,21 +571,21 @@ export class BrowserPreviewEngine {
   constructor() {
     if (typeof window !== "undefined") {
       try {
-        const rawAuto = window.localStorage.getItem(
-          "fluxproxy.autoSystemProxy.v1"
+        const rawAuto = readStorageItemWithFallback(
+          STORAGE_KEYS.proxyAutoSystemProxy
         );
         if (rawAuto !== null) {
           this.autoSystemProxy = Boolean(JSON.parse(rawAuto));
           this.systemProxyEnabled = this.running && this.autoSystemProxy;
         }
-        const rawBindMode = window.localStorage.getItem(
-          "fluxproxy.bindMode.v1"
+        const rawBindMode = readStorageItemWithFallback(
+          STORAGE_KEYS.proxyBindMode
         );
-        const rawSpecificIp = window.localStorage.getItem(
-          "fluxproxy.specificBindIp.v1"
+        const rawSpecificIp = readStorageItemWithFallback(
+          STORAGE_KEYS.proxySpecificBindIp
         );
-        const rawAlsoLoopback = window.localStorage.getItem(
-          "fluxproxy.alsoBindLoopback.v1"
+        const rawAlsoLoopback = readStorageItemWithFallback(
+          STORAGE_KEYS.proxyAlsoBindLoopback
         );
         if (rawSpecificIp !== null) {
           const parsedIp = JSON.parse(rawSpecificIp);
@@ -604,16 +611,16 @@ export class BrowserPreviewEngine {
             }
           }
         } else {
-          const rawRemote = window.localStorage.getItem(
-            "fluxproxy.allowRemote.v1"
+          const rawRemote = readStorageItemWithFallback(
+            STORAGE_KEYS.proxyAllowRemote
           );
           if (rawRemote !== null) {
             this.bindMode = Boolean(JSON.parse(rawRemote)) ? "all" : "loopback";
           }
         }
         this.syncDerivedBindState();
-        const rawLimit = window.localStorage.getItem(
-          "fluxproxy.sessionRetentionLimit.v1"
+        const rawLimit = readStorageItemWithFallback(
+          STORAGE_KEYS.proxyRetentionLimit
         );
         if (rawLimit !== null) {
           const parsedLimit = JSON.parse(rawLimit) as number | null;
@@ -626,8 +633,8 @@ export class BrowserPreviewEngine {
             this.sessionRetentionLimit = parsedLimit;
           }
         }
-        const rawDrop = window.localStorage.getItem(
-          "fluxproxy.dropNonMatching.v1"
+        const rawDrop = readStorageItemWithFallback(
+          STORAGE_KEYS.filtersDropNonMatching
         );
         if (rawDrop !== null) {
           this.filterConfig.dropNonMatchingOnCapture = Boolean(
@@ -640,7 +647,7 @@ export class BrowserPreviewEngine {
         if (rawClearDbOnExit !== null) {
           this.clearDbOnExit = Boolean(JSON.parse(rawClearDbOnExit));
         }
-        const rawPort = window.localStorage.getItem("fluxproxy.proxyPort.v1");
+        const rawPort = readStorageItemWithFallback(STORAGE_KEYS.proxyPort);
         if (rawPort !== null) {
           const parsedPort = Number(JSON.parse(rawPort));
           if (
@@ -651,8 +658,8 @@ export class BrowserPreviewEngine {
             this.port = parsedPort;
           }
         }
-        const rawAutoResp = window.localStorage.getItem(
-          "fluxproxy.autoResponder.v1"
+        const rawAutoResp = readStorageItemWithFallback(
+          STORAGE_KEYS.rulesAutoResponder
         );
         if (rawAutoResp !== null) {
           const parsedAutoResp = JSON.parse(rawAutoResp) as {
@@ -789,13 +796,26 @@ export class BrowserPreviewEngine {
     }
     const sortedIds = Array.from(this.store.keys()).sort((a, b) => a - b);
     const excess = sortedIds.length - this.sessionRetentionLimit;
+    const evictedIds: number[] = [];
     for (let i = 0; i < excess; i++) {
-      const evicted = this.store.get(sortedIds[i]);
+      const id = sortedIds[i];
+      const evicted = this.store.get(id);
       if (evicted) {
         this.evictedSqliteBytes += Math.max(512, evicted.summary.bodySize);
-        this.evictedSessionsArchive.set(sortedIds[i], evicted);
-        this.store.delete(sortedIds[i]);
+        this.evictedSessionsArchive.set(id, evicted);
+        this.store.delete(id);
+        this.offloadedBodies.delete(`${id}:req`);
+        this.offloadedBodies.delete(`${id}:resp`);
+        evictedIds.push(id);
       }
+    }
+    while (this.evictedSessionsArchive.size > MAX_PREVIEW_EVICTED_ARCHIVE) {
+      const oldestArchivedId = this.evictedSessionsArchive.keys().next().value;
+      if (oldestArchivedId === undefined) break;
+      this.evictedSessionsArchive.delete(oldestArchivedId);
+    }
+    if (evictedIds.length > 0) {
+      this.emitRemoved(evictedIds);
     }
   }
 
@@ -1647,27 +1667,19 @@ export class BrowserPreviewEngine {
   }
 
   private persistBindConfig(): void {
-    if (typeof window === "undefined") return;
-    try {
-      window.localStorage.setItem(
-        "fluxproxy.bindMode.v1",
-        JSON.stringify(this.bindMode)
-      );
-      window.localStorage.setItem(
-        "fluxproxy.specificBindIp.v1",
-        JSON.stringify(this.specificBindIp)
-      );
-      window.localStorage.setItem(
-        "fluxproxy.alsoBindLoopback.v1",
-        JSON.stringify(this.alsoBindLoopback)
-      );
-      window.localStorage.setItem(
-        "fluxproxy.allowRemote.v1",
-        JSON.stringify(this.allowRemote)
-      );
-    } catch {
-      // ignore storage errors
-    }
+    writeCanonicalStorageJson(STORAGE_KEYS.proxyBindMode, this.bindMode);
+    writeCanonicalStorageJson(
+      STORAGE_KEYS.proxySpecificBindIp,
+      this.specificBindIp
+    );
+    writeCanonicalStorageJson(
+      STORAGE_KEYS.proxyAlsoBindLoopback,
+      this.alsoBindLoopback
+    );
+    writeCanonicalStorageJson(
+      STORAGE_KEYS.proxyAllowRemote,
+      this.allowRemote
+    );
   }
 
   getStatus(): ProxyStatus {
@@ -1770,16 +1782,7 @@ export class BrowserPreviewEngine {
       throw new Error("Порт прокси должен быть целым числом от 1 до 65535");
     }
     this.port = port;
-    if (typeof window !== "undefined") {
-      try {
-        window.localStorage.setItem(
-          "fluxproxy.proxyPort.v1",
-          JSON.stringify(port)
-        );
-      } catch {
-        // ignore storage errors
-      }
-    }
+    writeCanonicalStorageJson(STORAGE_KEYS.proxyPort, port);
     this.emitStatusChanged();
     return this.getStatus();
   }
@@ -1882,7 +1885,7 @@ export class BrowserPreviewEngine {
     if (typeof window === "undefined") return;
     try {
       const raw = window.localStorage.getItem(
-        "fluxproxy.sqliteArchivePreview.v1"
+        PREVIEW_SQLITE_ARCHIVE_STORAGE_KEY
       );
       if (!raw) return;
       const archived = JSON.parse(raw) as SessionDetail[];
@@ -1899,7 +1902,7 @@ export class BrowserPreviewEngine {
       }
       if (changed) {
         window.localStorage.setItem(
-          "fluxproxy.sqliteArchivePreview.v1",
+          PREVIEW_SQLITE_ARCHIVE_STORAGE_KEY,
           JSON.stringify(archived)
         );
       }
@@ -1927,11 +1930,11 @@ export class BrowserPreviewEngine {
           (a, b) => a.summary.id - b.summary.id
         );
         window.localStorage.setItem(
-          "fluxproxy.sqliteArchivePreview.v1",
+          PREVIEW_SQLITE_ARCHIVE_STORAGE_KEY,
           JSON.stringify(payload)
         );
         window.localStorage.setItem(
-          "fluxproxy-sqlite-preview-count",
+          PREVIEW_SQLITE_COUNT_STORAGE_KEY,
           String(allDetails.length)
         );
       } catch {
@@ -1945,7 +1948,7 @@ export class BrowserPreviewEngine {
     if (typeof window !== "undefined") {
       try {
         const raw = window.localStorage.getItem(
-          "fluxproxy.sqliteArchivePreview.v1"
+          PREVIEW_SQLITE_ARCHIVE_STORAGE_KEY
         );
         if (raw) {
           const parsed = JSON.parse(raw) as SessionDetail[];
@@ -1967,25 +1970,30 @@ export class BrowserPreviewEngine {
   }
 
   clear() {
+    const removedIds = Array.from(this.store.keys());
     this.store.clear();
     this.offloadedBodies.clear();
     this.droppedSessionsCount = 0;
-    this.emitStorageStatsChanged();
+    if (removedIds.length > 0) {
+      this.emitRemoved(removedIds);
+    } else {
+      this.emitStorageStatsChanged();
+    }
   }
 
   deleteMany(ids: number[]): number {
-    let removed = 0;
+    const removedIds: number[] = [];
     for (const id of ids) {
       if (this.store.delete(id)) {
         this.offloadedBodies.delete(`${id}:req`);
         this.offloadedBodies.delete(`${id}:resp`);
-        removed += 1;
+        removedIds.push(id);
       }
     }
-    if (removed > 0) {
-      this.emitStorageStatsChanged();
+    if (removedIds.length > 0) {
+      this.emitRemoved(removedIds);
     }
-    return removed;
+    return removedIds.length;
   }
 
   setSessionRetentionLimit(limit: number | null) {
@@ -2125,18 +2133,10 @@ export class BrowserPreviewEngine {
   }
 
   private persistAutoResponderStorage() {
-    if (typeof window === "undefined") return;
-    try {
-      window.localStorage.setItem(
-        "fluxproxy.autoResponder.v1",
-        JSON.stringify({
-          enabled: this.autoResponderEnabled,
-          rules: this.rules,
-        })
-      );
-    } catch {
-      // ignore storage quota errors
-    }
+    writeCanonicalStorageJson(STORAGE_KEYS.rulesAutoResponder, {
+      enabled: this.autoResponderEnabled,
+      rules: this.rules,
+    });
   }
 
   isAutoResponderEnabled(): boolean {

@@ -1,10 +1,22 @@
 import React, { useMemo } from "react";
-import Editor, { type EditorProps } from "@monaco-editor/react";
+import type { EditorProps } from "@monaco-editor/react";
+import * as monacoFacade from "../lib/monaco";
 import {
   exceedsMonacoRenderLimit,
   getUtf8ByteLength,
 } from "../lib/monacoLimits";
 import { MonacoSizeGuardNotice } from "./MonacoSizeGuardNotice";
+
+const LazyMonacoEditor = React.lazy(async () => {
+  const [{ default: Editor }] = await Promise.all([
+    import("@monaco-editor/react"),
+    Object.prototype.hasOwnProperty.call(monacoFacade, "loadMonacoRuntime") &&
+    typeof monacoFacade.loadMonacoRuntime === "function"
+      ? monacoFacade.loadMonacoRuntime()
+      : Promise.resolve(),
+  ]);
+  return { default: Editor };
+});
 
 export interface SafeMonacoEditorProps extends Omit<EditorProps, "path"> {
   /** Required stable virtual URI (`MONACO_MODEL_PATHS.*` or `inmemory://fluxproxy/...`) to avoid leaked ITextModels. */
@@ -61,5 +73,15 @@ export const SafeMonacoEditor: React.FC<SafeMonacoEditorProps> = ({
     );
   }
 
-  return <Editor {...editorProps} path={path} value={value} />;
+  return (
+    <React.Suspense
+      fallback={
+        <div className="flex h-full w-full items-center justify-center bg-canvas text-xs text-muted">
+          Загрузка редактора…
+        </div>
+      }
+    >
+      <LazyMonacoEditor {...editorProps} path={path} value={value} />
+    </React.Suspense>
+  );
 };

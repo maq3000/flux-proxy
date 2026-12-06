@@ -12,6 +12,11 @@ import {
 import { formatBytes } from "../lib/formatters";
 import { getMonacoThemeName } from "../lib/monaco";
 import { MONACO_MODEL_PATHS } from "../lib/monacoLimits";
+import {
+  readStorageItemWithFallback,
+  STORAGE_KEYS,
+  writeCanonicalStorageItem,
+} from "../lib/storageKeys";
 import { SafeMonacoEditor } from "./SafeMonacoEditor";
 import { SectionHeader } from "./ui/SectionHeader";
 
@@ -23,26 +28,16 @@ interface CodeSnippetModalProps {
   onNotify?: (message: string) => void;
 }
 
-const TARGET_STORAGE_KEY = "fluxproxy.codeGenerator.target";
-
 function loadPersistedTargetId(): CodeGeneratorId {
-  try {
-    const raw = window.localStorage.getItem(TARGET_STORAGE_KEY);
-    if (raw && CODE_GENERATOR_TARGETS.some((t) => t.id === raw)) {
-      return raw as CodeGeneratorId;
-    }
-  } catch {
-    // ignore storage read errors
+  const raw = readStorageItemWithFallback(STORAGE_KEYS.uiCodeGeneratorTarget);
+  if (raw && CODE_GENERATOR_TARGETS.some((t) => t.id === raw)) {
+    return raw as CodeGeneratorId;
   }
   return "js-fetch";
 }
 
 function savePersistedTargetId(id: CodeGeneratorId): void {
-  try {
-    window.localStorage.setItem(TARGET_STORAGE_KEY, id);
-  } catch {
-    // ignore storage write errors
-  }
+  writeCanonicalStorageItem(STORAGE_KEYS.uiCodeGeneratorTarget, id);
 }
 
 export const CodeSnippetModal: React.FC<CodeSnippetModalProps> = ({

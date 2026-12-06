@@ -11,7 +11,7 @@
 Требования к результату:
 1. Выдавай **самодостаточный однофайловый код на Python 3**, готовый к вставке в редактор вкладки **Scripts (`Alt+5`)** (Python Scripting Engine).
 2. Предпочитай **только стандартную библиотеку Python 3** (`json`, `re`, `hmac`, `hashlib`, `base64`, `time`, `urllib.parse`, `collections` и т.д.). Используй сторонние `pip`-пакеты, только если пользователь прямо попросил об этом.
-3. Строго соблюдай приведённый ниже контракт движка FluxProxy (`src-tauri/src/scripting/python_runner.rs` и `src-tauri/src/proxy/server/http_handler.rs`). **Ничего не додумывай из API mitmproxy, FiddlerScript (C#/JScript.NET) или Charles.**
+3. Строго соблюдай приведённый ниже контракт движка FluxProxy (`src-tauri/src/scripting/python_runner.rs` и `src-tauri/src/proxy/server/http_handler/mod.rs`). **Ничего не додумывай из API mitmproxy, FiddlerScript (C#/JScript.NET) или Charles.**
 
 ---
 
@@ -88,10 +88,10 @@ request["mock_response"] = {
 }
 ```
 
-Правила для `mock_response`:
-- Всегда явно задавай `Content-Type` в `headers`, если клиент ожидает конкретный MIME-тип.
-- Не добавляй `Content-Length` и hop-by-hop заголовки (`Connection`, `Transfer-Encoding`) — FluxProxy вычисляет и фильтрует их сам.
-- В таблице трафика такая сессия получает бейдж `MOCK` и `matched_rule_id = "python-script"`.
+Правила для `mock_response` (`build_python_mock_detail` в `pipeline_stages.rs`):
+- Всегда явно задавай `Content-Type` в `headers`, если клиент ожидает конкретный MIME-тип: без него в summary сессии отображается fallback `application/json; charset=utf-8`, но на проводе заголовок `Content-Type` не синтезируется.
+- Не добавляй `Content-Length` и hop-by-hop заголовки (`Connection`, `Transfer-Encoding`) — `build_python_mock_detail` и `normalize_mock_response_body_and_headers` очищают устаревшие заголовки, применяют **Response Header Mutations**, принудительно удаляют тело для `HEAD` / `204` / `304` / `1xx` и пересчитывают `Content-Length`.
+- Для `Content-Type: text/event-stream*` автоматически парсятся SSE-события; тело захватывается до `64 MiB` (с оффлоадом `> 2 MiB` в SQLite), в таблице выставляются `is_mocked = true`, `matched_rule_id = "python-script"` и `tls_version` клиента с пометкой `MITM Python Mock`.
 
 ---
 
@@ -148,8 +148,8 @@ request["mock_response"] = {
                                     ──▶ Upstream (+ mTLS)
                                     ──▶ AutoResponder OverrideStatus
                                     ──▶ Header Mutations (Resp)
-                                    ──▶ [Пропуск on_response для SSE / video/* / audio/* / 206 / >2 MiB stream]
-                                    ──▶ Декомпрессия (gzip / deflate / br / zstd)
+                                    ──▶ [Пропуск on_response для SSE / video/* / audio/* / 206 / wire > 2 MiB (Content-Length & chunked spill)]
+                                    ──▶ Декомпрессия (gzip / deflate / br / zstd) + потолок 4 MiB
                                     ──▶ on_response(response, request)
                                     ──▶ Breakpoint After Response (Alt+F11 / bpafter)
                                     ──▶ Клиенту
@@ -163,9 +163,9 @@ request["mock_response"] = {
    - Server-Sent Events (`Content-Type: text/event-stream`);
    - медиапотоков (`Content-Type: video/*`, `audio/*`);
    - частичных ответов (`206 Partial Content`);
-   - ответов с `Content-Length > 2 MiB` (при отсутствии `zstd` и активного Response Breakpoint).
+   - ответы с **wire-размером `> 2 MiB`** (`BODY_OFFLOAD_THRESHOLD_BYTES = 2 097 152` байт): единый порог `ADR-09` для `Content-Length > 2 MiB`, `chunked`-потоков (seamless spill в стрим) и буферизованных `zstd`/breakpoint ответов с записью `WARN` в консоль.
    *(Для всех этих запросов `on_request` по-прежнему вызывается.)*
-4. **Лимит размера тела `4 MiB` (`4 194 304` байт):** если тело запроса или ответа превышает 4 MiB, соответствующий хук пропускается (fail-open).
+4. **Post-decompression потолок `4 MiB` (`MAX_SCRIPT_BODY_BYTES = 4 194 304` байт):** проверяется в `python_runner.rs` для тела `on_request` и **уже распакованного** тела `on_response` (если ответ `< 2 MiB` на проводе распаковался свыше `4 MiB`, `on_response` пропускается fail-open с `WARN`).
 5. **Лимит строки ответа IPC `16 MiB` (`MAX_IPC_RESPONSE_BYTES = 16 777 216` байт):** чрезмерный вывод в `stdout` (например, гигантский `print(...)` или модифицированное тело) прерывается по лимиту чтения, трафик пропускается fail-open, а воркер перезапускается.
 
 ---
@@ -291,11 +291,11 @@ def on_response(response, request):
 7. В `on_response` нет ручной распаковки `gzip`/`br`/`zstd`, а JSON-парсинг защищён от не-JSON/пустых тел.
 8. В коде нет `time.sleep()`, прямого вывода в `sys.__stdout__` и `if __name__ == "__main__":`.
 9. Если есть глобальные словари/кэши корреляции — их размер ограничен; если есть исходящие HTTP-запросы — отключён системный прокси и задан таймаут `<= 0.5` с.
-10. В пояснении пользователю кратко указано: нужно ли включать *Always inspect* для целевого домена, какие ограничения применимы (SSE/видео/`>4 MiB`, если релевантно) и напоминание нажать **Apply Script** (`Ctrl+Enter` / `Ctrl+S`) во вкладке **Scripts** (`Alt+5`).
+10. В пояснении пользователю кратко указано: нужно ли включать *Always inspect* для целевого домена, какие ограничения применимы (SSE/видео/`>2 MiB wire` или `>4 MiB decoded` для `on_response`, если релевантно) и напоминание нажать **Apply Script** (`Ctrl+Enter` / `Ctrl+S`) во вкладке **Scripts** (`Alt+5`).
 
 ---
 
 ### См. также
 - [🐍 Полное руководство пользователя по Python Scripting Engine (`PYTHON_SCRIPTING_GUIDE.md`)](PYTHON_SCRIPTING_GUIDE.md)
 - [⚡ Обзор проекта и быстрый старт (`README.md`)](README.md)
-- Исходный код движка: [`src-tauri/src/scripting/python_runner.rs`](src-tauri/src/scripting/python_runner.rs), [`src-tauri/src/proxy/server/http_handler.rs`](src-tauri/src/proxy/server/http_handler.rs)
+- Исходный код движка: [`src-tauri/src/scripting/python_runner.rs`](src-tauri/src/scripting/python_runner.rs), [`src-tauri/src/proxy/server/http_handler/mod.rs`](src-tauri/src/proxy/server/http_handler/mod.rs), [`src-tauri/src/proxy/server/pipeline_stages.rs`](src-tauri/src/proxy/server/pipeline_stages.rs)

@@ -3,9 +3,14 @@ import {
   DEFAULT_CLEAR_DB_ON_EXIT,
   DEFAULT_HOST_REMAP_RULES,
   DEFAULT_PYTHON_SCRIPT_CODE,
-  PREVIEW_CLEAR_DB_ON_EXIT_STORAGE_KEY,
 } from "../lib/appDefaults";
-import { warmSessionTimestampCache } from "../lib/requestStatistics";
+import {
+  hasStorageKeyWithFallback,
+  readStorageItemWithFallback,
+  readStorageJsonWithFallback,
+  STORAGE_KEYS,
+} from "../lib/storageKeys";
+import { warmSessionTimestampCache } from "../lib/timestampFormat";
 import { DEFAULT_BREAKPOINT_CONFIG } from "../types/proxy";
 import {
   DEFAULT_SESSION_RETENTION_LIMIT,
@@ -31,21 +36,21 @@ import {
 } from "../types/proxy";
 import type { FluxUserSettingsProfile } from "../types/settings";
 
-export const LS_AUTO_SYSPROXY_KEY = "fluxproxy.autoSystemProxy.v1";
-export const LS_ALLOW_REMOTE_KEY = "fluxproxy.allowRemote.v1";
-export const LS_BIND_MODE_KEY = "fluxproxy.bindMode.v1";
-export const LS_SPECIFIC_BIND_IP_KEY = "fluxproxy.specificBindIp.v1";
-export const LS_ALSO_BIND_LOOPBACK_KEY = "fluxproxy.alsoBindLoopback.v1";
-export const LS_PROXY_PORT_KEY = "fluxproxy.proxyPort.v1";
-export const LS_FOLLOW_TAIL_KEY = "fluxproxy.followTail.v1";
-export const LS_BREAKPOINT_CFG_KEY = "fluxproxy.breakpointConfig.v1";
-export const LS_RETENTION_LIMIT_KEY = "fluxproxy.sessionRetentionLimit.v1";
-export const LS_DROP_NON_MATCHING_KEY = "fluxproxy.dropNonMatching.v1";
-export const LS_CLEAR_DB_ON_EXIT_KEY = PREVIEW_CLEAR_DB_ON_EXIT_STORAGE_KEY;
-export const LS_HOST_REMAP_RULES_KEY = "fluxproxy-host-remap-rules-v1";
-export const LS_THROTTLE_CONFIG_KEY = "fluxproxy-throttle-config-v1";
-export const LS_UPSTREAM_PROXY_CONFIG_KEY = "fluxproxy-upstream-proxy-config-v1";
-export const LS_UPSTREAM_TIMEOUTS_KEY = "fluxproxy-upstream-timeouts-v1";
+export const LS_AUTO_SYSPROXY_KEY = STORAGE_KEYS.proxyAutoSystemProxy;
+export const LS_ALLOW_REMOTE_KEY = STORAGE_KEYS.proxyAllowRemote;
+export const LS_BIND_MODE_KEY = STORAGE_KEYS.proxyBindMode;
+export const LS_SPECIFIC_BIND_IP_KEY = STORAGE_KEYS.proxySpecificBindIp;
+export const LS_ALSO_BIND_LOOPBACK_KEY = STORAGE_KEYS.proxyAlsoBindLoopback;
+export const LS_PROXY_PORT_KEY = STORAGE_KEYS.proxyPort;
+export const LS_FOLLOW_TAIL_KEY = STORAGE_KEYS.proxyFollowTail;
+export const LS_BREAKPOINT_CFG_KEY = STORAGE_KEYS.rulesBreakpoints;
+export const LS_RETENTION_LIMIT_KEY = STORAGE_KEYS.proxyRetentionLimit;
+export const LS_DROP_NON_MATCHING_KEY = STORAGE_KEYS.filtersDropNonMatching;
+export const LS_CLEAR_DB_ON_EXIT_KEY = STORAGE_KEYS.proxyClearDbOnExit;
+export const LS_HOST_REMAP_RULES_KEY = STORAGE_KEYS.proxyHostRemapRules;
+export const LS_THROTTLE_CONFIG_KEY = STORAGE_KEYS.proxyThrottleConfig;
+export const LS_UPSTREAM_PROXY_CONFIG_KEY = STORAGE_KEYS.proxyUpstreamProxy;
+export const LS_UPSTREAM_TIMEOUTS_KEY = STORAGE_KEYS.proxyUpstreamTimeouts;
 
 function sanitizeUpstreamTimeoutsForStore(
   raw: Partial<UpstreamTimeoutConfig> | null | undefined
@@ -114,25 +119,18 @@ export interface PersistedBindConfig {
 }
 
 export function loadProxyJson<T>(key: string, fallback: T): T {
-  if (typeof window === "undefined") return fallback;
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+  return readStorageJsonWithFallback(key, fallback);
 }
 
 export function loadPersistedBindConfig(): PersistedBindConfig | null {
   if (typeof window === "undefined") return null;
   try {
-    const rawMode = window.localStorage.getItem(LS_BIND_MODE_KEY);
-    const rawSpecificIp = window.localStorage.getItem(LS_SPECIFIC_BIND_IP_KEY);
-    const rawAlsoLoopback = window.localStorage.getItem(
+    const rawMode = readStorageItemWithFallback(LS_BIND_MODE_KEY);
+    const rawSpecificIp = readStorageItemWithFallback(LS_SPECIFIC_BIND_IP_KEY);
+    const rawAlsoLoopback = readStorageItemWithFallback(
       LS_ALSO_BIND_LOOPBACK_KEY
     );
-    const rawLegacyRemote = window.localStorage.getItem(LS_ALLOW_REMOTE_KEY);
+    const rawLegacyRemote = readStorageItemWithFallback(LS_ALLOW_REMOTE_KEY);
 
     if (rawMode === null && rawLegacyRemote === null) {
       return null;
@@ -229,7 +227,7 @@ export function persistBindConfigToLocalStorage(statusObj: ProxyStatus): void {
 export function loadPersistedProxyPort(): number | null {
   if (typeof window === "undefined") return null;
   try {
-    const raw = window.localStorage.getItem(LS_PROXY_PORT_KEY);
+    const raw = readStorageItemWithFallback(LS_PROXY_PORT_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as unknown;
     if (
@@ -249,7 +247,7 @@ export function loadPersistedProxyPort(): number | null {
 export function loadPersistedRetentionLimit(): number | null {
   if (typeof window === "undefined") return DEFAULT_SESSION_RETENTION_LIMIT;
   try {
-    const raw = window.localStorage.getItem(LS_RETENTION_LIMIT_KEY);
+    const raw = readStorageItemWithFallback(LS_RETENTION_LIMIT_KEY);
     if (raw === null) return DEFAULT_SESSION_RETENTION_LIMIT;
     const parsed = JSON.parse(raw) as unknown;
     if (parsed === null) return null;
@@ -263,12 +261,7 @@ export function loadPersistedRetentionLimit(): number | null {
 }
 
 function readHasPersistedClearDbOnExit(): boolean {
-  if (typeof window === "undefined") return false;
-  try {
-    return window.localStorage.getItem(LS_CLEAR_DB_ON_EXIT_KEY) !== null;
-  } catch {
-    return false;
-  }
+  return hasStorageKeyWithFallback(LS_CLEAR_DB_ON_EXIT_KEY);
 }
 
 function buildInitialStatusFromStorage(): ProxyStatus {

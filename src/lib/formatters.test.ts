@@ -174,6 +174,8 @@ describe("formatters — buildCurlCommand POSIX shell escaping", () => {
     const headCmd = buildCurlCommand(
       makeDetail({ method: "head" }, { requestBodyText: "ignored" })
     );
+    expect(headCmd).toContain("-I");
+    expect(headCmd).not.toMatch(/\s-X\b/);
     expect(headCmd).not.toContain("--data-raw");
   });
 
@@ -299,6 +301,29 @@ describe("formatters — query, cookies, raw HTTP messages & MIME extensions", (
     );
     expect(buildFullRawHttpMessage(h2Detail)).toContain("\r\n\r\nHTTP/2 201");
     expect(statusReasonPhrase(418)).toBe("Response");
+    expect(statusReasonPhrase(499)).toBe("Client Closed Request");
+
+    // Host header already present (lowercase) must not emit duplicate Host line
+    const dupHostDetail = makeDetail(
+      { host: "api.example.com" },
+      {
+        requestHeaders: [
+          { name: "host", value: "api.example.com:8443" },
+          { name: "Accept", value: "application/json" },
+        ],
+      }
+    );
+    const reqBlockWithHost = buildHeadersBlock(dupHostDetail, "request");
+    expect(reqBlockWithHost.match(/^host:/gim)).toHaveLength(1);
+    expect(reqBlockWithHost).toContain("host: api.example.com:8443");
+
+    const missingHostDetail = makeDetail(
+      { host: "api.example.com" },
+      { requestHeaders: [{ name: "Accept", value: "application/json" }] }
+    );
+    const reqBlockWithoutHost = buildHeadersBlock(missingHostDetail, "request");
+    expect(reqBlockWithoutHost.match(/^Host:/gm)).toHaveLength(1);
+    expect(reqBlockWithoutHost).toContain("Host: api.example.com");
   });
 
   it("maps MIME types to file extensions and suggests body filenames", () => {

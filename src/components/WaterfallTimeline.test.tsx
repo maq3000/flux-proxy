@@ -348,4 +348,56 @@ describe("WaterfallTimeline", () => {
       cancelRafSpy.mockRestore();
     }
   });
+
+  it("supports Shift+Click range selection, Ctrl+A select all, Escape collapse, and Shift+ArrowDown navigation", () => {
+    const sessions = createSessionsFixture();
+    const onSelectSession = vi.fn();
+    const onSelectSessionRange = vi.fn();
+    const onSelectAllSessions = vi.fn();
+
+    const { container } = render(
+      <WaterfallTimeline
+        sessions={sessions}
+        selectedId={1}
+        selectedIds={[1, 2]}
+        onSelectSession={onSelectSession}
+        onToggleSelectSession={vi.fn()}
+        onSelectSessionRange={onSelectSessionRange}
+        onSelectAllSessions={onSelectAllSessions}
+      />
+    );
+
+    const row3 = container.querySelector<HTMLDivElement>(
+      '[data-waterfall-row="3"]'
+    );
+    expect(row3).toBeTruthy();
+    fireEvent.click(row3!, { shiftKey: true });
+    expect(onSelectSessionRange).toHaveBeenCalledWith(
+      3,
+      expect.arrayContaining([expect.objectContaining({ id: 3 })])
+    );
+
+    const bar2 = container.querySelector<HTMLButtonElement>(
+      '[data-waterfall-bar="2"]'
+    );
+    expect(bar2).toBeTruthy();
+    fireEvent.click(bar2!, { shiftKey: true });
+    expect(onSelectSessionRange).toHaveBeenCalledWith(
+      2,
+      expect.arrayContaining([expect.objectContaining({ id: 2 })])
+    );
+
+    const timeline = screen.getByLabelText("Waterfall Timeline");
+    fireEvent.keyDown(timeline, { key: "a", ctrlKey: true });
+    expect(onSelectAllSessions).toHaveBeenCalledWith([1, 2, 3]);
+
+    fireEvent.keyDown(timeline, { key: "ArrowDown", shiftKey: true });
+    expect(onSelectSessionRange).toHaveBeenCalledWith(
+      2,
+      expect.arrayContaining([expect.objectContaining({ id: 2 })])
+    );
+
+    fireEvent.keyDown(timeline, { key: "Escape" });
+    expect(onSelectSession).toHaveBeenCalledWith(1);
+  });
 });

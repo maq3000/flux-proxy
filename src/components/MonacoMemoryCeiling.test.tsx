@@ -1,4 +1,10 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_MONACO_RENDER_BYTES, MONACO_MODEL_PATHS } from "../lib/monacoLimits";
 import type { SessionDetail } from "../types/proxy";
@@ -107,7 +113,7 @@ function makeDetail(id: number, respText: string): SessionDetail {
 }
 
 describe("WebView2 / Monaco static memory ceiling [VER-03]", () => {
-  it("reuses a single fixed Monaco path URI across 100 rapid session switches in SessionInspector", () => {
+  it("reuses a single fixed Monaco path URI across 100 rapid session switches in SessionInspector", async () => {
     const first = makeDetail(1, '{"seq":1}');
     const { rerender } = render(
       <SessionInspector
@@ -116,6 +122,7 @@ describe("WebView2 / Monaco static memory ceiling [VER-03]", () => {
         onSendToComposer={vi.fn()}
       />
     );
+    await screen.findByTestId("monaco-editor-mock");
 
     for (let id = 2; id <= 100; id++) {
       rerender(
@@ -127,13 +134,15 @@ describe("WebView2 / Monaco static memory ceiling [VER-03]", () => {
       );
     }
 
-    expect(recordedEditorPaths.length).toBeGreaterThanOrEqual(100);
+    await waitFor(() => {
+      expect(recordedEditorPaths.length).toBeGreaterThanOrEqual(100);
+    });
     expect(new Set(recordedEditorPaths)).toEqual(
       new Set([MONACO_MODEL_PATHS.inspectorResponseJson])
     );
   });
 
-  it("uses fixed originalModelPath and modifiedModelPath across SessionDiffView pair changes", () => {
+  it("uses fixed originalModelPath and modifiedModelPath across SessionDiffView pair changes", async () => {
     const onSwapPair = vi.fn();
     const { rerender } = render(
       <SessionDiffView
@@ -143,6 +152,7 @@ describe("WebView2 / Monaco static memory ceiling [VER-03]", () => {
         onSwapPair={onSwapPair}
       />
     );
+    await screen.findByTestId("monaco-diff-editor-mock");
 
     for (let i = 3; i <= 10; i += 2) {
       rerender(
@@ -155,7 +165,9 @@ describe("WebView2 / Monaco static memory ceiling [VER-03]", () => {
       );
     }
 
-    expect(recordedDiffPaths.length).toBeGreaterThanOrEqual(5);
+    await waitFor(() => {
+      expect(recordedDiffPaths.length).toBeGreaterThanOrEqual(5);
+    });
     for (const entry of recordedDiffPaths) {
       expect(entry.originalModelPath).toBe(MONACO_MODEL_PATHS.diffOriginal);
       expect(entry.modifiedModelPath).toBe(MONACO_MODEL_PATHS.diffModified);

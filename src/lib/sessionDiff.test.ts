@@ -188,4 +188,71 @@ describe("sessionDiff — hexToRgba & buildSessionDiffBundle", () => {
     expect(bundle.response.modified).toContain("[Binary payload:");
     expect(bundle.full.original).toContain("# Comment: Baseline");
   });
+
+  it("never marks unloaded offloaded bodies as identical and flags offloadedSides", () => {
+    const baseSummary = makeSession().summary;
+    const left: SessionDetail = {
+      ...makeSession({
+        requestBodyText: null,
+        responseBodyText: null,
+        requestBodyBase64: "",
+        responseBodyBase64: "",
+      }),
+      summary: { ...baseSummary, id: 10 },
+      requestBodyOffloaded: true,
+      bodyOffloaded: true,
+    };
+    const right: SessionDetail = {
+      ...makeSession({
+        requestBodyText: null,
+        responseBodyText: null,
+        requestBodyBase64: "",
+        responseBodyBase64: "",
+      }),
+      summary: { ...baseSummary, id: 11 },
+      requestBodyOffloaded: true,
+      bodyOffloaded: true,
+    };
+
+    const bundle = buildSessionDiffBundle(left, right, {
+      sortKeysAndHeaders: false,
+      ignoreVolatileHeaders: false,
+    });
+    expect(bundle.request.hasDiff).toBe(true);
+    expect(bundle.request.offloadedSides).toEqual({
+      leftRequest: true,
+      rightRequest: true,
+    });
+    expect(bundle.response.hasDiff).toBe(true);
+    expect(bundle.response.offloadedSides).toEqual({
+      leftResponse: true,
+      rightResponse: true,
+    });
+    expect(bundle.full.hasDiff).toBe(true);
+    expect(bundle.full.offloadedSides).toEqual({
+      leftRequest: true,
+      rightRequest: true,
+      leftResponse: true,
+      rightResponse: true,
+    });
+    expect(bundle.response.original).toContain("выгружено в SQLite");
+
+    const rightLoaded: SessionDetail = {
+      ...makeSession({
+        responseBodyText: '{"loaded":true}',
+      }),
+      summary: { ...baseSummary, id: 12 },
+      bodyOffloaded: false,
+      requestBodyOffloaded: false,
+    };
+    const mixed = buildSessionDiffBundle(left, rightLoaded, {
+      sortKeysAndHeaders: false,
+      ignoreVolatileHeaders: false,
+    });
+    expect(mixed.response.hasDiff).toBe(true);
+    expect(mixed.response.offloadedSides).toEqual({
+      leftResponse: true,
+      rightResponse: false,
+    });
+  });
 });

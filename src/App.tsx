@@ -9,9 +9,18 @@ import { TopToolbar } from "./components/TopToolbar";
 import type { TrafficStatisticsScope } from "./components/TrafficStatisticsModal";
 import { ContextMenuProvider } from "./components/ui/ContextMenu";
 import { AppModals } from "./components/workspaces/AppModals";
-import { CommandPaletteContainer } from "./components/workspaces/CommandPaletteContainer";
 import { SecondaryWorkspaces } from "./components/workspaces/SecondaryWorkspaces";
-import { SessionDiffWorkspace } from "./components/workspaces/SessionDiffWorkspace";
+
+const CommandPaletteContainer = React.lazy(() =>
+  import("./components/workspaces/CommandPaletteContainer").then((m) => ({
+    default: m.CommandPaletteContainer,
+  }))
+);
+const SessionDiffWorkspace = React.lazy(() =>
+  import("./components/workspaces/SessionDiffWorkspace").then((m) => ({
+    default: m.SessionDiffWorkspace,
+  }))
+);
 import { StatusFooter } from "./components/workspaces/StatusFooter";
 import { TrafficWorkspace } from "./components/workspaces/TrafficWorkspace";
 import { useAutomationSync } from "./hooks/useAutomationSync";
@@ -19,11 +28,7 @@ import { useContextMenu } from "./hooks/useContextMenu";
 import { useGlobalShortcuts } from "./hooks/useGlobalShortcuts";
 import { useProxySessionController } from "./hooks/useProxySessions";
 import { useStoreGlobalSync } from "./hooks/useStoreGlobalSync";
-import {
-  requestFromComposedRequest,
-  requestFromSessionDetail,
-  type CodeGenRequest,
-} from "./lib/codeGenerators";
+import type { CodeGenRequest } from "./lib/codeGenerators";
 import {
   buildEditableInputMenuItems,
   buildFooterContextMenu,
@@ -35,16 +40,8 @@ import {
   shouldPreserveNativeContextMenu,
 } from "./lib/contextMenuBuilders";
 import { buildCurlCommand, buildHeadersBlock } from "./lib/formatters";
-import {
-  applySettingsProfile,
-  buildSettingsImportPreview,
-  exportCurrentSettingsProfile,
-  isLikelyFluxSettingsProfile,
-  loadPersistedSanitizationOptions,
-  parseAndValidateSettingsJsonText,
-  registerLiveSettingsSnapshotGetter,
-  resetAllSettingsToDefault,
-} from "./lib/settingsManager";
+import { registerLiveSettingsSnapshotGetter } from "./lib/settings/liveSnapshot";
+import { loadPersistedSanitizationOptions } from "./lib/settings/schema";
 import { isTauriRuntime, proxyBridge } from "./lib/tauriBridge";
 import { getFilteredSessionsSnapshot } from "./lib/trafficFilter";
 import { findSessionById, useProxyStore } from "./stores/proxyStore";
@@ -533,8 +530,12 @@ const AppContent: React.FC = () => {
   }, [openPreferencesAt]);
 
   const openImportPreviewFromJsonText = useCallback(
-    (jsonText: string, fileName = "pasted-settings.json") => {
+    async (jsonText: string, fileName = "pasted-settings.json") => {
       try {
+        const {
+          parseAndValidateSettingsJsonText,
+          buildSettingsImportPreview,
+        } = await import("./lib/settingsManager");
         const report = parseAndValidateSettingsJsonText(jsonText);
         const preview = buildSettingsImportPreview(report.profile, {
           fileName,
@@ -555,6 +556,9 @@ const AppContent: React.FC = () => {
 
   const handleExportSettingsProfile = useCallback(async () => {
     try {
+      const { exportCurrentSettingsProfile } = await import(
+        "./lib/settingsManager"
+      );
       const exported = await exportCurrentSettingsProfile();
       if (exported) {
         showToast(
@@ -585,7 +589,7 @@ const AppContent: React.FC = () => {
       if (!chosenPath) return;
       const baseName = chosenPath.split(/[\\/]/).pop() ?? chosenPath;
       const jsonText = await proxyBridge.readSettingsJsonFile(chosenPath);
-      openImportPreviewFromJsonText(jsonText, baseName);
+      await openImportPreviewFromJsonText(jsonText, baseName);
     } catch (err) {
       showToast(
         `⚠️ Ошибка чтения файла настроек: ${
@@ -601,6 +605,7 @@ const AppContent: React.FC = () => {
       const { profile, preview } = pendingImportState;
       const trustScript = Boolean(options?.trustImportedPythonScript);
       try {
+        const { applySettingsProfile } = await import("./lib/settingsManager");
         await applySettingsProfile(profile, {
           trustImportedPythonScript: trustScript,
         });
@@ -628,6 +633,9 @@ const AppContent: React.FC = () => {
   const handleResetAllSettings = useCallback(
     async () => {
       try {
+        const { resetAllSettingsToDefault } = await import(
+          "./lib/settingsManager"
+        );
         const didReset = await resetAllSettingsToDefault({ skipConfirm: true });
         if (didReset) {
           showToast(
@@ -690,12 +698,15 @@ const AppContent: React.FC = () => {
                 try {
                   const text = await proxyBridge.readSettingsJsonFile(filePath);
                   if (/fluxproxy[-_]?settings/i.test(baseName)) {
-                    openImportPreviewFromJsonText(text, baseName);
+                    await openImportPreviewFromJsonText(text, baseName);
                     continue;
                   }
                   const parsed = JSON.parse(text) as unknown;
+                  const { isLikelyFluxSettingsProfile } = await import(
+                    "./lib/settingsManager"
+                  );
                   if (isLikelyFluxSettingsProfile(parsed)) {
-                    openImportPreviewFromJsonText(text, baseName);
+                    await openImportPreviewFromJsonText(text, baseName);
                     continue;
                   }
                 } catch {
@@ -800,12 +811,15 @@ const AppContent: React.FC = () => {
             try {
               const text = await file.text();
               if (/fluxproxy[-_]?settings/i.test(file.name)) {
-                openImportPreviewFromJsonText(text, file.name);
+                await openImportPreviewFromJsonText(text, file.name);
                 continue;
               }
               const parsed = JSON.parse(text) as unknown;
+              const { isLikelyFluxSettingsProfile } = await import(
+                "./lib/settingsManager"
+              );
               if (isLikelyFluxSettingsProfile(parsed)) {
-                openImportPreviewFromJsonText(text, file.name);
+                await openImportPreviewFromJsonText(text, file.name);
                 continue;
               }
             } catch {
@@ -1175,6 +1189,7 @@ const AppContent: React.FC = () => {
         showToast(`Не удалось загрузить данные сессии #${sessionId}`);
         return;
       }
+      const { requestFromSessionDetail } = await import("./lib/codeGenerators");
       setCodeSnippetRequest(requestFromSessionDetail(detail));
       setCodeSnippetModalOpen(true);
     },
@@ -1182,11 +1197,14 @@ const AppContent: React.FC = () => {
   );
 
   const openCodeGeneratorForComposerDraft = useCallback(
-    (draft: ComposedRequest) => {
+    async (draft: ComposedRequest) => {
       if (!draft.url.trim()) {
         showToast("Укажите URL запроса для генерации клиентского кода");
         return;
       }
+      const { requestFromComposedRequest } = await import(
+        "./lib/codeGenerators"
+      );
       setCodeSnippetRequest(requestFromComposedRequest(draft));
       setCodeSnippetModalOpen(true);
     },
@@ -2303,17 +2321,21 @@ const AppContent: React.FC = () => {
             />
 
             {/* Tab 6: Session Diff */}
-            <SessionDiffWorkspace
-              isActive={activeSection === "diff"}
-              visited={visitedSections.diff}
-              diffTabPairIds={diffTabPairIds}
-              setDiffTabPairIds={setDiffTabPairIds}
-              onBackToTraffic={() => setActiveSection("traffic")}
-              onSelectPair={handleSelectDiffTabPair}
-              onSwapPair={handleSwapDiffTabPair}
-              onAnnotateSession={onAnnotateSingleSession}
-              onNotify={showToast}
-            />
+            {visitedSections.diff && (
+              <React.Suspense fallback={null}>
+                <SessionDiffWorkspace
+                  isActive={activeSection === "diff"}
+                  visited={visitedSections.diff}
+                  diffTabPairIds={diffTabPairIds}
+                  setDiffTabPairIds={setDiffTabPairIds}
+                  onBackToTraffic={() => setActiveSection("traffic")}
+                  onSelectPair={handleSelectDiffTabPair}
+                  onSwapPair={handleSwapDiffTabPair}
+                  onAnnotateSession={onAnnotateSingleSession}
+                  onNotify={showToast}
+                />
+              </React.Suspense>
+            )}
           </main>
         </div>
       </div>
@@ -2442,78 +2464,82 @@ const AppContent: React.FC = () => {
         showToast={showToast}
       />
 
-      <CommandPaletteContainer
-        open={paletteOpen}
-        onClose={onClosePalette}
-        status={status}
-        selectedId={selectedId}
-        effectiveSelectedIds={effectiveSelectedIds}
-        activePresetId={activePresetId}
-        activeFilterBadgeCount={activeFilterBadgeCount}
-        activeTargetHostsCount={activeTargetHostsCount}
-        enabledTlsBypassCount={enabledTlsBypassCount}
-        compiledHostListActiveCount={compiledHostList.activeCount}
-        isForceNoCacheActive={isForceNoCacheActive}
-        breakpointConfig={breakpointConfig}
-        pausedBreakpoints={pausedBreakpoints}
-        dropNonMatching={dropNonMatching}
-        sessionRetentionLimit={sessionRetentionLimit}
-        trafficViewMode={trafficViewMode}
-        activeHostRemapCount={activeHostRemapCount}
-        upstreamProxyActiveLabel={upstreamProxyActiveLabel}
-        throttleConfig={throttleConfig}
-        toggleProxy={toggleProxy}
-        handleSelectAllSessions={onSelectAllSessionsMenu}
-        replaySessions={replaySessions}
-        loadSessionIntoComposer={loadSessionIntoComposer}
-        deleteSessions={deleteSessions}
-        clearAllSessions={clearAllSessions}
-        copySessionAsCurl={copySessionAsCurl}
-        openCodeGeneratorForSession={openCodeGeneratorForSession}
-        openDiffWithPairSmart={openDiffWithPairSmart}
-        openAnnotationFor={openAnnotationFor}
-        unmarkSessions={unmarkSessions}
-        setActiveSection={setActiveSection}
-        setQuickCategory={setQuickCategory}
-        handleInspectInHex={handleInspectInHex}
-        handleOpenStatistics={handleOpenStatistics}
-        openTrafficStatisticsModal={openTrafficStatisticsModal}
-        handleSetTrafficViewMode={handleSetTrafficViewMode}
-        handleResetPanelLayout={handleResetPanelLayout}
-        setShortcutsModalOpen={setShortcutsModalOpen}
-        openPreferencesAt={openPreferencesAt}
-        openTextWizardAt={openTextWizardAt}
-        toggleBreakBeforeRequest={toggleBreakBeforeRequest}
-        toggleBreakAfterResponse={toggleBreakAfterResponse}
-        openBreakpointsAt={openBreakpointsAt}
-        disableAllBreakpoints={disableAllBreakpoints}
-        applyQuickExecBpu={applyQuickExecBpu}
-        toggleTlsInterceptMode={toggleTlsInterceptMode}
-        applyPreset={applyPreset}
-        toggleForceNoCache={toggleForceNoCache}
-        resetAdvancedFilters={resetAdvancedFilters}
-        toggleAllowRemote={toggleAllowRemote}
-        toggleSystemProxy={toggleSystemProxy}
-        generateStress10k={generateStress10k}
-        handleTogglePythonScript={handleTogglePythonScript}
-        setCertModalOpen={setCertModalOpen}
-        handleChangeThrottleConfig={handleChangeThrottleConfig}
-        exportAllSessionsAs={exportAllSessionsAs}
-        exportSelectedSessionsAs={exportSelectedSessionsAs}
-        openSanitizedExportModal={openSanitizedExportModal}
-        openOpenApiExportModal={onOpenOpenApiExport}
-        importArchiveDialog={importArchiveDialog}
-        saveToSqlite={saveToSqlite}
-        loadFromSqlite={loadFromSqlite}
-        setConfirmSqlitePurgeOpen={setConfirmSqlitePurgeOpen}
-        toggleDropNonMatching={toggleDropNonMatching}
-        setSessionRetentionLimit={setSessionRetentionLimit}
-        handleOpenCustomRetentionLimit={handleOpenCustomRetentionLimit}
-        handleExportSettingsProfile={handleExportSettingsProfile}
-        handleImportSettingsProfileDialog={handleImportSettingsProfileDialog}
-        onRequestResetAllSettings={onRequestResetAllSettings}
-        showToast={showToast}
-      />
+      {paletteOpen && (
+        <React.Suspense fallback={null}>
+          <CommandPaletteContainer
+            open={paletteOpen}
+            onClose={onClosePalette}
+            status={status}
+            selectedId={selectedId}
+            effectiveSelectedIds={effectiveSelectedIds}
+            activePresetId={activePresetId}
+            activeFilterBadgeCount={activeFilterBadgeCount}
+            activeTargetHostsCount={activeTargetHostsCount}
+            enabledTlsBypassCount={enabledTlsBypassCount}
+            compiledHostListActiveCount={compiledHostList.activeCount}
+            isForceNoCacheActive={isForceNoCacheActive}
+            breakpointConfig={breakpointConfig}
+            pausedBreakpoints={pausedBreakpoints}
+            dropNonMatching={dropNonMatching}
+            sessionRetentionLimit={sessionRetentionLimit}
+            trafficViewMode={trafficViewMode}
+            activeHostRemapCount={activeHostRemapCount}
+            upstreamProxyActiveLabel={upstreamProxyActiveLabel}
+            throttleConfig={throttleConfig}
+            toggleProxy={toggleProxy}
+            handleSelectAllSessions={onSelectAllSessionsMenu}
+            replaySessions={replaySessions}
+            loadSessionIntoComposer={loadSessionIntoComposer}
+            deleteSessions={deleteSessions}
+            clearAllSessions={clearAllSessions}
+            copySessionAsCurl={copySessionAsCurl}
+            openCodeGeneratorForSession={openCodeGeneratorForSession}
+            openDiffWithPairSmart={openDiffWithPairSmart}
+            openAnnotationFor={openAnnotationFor}
+            unmarkSessions={unmarkSessions}
+            setActiveSection={setActiveSection}
+            setQuickCategory={setQuickCategory}
+            handleInspectInHex={handleInspectInHex}
+            handleOpenStatistics={handleOpenStatistics}
+            openTrafficStatisticsModal={openTrafficStatisticsModal}
+            handleSetTrafficViewMode={handleSetTrafficViewMode}
+            handleResetPanelLayout={handleResetPanelLayout}
+            setShortcutsModalOpen={setShortcutsModalOpen}
+            openPreferencesAt={openPreferencesAt}
+            openTextWizardAt={openTextWizardAt}
+            toggleBreakBeforeRequest={toggleBreakBeforeRequest}
+            toggleBreakAfterResponse={toggleBreakAfterResponse}
+            openBreakpointsAt={openBreakpointsAt}
+            disableAllBreakpoints={disableAllBreakpoints}
+            applyQuickExecBpu={applyQuickExecBpu}
+            toggleTlsInterceptMode={toggleTlsInterceptMode}
+            applyPreset={applyPreset}
+            toggleForceNoCache={toggleForceNoCache}
+            resetAdvancedFilters={resetAdvancedFilters}
+            toggleAllowRemote={toggleAllowRemote}
+            toggleSystemProxy={toggleSystemProxy}
+            generateStress10k={generateStress10k}
+            handleTogglePythonScript={handleTogglePythonScript}
+            setCertModalOpen={setCertModalOpen}
+            handleChangeThrottleConfig={handleChangeThrottleConfig}
+            exportAllSessionsAs={exportAllSessionsAs}
+            exportSelectedSessionsAs={exportSelectedSessionsAs}
+            openSanitizedExportModal={openSanitizedExportModal}
+            openOpenApiExportModal={onOpenOpenApiExport}
+            importArchiveDialog={importArchiveDialog}
+            saveToSqlite={saveToSqlite}
+            loadFromSqlite={loadFromSqlite}
+            setConfirmSqlitePurgeOpen={setConfirmSqlitePurgeOpen}
+            toggleDropNonMatching={toggleDropNonMatching}
+            setSessionRetentionLimit={setSessionRetentionLimit}
+            handleOpenCustomRetentionLimit={handleOpenCustomRetentionLimit}
+            handleExportSettingsProfile={handleExportSettingsProfile}
+            handleImportSettingsProfileDialog={handleImportSettingsProfileDialog}
+            onRequestResetAllSettings={onRequestResetAllSettings}
+            showToast={showToast}
+          />
+        </React.Suspense>
+      )}
     </div>
   );
 };

@@ -28,6 +28,10 @@ import {
 } from "../appDefaults";
 import { proxyBridge } from "../tauriBridge";
 import {
+  hasStorageKeyWithFallback,
+  readStorageItemWithFallback,
+} from "../storageKeys";
+import {
   buildCaptureHostListPayload,
   buildHostListSyncPayload,
   buildNoiseThresholdsSyncPayload,
@@ -80,25 +84,12 @@ import {
   sanitizeUpstreamTimeoutConfig,
 } from "./schema";
 import { validateAndMigrateSettingsProfile } from "./migrations";
+import {
+  getLiveSettingsSnapshot,
+  registerLiveSettingsSnapshotGetter,
+} from "./liveSnapshot";
 
-type LiveSettingsSnapshotGetter = () => Partial<FluxUserSettingsProfile>;
-let liveSnapshotGetter: LiveSettingsSnapshotGetter | null = null;
-
-/**
- * Allows the root React application to register a live state reader so
- * `exportCurrentSettingsProfile()` always captures the latest in-memory hook state
- * alongside persisted `localStorage` entries.
- */
-export function registerLiveSettingsSnapshotGetter(
-  getter: LiveSettingsSnapshotGetter | null
-): () => void {
-  liveSnapshotGetter = getter;
-  return () => {
-    if (liveSnapshotGetter === getter) {
-      liveSnapshotGetter = null;
-    }
-  };
-}
+export { registerLiveSettingsSnapshotGetter };
 
 /**
  * Gathers all current settings from live React hooks (when mounted) and
@@ -107,19 +98,15 @@ export function registerLiveSettingsSnapshotGetter(
 export function collectCurrentSettingsProfile(): FluxUserSettingsProfile {
   const defaults = createDefaultSettingsProfile();
 
-  const rawTheme =
-    typeof window !== "undefined"
-      ? window.localStorage.getItem(SETTINGS_STORAGE_KEYS.theme)
-      : null;
+  const rawTheme = readStorageItemWithFallback(SETTINGS_STORAGE_KEYS.theme);
   const storedTheme: ThemePreference =
     rawTheme === "dark" || rawTheme === "light" || rawTheme === "system"
       ? rawTheme
       : defaults.ui.theme;
 
-  const rawThemePreset =
-    typeof window !== "undefined"
-      ? window.localStorage.getItem(SETTINGS_STORAGE_KEYS.themePreset)
-      : null;
+  const rawThemePreset = readStorageItemWithFallback(
+    SETTINGS_STORAGE_KEYS.themePreset
+  );
   const storedThemePreset: ThemePresetId = isThemePresetId(rawThemePreset)
     ? rawThemePreset
     : storedTheme === "light"
@@ -170,9 +157,9 @@ export function collectCurrentSettingsProfile(): FluxUserSettingsProfile {
     SETTINGS_STORAGE_KEYS.allowRemote,
     defaults.proxy.allowRemote
   );
-  const hasStoredBindMode =
-    typeof window !== "undefined" &&
-    window.localStorage.getItem(SETTINGS_STORAGE_KEYS.bindMode) !== null;
+  const hasStoredBindMode = hasStorageKeyWithFallback(
+    SETTINGS_STORAGE_KEYS.bindMode
+  );
   const storedBindMode = readLocalStorageJson<BindHostMode | null>(
     SETTINGS_STORAGE_KEYS.bindMode,
     null
@@ -238,7 +225,7 @@ export function collectCurrentSettingsProfile(): FluxUserSettingsProfile {
     }
   );
 
-  const live = liveSnapshotGetter ? liveSnapshotGetter() : {};
+  const live = getLiveSettingsSnapshot();
 
   const effectiveAllowRemote = live.proxy?.allowRemote ?? storedAllowRemote;
   const rawSpecificBindIp =

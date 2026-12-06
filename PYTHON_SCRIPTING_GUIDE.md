@@ -95,7 +95,7 @@
 
 ## 3. Место скриптов в конвейере MITM-прокси
 
-Точный порядок обработки трафика в [`http_handler.rs`](src-tauri/src/proxy/server/http_handler.rs) позволяет предсказуемо комбинировать Python-скрипты с точками останова, AutoResponder и мутациями заголовков:
+Точный порядок обработки трафика в [`http_handler/mod.rs`](src-tauri/src/proxy/server/http_handler/mod.rs) позволяет предсказуемо комбинировать Python-скрипты с точками останова, AutoResponder и мутациями заголовков:
 
 ```text
 Входящий HTTP / расшифрованный HTTPS запрос
@@ -123,14 +123,17 @@
   ▼
 7. Ветка Zero-Buffering стримов:
   │   └─ SSE (text/event-stream), video/*, audio/*, 206 Partial Content,
-  │      а также ответы с Content-Length > 2 MiB (без zstd и response breakpoint)
+  │      а также ответы с wire-размером > 2 MiB (единый wire-порог BODY_OFFLOAD_THRESHOLD_BYTES = 2 097 152 байт
+  │      для Content-Length > 2 MiB и chunked-ответов со seamless spill в стрим;
+  │      при этом zstd/breakpoint-буферизация также пропускает on_response при wire > 2 MiB с WARN)
   │      ──▶ отдаются потоком напрямую (on_response ПРОПУСКАЕТСЯ)
   ▼
-8. Прозрачная распаковка тела ответа (gzip, deflate, br, zstd)
+8. Прозрачная распаковка тела ответа (gzip, deflate, br, zstd) + проверка 4 MiB post-decompression потолка
   ▼
 9. Python hook: on_response(response[, request])
   │   └─ Применяются правки status / headers / body (бейдж HDR),
   │      Content-Length и Content-Encoding корректируются автоматически
+  │      (если распакованное тело > 4 MiB — MAX_SCRIPT_BODY_BYTES = 4 194 304 байт, хук пропускается с WARN)
   ▼
 10. Live Breakpoint: After Response (Alt+F11 / bpafter) — видит ответ после скрипта
   ▼
@@ -189,7 +192,7 @@ request["mock_response"] = {
 ```
 
 > [!NOTE]
-> Если в `mock_response["headers"]` не указать `Content-Type`, клиент получит ответ без этого HTTP-заголовка (хотя в таблице FluxProxy по умолчанию отобразит `application/json; charset=utf-8`). Всегда задавайте `Content-Type` явно. Заголовок `Content-Length` выставлять не нужно — FluxProxy рассчитает его сам.
+> Внутри ядра мок финализируется через `build_python_mock_detail` (`pipeline_stages.rs` / `http_handler/mock_responses.rs`): сначала применяются **Response Header Mutations**, затем нормализуются HTTP-инварианты (`normalize_mock_response_body_and_headers`: очищается тело у `HEAD` / `204` / `304` / `1xx`, удаляются дубли/устаревшие `Content-Length` и hop-by-hop заголовки, выставляется фактический `Content-Length`), при `Content-Type: text/event-stream*` разбираются SSE-события, сессия сохраняется до `64 MiB` (с оффлоадом тел `> 2 MiB` в SQLite), `matched_rule_id = "python-script"`, `is_mocked = true`, а `tls_version` отражает реальный TLS-протокол клиента с пометкой `MITM Python Mock`. Если в `mock_response["headers"]` не указать `Content-Type`, клиент получит ответ без этого HTTP-заголовка (в таблице сессий используется fallback-отображение `application/json; charset=utf-8`), поэтому всегда задавайте `Content-Type` явно. Заголовок `Content-Length` выставлять не нужно — FluxProxy рассчитает его сам.
 
 ---
 
@@ -436,7 +439,7 @@ def on_response(response, request):
 | **Таймаут выполнения > 1500 мс** (`time.sleep`, бесконечный цикл; на начальную загрузку `Apply Script` — **3000 мс**) | Текущий запрос/ответ пропускается **без изменений**. | Воркер **принудительно завершается и перезапускается** (`Timeouts +1`, `Restarts +1`, память сбрасывается). |
 | **Очередь воркера занята > 5000 мс** | Ожидающий запрос/ответ пропускается **без изменений** (`WARN` в консоли). | `Timeouts +1`, живой воркер **не убивается и не перезапускается** (PID и глобальные переменные сохраняются) и продолжает текущую задачу. |
 | **Аварийное завершение процесса** (`os._exit`, сбой C-расширения) | Текущий запрос/ответ пропускается **без изменений**. | Воркер **автоматически перезапускается** (`Restarts +1`) и повторно загружает скрипт. |
-| **Размер тела > 4 MiB** (`MAX_SCRIPT_BODY_BYTES = 4 194 304` байт) | Хук для этого сообщения пропускается (`WARN` в консоли). | Воркер работает штатно. |
+| **Размер тела > 2 MiB wire (для `on_response`) / > 4 MiB (после декомпрессии в `on_response` или для `on_request`)** (`BODY_OFFLOAD_THRESHOLD_BYTES = 2 097 152` байт; `MAX_SCRIPT_BODY_BYTES = 4 194 304` байт) | Хук для этого сообщения пропускается (`WARN` в **Console Output**); например, сжатый `< 2 MiB` wire-ответ, распаковавшийся `> 4 MiB`, не передаётся в Python. | Воркер работает штатно. |
 | **Ответ воркера > 16 MiB** (`MAX_IPC_RESPONSE_BYTES = 16 777 216` байт) | Текущий запрос/ответ пропускается **без изменений** (fail-open). | Воркер **принудительно перезапускается** (`Restarts +1`), защищая процесс Rust от OOM. |
 
 ### Какой трафик не обрабатывается скриптами
@@ -448,7 +451,7 @@ def on_response(response, request):
   - Server-Sent Events (`Content-Type: text/event-stream`);
   - медиапотоки (`Content-Type: video/*`, `audio/*`);
   - частичные ответы (`206 Partial Content`);
-  - крупные ответы с заголовком `Content-Length > 2 MiB` (если не требуется распаковка `zstd` и не активен Response Breakpoint).
+  - крупные ответы с wire-размером **> 2 MiB** (`BODY_OFFLOAD_THRESHOLD_BYTES = 2 097 152` байт — единый wire-порог для `Content-Length > 2 MiB`, `chunked`-стримов со seamless spill и буферизованных `zstd`/breakpoint ответов; `ADR-09`) или с телом **> 4 MiB после декомпрессии** (`MAX_SCRIPT_BODY_BYTES = 4 194 304` байт в `python_runner.rs`).
 
 ---
 
@@ -499,7 +502,7 @@ def on_response(response, request):
 | Статус **`Preview Simulator`** и трафик не меняется | Приложение открыто в браузерном режиме `npm run dev`. | Запустите нативное десктопное приложение FluxProxy или `npx @tauri-apps/cli dev`. |
 | Выбран пресет или изменён код, но скрипт не срабатывает | Изменения не применены (горит бейдж **`Modified`**) или выключен переключатель **`Enabled`**. | Переведите тумблер в **`Enabled`** и нажмите **Apply Script** (`Ctrl+Enter` / `Ctrl+S`). Убедитесь, что в шапке видны бейджи `on_request` / `on_response`. |
 | HTTPS-запросы не попадают в хуки | Домен находится в TLS Bypass или не добавлен в список режима *Targeted Only* (в таблице у строки метка `TUNNEL`). | Кликните ПКМ по строке запроса в таблице → **Always inspect (`домен`)**. |
-| `on_response` не вызывается для ответа | Ответ является потоковым (`text/event-stream`, `video/*`, `audio/*`, `206`, `Content-Length > 2 MiB`), тело превышает `4 MiB` либо запрос был перехвачен через `mock_response` / AutoResponder. | Проверьте `Content-Type`, код статуса и размер ответа, а также сообщения `WARN` в **Console Output**. |
+| `on_response` не вызывается для ответа | Ответ является потоковым (`text/event-stream`, `video/*`, `audio/*`, `206`), его wire-размер превышает `2 MiB` (`Content-Length` / `chunked` spill / buffered wire), распакованное тело превышает `4 MiB` либо запрос был перехвачен через `mock_response` / AutoResponder. | Проверьте `Content-Type`, код статуса и wire/decoded размер ответа, а также сообщения `WARN` в **Console Output**. |
 | Растут счётчики **`Timeouts`** и **`Restarts`** | Хук выполняется дольше `1500 мс` или возникла петля прокси при HTTP-вызове из скрипта. | Уберите блокирующие паузы (`sleep`), отключите прокси в клиентах внутри скрипта (`ProxyHandler({})`), оптимизируйте парсинг и используйте ранний `return`. |
 | `KeyError` при удалении заголовка | В HTTP/2 имена заголовков приходят в нижнем регистре (`authorization`), а код ищет `Authorization`. | Используйте регистронезависимые функции `get_header` / `set_header` / `del_header` из [раздела 6](#6-практические-рецепты). |
 

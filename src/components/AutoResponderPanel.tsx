@@ -41,6 +41,16 @@ export const AutoResponderPanel: React.FC<AutoResponderPanelProps> = ({
     rules[0]?.id ?? null
   );
 
+  useEffect(() => {
+    if (rules.length === 0) {
+      if (selectedRuleId !== null) setSelectedRuleId(null);
+      return;
+    }
+    if (!selectedRuleId || !rules.some((r) => r.id === selectedRuleId)) {
+      setSelectedRuleId(rules[0].id);
+    }
+  }, [rules, selectedRuleId]);
+
   const activeRule = rules.find((r) => r.id === selectedRuleId) ?? null;
   const monacoTheme = getMonacoThemeName(resolvedTheme);
 

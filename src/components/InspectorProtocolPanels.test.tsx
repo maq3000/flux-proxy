@@ -137,7 +137,7 @@ describe("InspectorProtocolPanels Virtualization ([PERF-04])", () => {
     vi.clearAllMocks();
   });
 
-  it("virtualizes 1000 SSE events with @tanstack/react-virtual inside SseInspectorPanel and updates SafeMonacoEditor", () => {
+  it("virtualizes 1000 SSE events with @tanstack/react-virtual inside SseInspectorPanel and updates SafeMonacoEditor", async () => {
     const sseEvents: SseEventRecord[] = Array.from(
       { length: 1000 },
       (_, idx) => ({
@@ -193,7 +193,7 @@ describe("InspectorProtocolPanels Virtualization ([PERF-04])", () => {
 
     // Click row #3 and verify Monaco receives updated event JSON under stable URI
     fireEvent.click(dataRows[2]);
-    const editor = screen.getByTestId("monaco-protocol-mock");
+    const editor = await screen.findByTestId("monaco-protocol-mock");
     expect(editor.getAttribute("data-path")).toBe(
       MONACO_MODEL_PATHS.inspectorSseEvent
     );

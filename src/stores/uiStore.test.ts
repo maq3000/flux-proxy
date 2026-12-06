@@ -27,7 +27,9 @@ describe("Stage 40 uiStore cleanup and inspector panel storage safety", () => {
     expect("dockedComposer" in state).toBe(false);
     expect("setDockedComposer" in state).toBe(false);
     expect("bottomOuter" in FLUX_PANEL_AUTOSAVE_IDS).toBe(false);
-    expect(FLUX_PANEL_AUTOSAVE_IDS.composerSplit).toBe("flux-composer-split-v1");
+    expect(FLUX_PANEL_AUTOSAVE_IDS.composerSplit).toBe(
+      "fluxproxy.panel.composerSplit.v1"
+    );
 
     const layoutGroup = TOOLBAR_GROUP_DEFINITIONS.find(
       (g) => g.id === "layout"

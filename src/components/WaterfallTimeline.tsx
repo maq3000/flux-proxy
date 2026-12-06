@@ -38,6 +38,11 @@ export interface WaterfallTimelineProps {
   selectedIds?: number[];
   onSelectSession: (id: number) => void;
   onToggleSelectSession?: (id: number) => void;
+  onSelectSessionRange?: (
+    targetId: number,
+    orderedSessions?: SessionSummary[]
+  ) => void;
+  onSelectAllSessions?: (ids: number[]) => void;
   onFocusInspector?: () => void;
   onOpenTrafficStatistics?: () => void;
   onSwitchToGrid?: () => void;
@@ -341,6 +346,8 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
   selectedIds = [],
   onSelectSession,
   onToggleSelectSession,
+  onSelectSessionRange,
+  onSelectAllSessions,
   onFocusInspector,
   onOpenTrafficStatistics,
   onSwitchToGrid,
@@ -591,6 +598,31 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
       return;
     }
 
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.key.toLowerCase() === "a" || e.code === "KeyA")
+    ) {
+      if (
+        typeof document !== "undefined" &&
+        document.querySelector("dialog[open]")
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (timelineData.rows.length > 0) {
+        onSelectAllSessions?.(timelineData.rows.map((r) => r.session.id));
+      }
+      return;
+    }
+
+    if (e.key === "Escape") {
+      if ((selectedIds?.length ?? 0) > 1 && selectedId !== null) {
+        e.preventDefault();
+        onSelectSession(selectedId);
+      }
+      return;
+    }
+
     if (e.key === "+" || e.key === "=") {
       e.preventDefault();
       handleZoomIn();
@@ -674,7 +706,14 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
 
       const nextRow = timelineData.rows[nextIdx];
       if (nextRow) {
-        onSelectSession(nextRow.session.id);
+        if (e.shiftKey && onSelectSessionRange) {
+          onSelectSessionRange(
+            nextRow.session.id,
+            timelineData.rows.map((r) => r.session)
+          );
+        } else {
+          onSelectSession(nextRow.session.id);
+        }
         rowVirtualizer.scrollToIndex(nextIdx, { align: "auto" });
       }
     }
@@ -940,7 +979,12 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
                     aria-selected={isSelected}
                     data-waterfall-row={session.id}
                     onClick={(e) => {
-                      if (
+                      if (e.shiftKey && onSelectSessionRange) {
+                        onSelectSessionRange(
+                          session.id,
+                          timelineData.rows.map((r) => r.session)
+                        );
+                      } else if (
                         (e.ctrlKey || e.metaKey) &&
                         onToggleSelectSession
                       ) {
@@ -1017,7 +1061,12 @@ export const WaterfallTimeline: React.FC<WaterfallTimelineProps> = ({
                         aria-label={`Session #${session.id} ${session.method} ${session.host}${session.path}, starts at +${formatRulerOffset(offsetMs)}, duration ${formatMsPrecise(durationMs)}`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (
+                          if (e.shiftKey && onSelectSessionRange) {
+                            onSelectSessionRange(
+                              session.id,
+                              timelineData.rows.map((r) => r.session)
+                            );
+                          } else if (
                             (e.ctrlKey || e.metaKey) &&
                             onToggleSelectSession
                           ) {

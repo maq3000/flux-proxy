@@ -27,11 +27,11 @@ import {
   formatDuration,
   getRowSemanticTone,
 } from "../lib/formatters";
+import { hexToRgba, sanitizeMarkedColor } from "../lib/colorUtils";
 import {
   formatMsPrecise,
   formatTimeCellTooltip,
-} from "../lib/requestStatistics";
-import { hexToRgba, sanitizeMarkedColor } from "../lib/sessionDiff";
+} from "../lib/timestampFormat";
 import type {
   ColumnId,
   NoiseThresholdsConfig,
