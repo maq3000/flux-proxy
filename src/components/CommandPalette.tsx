@@ -504,12 +504,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       setActiveCategory("all");
       setActiveIndex(0);
       if (!dialog.open) {
-        dialog.showModal();
+        if (typeof dialog.showModal === "function") {
+          dialog.showModal();
+        } else {
+          dialog.setAttribute("open", "");
+        }
       }
       inputRef.current?.focus();
       window.requestAnimationFrame(() => inputRef.current?.focus());
-    } else if (dialog.open) {
-      dialog.close();
+    } else if (dialog.open || dialog.hasAttribute("open")) {
+      if (typeof dialog.close === "function") {
+        dialog.close();
+      } else {
+        dialog.removeAttribute("open");
+      }
     }
   }, [open]);
 

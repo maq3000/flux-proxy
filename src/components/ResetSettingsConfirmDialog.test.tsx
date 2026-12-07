@@ -162,6 +162,7 @@ describe("ResetSettingsConfirmDialog & Command Palette reset flow (ADR-12)", () 
       );
       expect(onCancel).toHaveBeenCalledTimes(1);
     } finally {
+      cleanup();
       HTMLDialogElement.prototype.showModal = originalShowModal;
       HTMLDialogElement.prototype.close = originalClose;
     }
@@ -269,6 +270,7 @@ describe("ResetSettingsConfirmDialog & Command Palette reset flow (ADR-12)", () 
       expect(onRequestResetAllSettings).toHaveBeenCalledTimes(1);
       expect(confirmSpy).not.toHaveBeenCalled();
     } finally {
+      cleanup();
       HTMLDialogElement.prototype.showModal = originalShowModal;
       HTMLDialogElement.prototype.close = originalClose;
     }
