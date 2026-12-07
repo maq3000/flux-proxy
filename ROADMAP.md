@@ -225,9 +225,9 @@
 2. **`ADR-06` — Сохранение LAN-доступа к Docker-контейнерам и адаптерам на хосте (`[SEC-01]` → Этап 51):**
    - *Принятое решение:* Сохранить доступ удалённых LAN-клиентов к Docker-контейнерам и Docker-адаптерам на хосте. Запрещено блокировать диапазоны Docker-мостов и виртуальных адаптеров хоста в SSRF-фильтрах; `is_forbidden_remote_target_ip` (`src-tauri/src/proxy/server/mod.rs:2161-2163`) расширяется только диапазонами `169.254.0.0/16` (IPv4 link-local / APIPA / cloud metadata), `fe80::/10` (IPv6 link-local) и SIIT `::ffff:0:127.0.0.1`.
    - *Обоснование:* Является обязательным рабочим сценарием отладки контейнерных стендов с мобильных и LAN-устройств (подтверждено владельцем).
-3. **`ADR-07` — Сохранение `lsof`-диагностики macOS CI до устранения флейка (`[ARCH-02]` → Этапы 50, 56):**
-   - *Принятое решение:* Сохранить 55-строчный блок диагностики через `lsof` в `src-tauri/src/proxy/server/tests/lifecycle_and_regressions.rs:1894-1948` активным до воспроизведения и полного устранения плавающей ошибки `unexpected connect after stop()` в GitHub CI на macOS.
-   - *Обоснование:* Необходимо для сбора трассировки сокетов в момент редкой нестабильности macOS-раннеров (подтверждено владельцем).
+3. **`ADR-07` — Расследование и закрытие флейка macOS CI (`[ARCH-02]` → Этапы 50, 56 → закрыто после `v0.8.0`):**
+   - *Принятое решение и итог:* Диагностика через `lsof` в `src-tauri/src/proxy/server/tests/lifecycle_and_regressions.rs` воспроизвела ошибку в GitHub CI `#47765352279` и доказала отсутствие утечки сокета (`0` `LISTEN`-дескрипторов после `stop()`, мгновенный `TcpListener::bind`, `ECONNRESET` / `(CLOSED)` на пробном сокете и `ECONNREFUSED` на повторном `connect()`): причиной оказалась асинхронная гонка teardown ядра XNU на `lo0`. Временный 55-строчный `lsof`-блок удалён и заменён проверкой XNU teardown.
+   - *Обоснование:* Временная CI-диагностика выполнила свою задачу, подтвердив корректность `shutdown_listeners`.
 4. **`ADR-08` — Корпоративный `Upstream Proxy Chaining` и DNS без лишнего UI-тумблера (`[SEC-01]` → Этап 51):**
    - *Принятое решение:* Внедрить схему *Best-Effort Bounded Local DNS Pre-Check (`1.5s`) + Proxy-Locality Gate* для `peer_is_remote == true` при активном `Upstream Proxy Chaining`: после проверки литерала хоста/IP выполнять локальный DNS-резолвинг с таймаутом `1.5s`. Если локальный DNS вернул адреса — проверять их через `validate_resolved_addrs_for_peer` и блокировать любой запрещённый IP; если локальный DNS вернул `NXDOMAIN` / ошибку резолвинга — пропускать hostname только на **не-loopback** upstream-прокси, а на локальном (`127.0.0.1` / `::1` / `localhost`) upstream-прокси работать **fail-closed**.
    - *Обоснование:* Закрывает SSRF-атаки типа `localtest.me` и DNS rebinding на локальных прокси-цепочках без усложнения UI лишним переключателем и без поломки корпоративного split-horizon DNS (`*.corp.internal`).
@@ -271,8 +271,8 @@
 
 > Следующие пять зон зависят от целевых CI-раннеров, доменных/ОС-сред, локально установленных утилит и живой сборки WebView2:
 
-1. **`VER-04` (`Этап 50 ✅ / CI watch`) Нестабильная macOS socket-drain гонка в GitHub CI:**
-   - *Защитная стратегия / статус:* Откат `set_bind_configuration` (`src-tauri/src/proxy/server/mod.rs`) переведён на `bind_listeners_with_drain_fallback` (`[BUG-03]`); 55-строчный блок `lsof`-диагностики в `src-tauri/src/proxy/server/tests/lifecycle_and_regressions.rs` сохранён (`ADR-07`) для расследования редких флейков на `macos-latest`.
+1. **`VER-04` (`Этап 50 ✅ / закрыто после прогона CI #47765352279`) Нестабильная macOS socket-drain гонка в GitHub CI:**
+   - *Защитная стратегия / статус:* Откат `set_bind_configuration` (`src-tauri/src/proxy/server/mod.rs`) переведён на `bind_listeners_with_drain_fallback` (`[BUG-03]`); в прогоне CI `#47765352279` сработавший `lsof`-блок (`ADR-07`) зафиксировал `0` `LISTEN`-сокетов после `stop()`, немедленный `ECONNRESET`/`CLOSED` на probe-сокете, `bind_now = Ok` и `connect_100ms = ECONNREFUSED`, доказав гонку XNU `lo0` teardown без утечки listener. Временный `lsof`-блок удалён, тест в `lifecycle_and_regressions.rs` обновлён под поведение XNU.
 2. **`VER-05` (`Этап 56 ✅ / проверено на 1.92`) Полный прогон `cargo clippy` и `cargo test` на MSRV Rust `1.92`:**
    - *Статус:* `cargo +1.92 clippy --locked` (0 warnings) и `cargo +1.92 test --locked` (265 passed, включая `dev-dependencies` и `reqwest 0.13.5`) проходят чисто локально и настроены в `msrv`-job CI.
 3. **`VER-06` (`Этап 55 ✅ / требует AD-проверки на домене`) Локаль и таймауты проверки Root CA на Windows AD:**
@@ -339,7 +339,7 @@
    - Файловый IPC обязан разделять Read- и Write-токены диалогов, а `add_client_certificate` работает строго через `require_dialog_token = true` (`ADR-05`).
    - В async-путях Tokio запрещено удерживать `std::sync::Mutex` поверх I/O/SQLite (`[CONC-02]`) и добавлять `select!`/таймауты поверх Python RPC без drop-guard `kill_and_clear_worker_locked` и сверки `reply.id` (`[CONC-01]`).
    - Изменения `src/lib/tauriBridge.ts` синхронизируются с `src/lib/previewEngine.ts` и единой типизированной фабрикой `src/test/mockProxyBridge.ts` (`satisfies typeof proxyBridge`).
-   - Сохраняются доступ LAN → Docker (`ADR-06`) и `lsof`-диагностика macOS CI до устранения флейка (`ADR-07`).
+   - Сохраняется доступ LAN → Docker (`ADR-06`); `ADR-07` / `VER-04` закрыты по результатам трассировки XNU `lo0` в прогоне CI `#47765352279`.
 
 ---
 
@@ -347,7 +347,6 @@
 
 - **Кроссплатформенные релизные пайплайны:** автоматизация релизных сборок под macOS (`.dmg`) и Linux (`.AppImage` / `.deb`).
 - **Наблюдение за оставшимися платформенными проверками:**
-  - `VER-04`: мониторинг стабильности `macos-latest` в GitHub Actions CI до подтверждённого устранения редкого socket-drain флейка (после чего диагностический `lsof`-блок в `lifecycle_and_regressions.rs` можно безопасно удалить по `ADR-07`).
   - `VER-06`: дополнительная валидация Win32 CryptoAPI (`ADR-10`) на доменных Windows-машинах в закрытых корпоративных сетях без доступа к CRL/OCSP.
   - `VER-08` *(ручной релизный чек-лист)*: интерактивная приёмка установленного `.exe`/`.msi` в живой Windows-сессии (`Proxy Doctor` NetFwPolicy2 `protocol=6`, LAN → Docker при активном `Upstream Proxy Chaining`, блокировка `localtest.me`/`169.254.169.254`, нативный OS-диалог mTLS и прокрутка/захват 10 000+ сессий без утечки `monaco.editor.getModels()`).
 
