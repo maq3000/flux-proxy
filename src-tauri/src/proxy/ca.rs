@@ -501,7 +501,7 @@ pub struct CertificateAuthority {
 impl CertificateAuthority {
     pub fn init_or_load(storage_dir: &Path) -> Result<Self, ProxyError> {
         // Ensure ring crypto provider is installed once for rustls 0.23+
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::proxy::ensure_ring_crypto_provider();
 
         let ca_dir = storage_dir.join("ca");
         fs::create_dir_all(&ca_dir)?;

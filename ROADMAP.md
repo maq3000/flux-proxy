@@ -2,11 +2,11 @@
 
 > **FluxProxy** — кроссплатформенный локальный отладочный HTTP/HTTPS/WebSocket-прокси на базе **Tauri v2 (Rust)** и **React 18 (TypeScript) + Zustand 5**.
 >
-> Документ содержит актуальный статус реализованных подсистем (`v0.1.0` – `v0.7.1+`) по итогам Спринтов 1–8 (Этапы 1–57, включая устранение находок аудитов `v0.6.0` и `v0.7.1+`, оптимизацию бандла и полировку `[BUG-07]`), принятые архитектурные решения (`ADR-01`–`ADR-12`), зоны проверки (`VER-01`–`VER-08`) и инженерные правила кодовой базы.
+> Документ содержит актуальный статус реализованных подсистем (`v0.1.0` – `v0.8.0`) по итогам Спринтов 1–8 (Этапы 1–57, включая устранение находок аудитов `v0.6.0` и `v0.7.1+`, оптимизацию бандла, полировку `[BUG-07]` и релизную синхронизацию зависимостей `v0.8.0` / MSRV `1.92`), принятые архитектурные решения (`ADR-01`–`ADR-12`), зоны проверки (`VER-01`–`VER-08`) и инженерные правила кодовой базы.
 
 ---
 
-## ✅ Реализованные этапы (Verified Milestones `v0.1.0` – `v0.7.1+`)
+## ✅ Реализованные этапы (Verified Milestones `v0.1.0` – `v0.8.0`)
 
 Следующие подсистемы **полностью реализованы, покрыты тестами в кодовой базе (`295` тестов Vitest в `57` файлах + `265` тестов Rust) и не требуют повторной разработки** *(актуальная модульная структура: `src-tauri/src/proxy/server/{http_handler/{mod,body_codec,mock_responses,raw_stream,sse_stream},pipeline_stages,tests/}`, `src-tauri/src/proxy/filters/`, `src-tauri/src/storage/export_import/`, `src/hooks/proxySessions/`, `src/lib/{monacoRuntime,storageKeys,previewEngine,trafficFilter,protocolSignals,colorUtils,timestampFormat}.ts`, `src/lib/settings/{schema,migrations,liveSnapshot,applyProfile}.ts`, `src/components/workspaces/`, `src/components/settings/`, `src/components/{SettingsModal,SafeMonacoEditor,SafeMonacoDiffEditor,BreakpointsPanel,TextWizardPanel}.tsx`)*:
 
@@ -190,10 +190,13 @@
     - Реализован `src/lib/storageKeys.ts` (`ADR-12`): все ключи унифицированы в схеме `fluxproxy.<domain>.<key>.v1` с ленивой односторонней read-fallback миграцией для десктопных пользовательских настроек (`public/theme-init.js`, темы, layout, фильтры, профиль) и прямым переименованием 10 эфемерных Web Preview ключей в `src/lib/appDefaults.ts`.
     - Закрыты и покрыты тестами все 10 дефектов `[BUG-07]` (убрана двойная вставка при импорте + не выбирается вытесненная сессия в `commands.rs`/`useSessionOperations.ts`; сохранён `rule.enabled` в fallback `setAutoResponderConfig`; добавлены `emitRemoved` и лимит архива `5000` в `previewEngine.ts`; оффлоад-тела не считаются идентичными в `sessionDiff.ts`/`SessionDiffView.tsx`; гидратация `selectedRuleId` в `AutoResponderPanel.tsx`; `499 Client Closed Request` в `raw.rs`/`formatters.ts`; round-trip флага `injected` для WebSocket в `saz.rs`; `-I` для `HEAD` в cURL; дедупликация `Host:` в `buildHeadersBlock`; `Shift+Click` и `Ctrl+A` в `WaterfallTimeline.tsx`).
     - Синхронизирована документация (`README.md`, `USER_GUIDE.md`, `PYTHON_SCRIPTING_GUIDE.md`, `PYTHON_SCRIPTING_AI_GUIDE.md`, `ROADMAP.md`), выполнена нативная сборка Tauri (`VER-08`) и проверены все CI-гейты (`295` тестов Vitest / `57` файлов + `265` тестов Rust, включая `cargo +1.90`).
+63. **[v0.8.0 — Выполнено] Релизная актуализация зависимостей, `tauri 2.13` / `rustls 0.23.48` и синхронизация MSRV `1.92`:**
+    - Обновлены совместимые зависимости фронтенда (`@tauri-apps/api 2.13.0`, `@tanstack/react-virtual 3.14.32`, `lucide-react 1.88.0`, `autoprefixer 10.7.1`; `npm audit --audit-level=moderate` — 0 уязвимостей) и Cargo-ядра (`tauri 2.13.0`, `tauri-build 2.8.0`, `wry 0.58.2`, `rustls 0.23.48`, `zip 9.9.0`, `brotli 9.1.5`, `http 1.6.0`, `serde_json 1.0.157`; `cargo audit` — 0 уязвимостей при 1 информационном предупреждении `RUSTSEC-2026-0543` о статусе сопровождения `chrono 0.4.45`).
+    - Централизованы хелперы `ring_crypto_provider` / `ensure_ring_crypto_provider` в `src-tauri/src/proxy/mod.rs` (устранены 13 мест дублирования и deprecation-варнинги `rustls 0.23.48` при сохранении `ring` вместо `aws-lc-rs` для Windows-сборки), удалён устаревший обходной путь линковки `resource.lib` в `src-tauri/src/lib.rs` и `src-tauri/build.rs` за счёт штатного `compile_for_everything()` в `tauri-build 2.8.0`, а также синхронизирован MSRV `1.90` → `1.92` (`src-tauri/Cargo.toml`, `.github/workflows/ci.yml`, `README.md`) и ключи хранения в `PYTHON_SCRIPTING_GUIDE.md`.
 
 ---
 
-## 📋 Сводная матрица реализованных этапов Спринта 8 (`v0.7.1+`)
+## 📋 Сводная матрица реализованных этапов Спринта 8 (`v0.8.0`)
 
 > *Все этапы Спринта 8 (Этапы 50–57) полностью реализованы и сведены в раздел реализованных вех выше.*
 
@@ -270,14 +273,14 @@
 
 1. **`VER-04` (`Этап 50 ✅ / CI watch`) Нестабильная macOS socket-drain гонка в GitHub CI:**
    - *Защитная стратегия / статус:* Откат `set_bind_configuration` (`src-tauri/src/proxy/server/mod.rs`) переведён на `bind_listeners_with_drain_fallback` (`[BUG-03]`); 55-строчный блок `lsof`-диагностики в `src-tauri/src/proxy/server/tests/lifecycle_and_regressions.rs` сохранён (`ADR-07`) для расследования редких флейков на `macos-latest`.
-2. **`VER-05` (`Этап 56 ✅ / проверено на 1.90`) Полный прогон `cargo clippy` и `cargo test` на MSRV Rust `1.90`:**
-   - *Статус:* `cargo +1.90 clippy --locked` (0 warnings) и `cargo +1.90 test --locked` (включая `dev-dependencies` и `reqwest 0.13.5`) проходят чисто локально и в `msrv`-job CI.
+2. **`VER-05` (`Этап 56 ✅ / проверено на 1.92`) Полный прогон `cargo clippy` и `cargo test` на MSRV Rust `1.92`:**
+   - *Статус:* `cargo +1.92 clippy --locked` (0 warnings) и `cargo +1.92 test --locked` (265 passed, включая `dev-dependencies` и `reqwest 0.13.5`) проходят чисто локально и настроены в `msrv`-job CI.
 3. **`VER-06` (`Этап 55 ✅ / требует AD-проверки на домене`) Локаль и таймауты проверки Root CA на Windows AD:**
    - *Защитная стратегия / статус:* Проверка `ca::is_installed_in_os_trust_store` (`src-tauri/src/proxy/ca.rs`) переведена на Win32 CryptoAPI (`windows-sys`, `ADR-10`), а внешние CLI-вызовы ограничены таймаутом `3s` + `kill()`; дополнительная ручная проверка желательна на изолированной доменной Windows-машине без доступа к CRL/OCSP.
 4. **`VER-07` (`Этап 56 ✅ / CI & Release гейт`) Актуальный аудит RustSec и `npm audit`:**
    - *Статус:* В `.github/workflows/ci.yml` закреплён `npm audit --audit-level=moderate` (локально — `0` уязвимостей) и `cargo audit --file src-tauri/Cargo.lock`, а в `.agents/skills/fluxproxy-release/SKILL.md` — установка/запуск `cargo-audit --locked` при релизе (`ADR-11`).
-5. **`VER-08` (`Этап 57 ✅ / проверено в Web Preview и нативной сборке`) Приёмка живой сборки (`npm run dev` / `npx @tauri-apps/cli build`):**
-   - *Статус:* Повторный прогон `npm run dev` после исправления `ICodeLensCache` и Monarch `"http"` tokenizer (`src/lib/monacoRuntime.ts`) прошёл с **0 console errors и 0 uncaught page errors** по всем вкладкам (`Traffic + SSE`, `Scripts`, `Session Diff` в режиме `http` на `HTTP/2 200` и `HTTP/1.1 401`, `AutoResponder`, `Composer`), проверены `Waterfall` (`Shift+Click` и `Ctrl+A`) и `Settings → Client Certificates` (`Обзор…`, 0 ручных текстовых полей пути); production `vite build` даёт `dist/index.html` без preload `monaco-editor` (`index` = `537.38 kB`, `gzip: 151.03 kB`), а `npx --yes @tauri-apps/cli build` собирает `flux-proxy.exe`, `FluxProxy_0.7.1_x64-setup.exe` (`8.77 MiB`) и `FluxProxy_0.7.1_x64_en-US.msi` (`11.86 MiB`). Ручной интерактивный прогон установленного `.exe`/`.msi` (Proxy Doctor Win32 Firewall / LAN → Docker / реальный трафик 10k+ сессий) остаётся в приёмочном чек-листе релиза.
+5. **`VER-08` (`Этап 57 ✅ / проверено в Web Preview и нативной сборке v0.8.0`) Приёмка живой сборки (`npm run dev` / `npx @tauri-apps/cli build`):**
+   - *Статус:* Повторный прогон `npm run dev` после исправления `ICodeLensCache` и Monarch `"http"` tokenizer (`src/lib/monacoRuntime.ts`) прошёл с **0 console errors и 0 uncaught page errors** по всем вкладкам (`Traffic + SSE`, `Scripts`, `Session Diff` в режиме `http` на `HTTP/2 200` и `HTTP/1.1 401`, `AutoResponder`, `Composer`), проверены `Waterfall` (`Shift+Click` и `Ctrl+A`) и `Settings → Client Certificates` (`Обзор…`, 0 ручных текстовых полей пути); production `vite build` даёт `dist/index.html` без preload `monaco-editor` (`index` = `537.38 kB`, `gzip: 151.02 kB`), а `npx --yes @tauri-apps/cli build` собирает `flux-proxy.exe`, `FluxProxy_0.8.0_x64-setup.exe` (`8.74 MiB` / `8.7 МБ`) и `FluxProxy_0.8.0_x64_en-US.msi` (`11.94 MiB` / `11.9 МБ`). Ручной интерактивный прогон установленного `.exe`/`.msi` (Proxy Doctor Win32 Firewall / LAN → Docker / реальный трафик 10k+ сессий) остаётся в приёмочном чек-листе релиза.
 
 ### Архив: защитные инженерные стратегии аудита `v0.6.0` (реализованы в `v0.7.0`: `VER-01` .. `VER-03`)
 

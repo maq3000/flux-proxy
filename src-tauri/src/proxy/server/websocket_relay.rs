@@ -227,8 +227,8 @@ fn build_ws_tls_config(
     if should_use_host_mtls_for_peer(client_addr, ws_scheme) {
         match ctx.client_certs.load_rustls_client_auth_for_host(target_host) {
             Ok(Some((certs, key, entry))) => {
-                let _ = rustls::crypto::ring::default_provider().install_default();
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
+                crate::proxy::ensure_ring_crypto_provider();
+                let provider = crate::proxy::ring_crypto_provider();
                 let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
                     .map_err(|err| format!("WebSocket TLS config error: {err}"))?

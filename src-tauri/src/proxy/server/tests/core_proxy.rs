@@ -1348,7 +1348,7 @@ async fn formats_full_reqwest_error_source_chain() {
     let dead_port = dead_probe.local_addr().unwrap().port();
     drop(dead_probe);
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::proxy::ensure_ring_crypto_provider();
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()

@@ -1,7 +1,7 @@
 {
   "name": "flux-proxy",
   "private": true,
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "Cross-platform Web Debugging Proxy built with Tauri (Rust) + React 18",
   "type": "module",
   "scripts": {
@@ -14,9 +14,9 @@
   },
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
-    "@tanstack/react-virtual": "^3.14.28",
-    "@tauri-apps/api": "^2.12.5",
-    "lucide-react": "^1.82.0",
+    "@tanstack/react-virtual": "^3.14.32",
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^1.88.0",
     "monaco-editor": "^0.58.0",
     "qrcode.react": "^4.2.0",
     "react": "^18.3.1",
@@ -29,7 +29,7 @@
     "@types/react": "^18.3.32",
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^5.2.0",
-    "autoprefixer": "^10.7.0",
+    "autoprefixer": "^10.7.1",
     "jsdom": "^29.1.1",
     "postcss": "^8.5.34",
     "tailwindcss": "^3.4.19",

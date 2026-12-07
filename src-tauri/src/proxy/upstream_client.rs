@@ -179,8 +179,8 @@ pub(crate) fn default_root_store() -> Arc<rustls::RootCertStore> {
 pub(crate) fn shared_http1_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     SHARED_HTTP1_TLS_CONFIG
         .get_or_init(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            crate::proxy::ensure_ring_crypto_provider();
+            let provider = crate::proxy::ring_crypto_provider();
             let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .map_err(|e| format!("Shared HTTP/1.1 TLS config error: {e}"))?
@@ -438,8 +438,8 @@ impl InstrumentedConnector {
         connect_timeout_sec: Arc<AtomicU64>,
         peer_is_remote: bool,
     ) -> Result<Self, String> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        crate::proxy::ensure_ring_crypto_provider();
+        let provider = crate::proxy::ring_crypto_provider();
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .map_err(|e| format!("TLS protocol config error: {e}"))?
@@ -2838,7 +2838,7 @@ mod tests {
             .any(|(k, v)| k == "x-safe-trace" && v == "trace-id-001"));
 
         // 3. Real TLS wire mTLS isolation across cross-origin redirect (origin-a with mTLS -> 302 -> origin-b without mTLS)
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::proxy::ensure_ring_crypto_provider();
         let mut ca_params = CertificateParams::default();
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca_params.key_usages = vec![

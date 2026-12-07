@@ -1414,7 +1414,7 @@ pub(crate) async fn probe_proxy_https_health_endpoint(
         ));
     }
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::proxy::ring_crypto_provider();
     let inner_verifier = match rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(root_store),
         Arc::clone(&provider),
@@ -2420,9 +2420,8 @@ mod tests {
         let edr_leaf_der = edr_leaf_cert.der().to_vec();
         let edr_leaf_fp = format_der_sha256_colon(&edr_leaf_der);
 
-        let edr_tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let edr_tls_cfg =
+            rustls::ServerConfig::builder_with_provider(crate::proxy::ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()

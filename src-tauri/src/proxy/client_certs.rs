@@ -662,7 +662,7 @@ pub struct ClientCertificateStore {
 
 impl ClientCertificateStore {
     pub fn init_or_load(app_data_dir: &Path) -> Result<Self, ProxyError> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::proxy::ensure_ring_crypto_provider();
         let dir = app_data_dir.join(CLIENT_CERTS_DIR_NAME);
         ensure_secure_dir(&dir)?;
 
@@ -813,7 +813,7 @@ impl ClientCertificateStore {
     }
 
     pub fn in_memory() -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::proxy::ensure_ring_crypto_provider();
         Self {
             storage_dir: None,
             entries: RwLock::new(Vec::new()),

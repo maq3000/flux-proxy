@@ -44,7 +44,7 @@
 
 ### Нативное приложение (Tauri) и Browser Preview Simulator
 - **Нативное приложение FluxProxy (Tauri):** запускает реальный долгоживущий дочерний процесс Python с обменом по `stdin`/`stdout` (JSON Lines) и применяет хуки к живому MITM-трафику.
-- **Browser Preview Simulator (`npm run dev`):** реальный дочерний процесс Python в браузере не запускается. Текст скрипта и состояние переключателя сохраняются в `localStorage` (ключ `fluxproxy.pythonScript.v1`) и в профиле настроек, а в шапке отображается статус `Preview Simulator · Ready` / `Preview Simulator · Active`.
+- **Browser Preview Simulator (`npm run dev`):** реальный дочерний процесс Python в браузере не запускается. Текст скрипта и состояние переключателя сохраняются в `localStorage` (ключ `fluxproxy.preview.pythonScript.v1` в Preview Simulator и `fluxproxy.scripting.python.v1` в десктопном приложении с fallback-чтением устаревшего `fluxproxy.pythonScript.v1`) и в профиле настроек, а в шапке отображается статус `Preview Simulator · Ready` / `Preview Simulator · Active`.
 
 > [!NOTE]
 > Если Python 3 не найден в `PATH`, прокси продолжает работать штатно в режиме **fail-open** без модификации трафика (в панели появится баннер предупреждения и статус `Python 3 Not Found`).
